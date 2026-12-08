@@ -65,6 +65,13 @@ test("collects every wrong field in one read, and refuses a broken file", async 
     for (const pattern of expected) assert.ok(errors.some(e => pattern.test(e)), `missing ${pattern} in ${JSON.stringify(errors, null, 1)}`);
     assert.ok(warnings.some(w => /over 100 characters; YouTube drops it/u.test(w)));
   });
+  // Date.parse moves an impossible date to a later day, so the schedule would not be the approved one.
+  for (const publishAt of ["2026-11-31T09:00:00+09:00", "2026-02-29T09:00:00Z", "2026-12-10T24:00:00Z", "2026-12-10T09:60:00Z"]) {
+    await withPlan(plan([{ id: "a", video: "a.mp4", youtube: { ...youtube, publishAt } }]), async (path) => {
+      assert.match((await readPublishPlan(path)).errors.join("\n"), /publishAt must be an ISO 8601 time/u, publishAt);
+    });
+  }
+  await withPlan(plan([{ id: "a", video: "a.mp4", youtube: { ...youtube, publishAt: "2028-02-29T23:59:59.5-05:00" } }]), async (path) => assert.deepEqual((await readPublishPlan(path)).errors, []));
   await withPlan("{ not json", async (path) => assert.rejects(readPublishPlan(path), /not valid JSON/u));
   await withPlan({ kind: "other", schemaVersion: 1, items: [] }, async (path) => assert.rejects(readPublishPlan(path), /"kind": "contentgen-publish-plan"/u));
   await withPlan(plan([]), async (path) => assert.rejects(readPublishPlan(path), /at least one item/u));

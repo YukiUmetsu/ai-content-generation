@@ -19,14 +19,23 @@ The CLI follows the publishing contract in [09 products and publishing](09-produ
 4. **Upload** (`upload --allow-network`). The CLI refuses to start in these conditions:
    - The plan file or a video changed after the approval.
    - `--allow-network` is not given.
-   - Another `upload` uses the same ledger.
+   - Another command uses the same ledger.
 
    Then it sends each target in plan order. A **target** is one item on one platform. Each target has one ledger entry.
+
+   The CLI calculates the SHA-256 of the bytes that it sends. If the file changed after the approval, the CLI does not send the last bytes, so the platform makes no video. The target becomes `failed`.
 5. **Status** (`status`). The CLI shows each target's state from the ledger. With `--allow-network`, it also asks TikTok about drafts that are still in processing.
 
 ### The ledger and idempotency
 
-The ledger (default `data/publish/ledger.json`, ignored by git) is the record of every approval and upload. The CLI writes it with a temporary file and a rename, with file mode `0600`. It holds upload session URLs, which let a client send bytes to an open upload. It holds no OAuth token.
+The ledger is the record of every approval and upload. There is one ledger for each user, not for each checkout, so a second worktree does not send a video again:
+
+- macOS: `~/Library/Application Support/ContentGen/publish/ledger.json`
+- Other systems: `$XDG_DATA_HOME/contentgen/publish/ledger.json` (default `~/.local/share/...`)
+
+The CLI writes the ledger with a temporary file and a rename, with file mode `0600`. It holds upload session URLs, which let a client send bytes to an open upload. `check --json` and `status --json` do not show them. The ledger holds no OAuth token.
+
+A command locks the ledger with the file `ledger.json.lock`, which holds its process ID. If a command stops before it removes its lock (for example, after Ctrl-C), the next command stops and names the lock file. Make sure that no publish command runs, then delete the file. The CLI does not remove the lock itself, because two commands that both remove an old lock can both run.
 
 The idempotency key of a target is the platform and the video's SHA-256. The key does not include the plan. Thus a second plan with the same video does not upload it again. To send the same video again to the same platform, delete its entry from the ledger.
 
@@ -36,13 +45,20 @@ Each target moves through these states:
 |---|---|---|
 | `pending`, or no entry | Nothing sent. | Sends it. |
 | `starting` | The CLI asked for an upload session. No video bytes went out. | Starts again. A session with no bytes makes no video. |
-| `sending` | Bytes go out on a saved session. | YouTube: asks the session for its received bytes and continues. TikTok: asks the post status, then continues or starts again. |
+| `sending` | Bytes go out on a saved session. | YouTube: asks the session for its received bytes and continues (see below). TikTok: asks the post status. If TikTok has all bytes, it waits for the draft. If TikTok has only part of the bytes, it starts again. |
 | `processing` | TikTok has all bytes and processes the video. | Asks the post status. |
 | `done` | YouTube gave a video ID, or TikTok put the draft in the inbox. | Skips it. |
 | `failed` | The platform refused the target. The ledger holds the reason. | Sends it again. |
 | `uncertain` | A video can exist, but the CLI cannot prove it. | Skips it. Check the platform, then use `--retry-uncertain`. |
 
-A target becomes `uncertain` in one case: the CLI sent the last bytes, then lost the answer, and the upload session expired. Then the platform can have the video. The CLI does not send it again by itself, because a second upload can make a duplicate post.
+A target becomes `uncertain` when the CLI cannot prove whether a video exists:
+
+- The CLI sent the last bytes and lost the answer. Then the upload session expired, or TikTok does not know the upload.
+- YouTube finished the upload but gave no video ID.
+
+Then the platform can have the video. The CLI does not send it again by itself, because a second upload can make a duplicate post.
+
+A YouTube upload session holds the metadata that the CLI sent when the session started. A later run continues the session only in two conditions: the plan has the same metadata, and `publishAt` is 15 minutes or more away. If not, the run leaves the session and starts a new one with the approved metadata. A session with part of the bytes makes no video. If the old session got all bytes, the video exists with the old metadata. Then `check` says that the metadata changed after the upload.
 
 ### Stops and retries
 
@@ -54,7 +70,7 @@ A target becomes `uncertain` in one case: the CLI sent the last bytes, then lost
 
 - The CLI uses the [resumable upload protocol](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol). It sends 8 MiB chunks. After an interruption, it asks the session for the received bytes and continues from there.
 - The request always sets `status.privacyStatus` to `private`. YouTube makes a video **public** when this field is not given.
-- **Schedule.** `publishAt` must be an ISO 8601 time with `Z` or an offset, such as `2026-12-10T09:00:00+09:00`. YouTube publishes a video at once when `publishAt` is in the past. Thus the CLI refuses a `publishAt` less than 15 minutes after the check or the upload.
+- **Schedule.** `publishAt` must be an ISO 8601 time with `Z` or an offset, such as `2026-12-10T09:00:00+09:00`, and a real calendar date. YouTube publishes a video at once when `publishAt` is in the past. Thus the CLI refuses a `publishAt` less than 15 minutes after the check or the start of each upload.
 - **Shorts.** YouTube has no API field for Shorts. YouTube makes a video a Short when it is 3 minutes or shorter and square or vertical. `check` says if a video will be a Short.
 - **Metadata rules:**
   - The title is 1 to 100 characters.
@@ -168,7 +184,7 @@ A plan is a JSON file. A relative path in the plan is relative to the plan file.
 
 ## Commands
 
-Run the commands from `apps/web`. A path on the command line is relative to `apps/web`, so the examples start with `../../`. Each command takes `--ledger <path>` to use another ledger.
+Run the commands from `apps/web`. A path on the command line is relative to `apps/web`, so the examples start with `../../`. `check`, `approve`, `upload` and `status` take `--ledger <path>` to use another ledger.
 
 ```sh
 pnpm video:publish -- check ../../data/publish/plans/week-1.json          # offline: what the CLI will send
@@ -187,6 +203,8 @@ pnpm video:publish -- connect tiktok --allow-network --port 3455
 ## Known gaps
 
 - The ledger is a local file of the CLI. The Studio and the Rust Jobs do not show uploads yet. Move the ledger into Rust Jobs and SQLite when the Studio gets a publish step.
+- An approval is a ledger record with the OS user name. It does not prove that a person approved: any process that can run the CLI can approve. Do not let an agent run `approve` without your instruction.
+- An approval does not name the YouTube channel or the TikTok account. If you run `connect` with another account after the approval, `upload` sends the videos to that account.
 - The plan has no schedule generator. Write `publishAt` for each item, or make the plan with a script.
 - If YouTube processing rejects a video after upload, the CLI does not see it. Check YouTube Studio.
 

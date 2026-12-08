@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PlatformStop } from "./publish-net.mjs";
-import { youtubeVideoResource } from "./publish-plan.mjs";
+import { sha256, youtubeVideoResource } from "./publish-plan.mjs";
 import { tiktokAccessToken, tiktokChunks, uploadToTiktok } from "./publish-tiktok.mjs";
 import { uploadToYoutube, youtubeAccessToken, youtubeExchangeCode } from "./publish-youtube.mjs";
 import { fakeServer, fakeTiktok, fakeYoutube, form, reply } from "./publish.fixture.mjs";
@@ -9,8 +9,11 @@ import { fakeServer, fakeTiktok, fakeYoutube, form, reply } from "./publish.fixt
 const VIDEO = Buffer.from("0123456789abcdefghij"); // 20 bytes
 const NOW = Date.parse("2026-12-07T00:00:00Z");
 const fields = { title: "水", description: "Water.", categoryId: "27", madeForKids: false, containsSyntheticMedia: true, publishAt: "2026-12-10T09:00:00+09:00" };
-const ytTarget = (over = {}) => ({ video: { path: "/v.mp4", size: VIDEO.length, mime: "video/mp4" }, metadata: youtubeVideoResource({ ...fields, ...over }) });
-const ttTarget = (size = VIDEO.length) => ({ video: { path: "/v.mp4", size, mime: "video/mp4" }, metadata: { caption: "c" } });
+const ytTarget = (over = {}) => {
+  const metadata = youtubeVideoResource({ ...fields, ...over });
+  return { video: { path: "/v.mp4", size: VIDEO.length, sha256: sha256(VIDEO), mime: "video/mp4" }, metadata, metadataSha256: sha256(JSON.stringify(metadata)) };
+};
+const ttTarget = (size = VIDEO.length, hash = sha256(VIDEO)) => ({ video: { path: "/v.mp4", size, sha256: hash, mime: "video/mp4" }, metadata: { caption: "c" } });
 const readChunk = async (_path, start, end) => VIDEO.subarray(start, end);
 const sleeps = [];
 const sleep = async (ms) => { sleeps.push(ms); };
@@ -62,17 +65,20 @@ test("YouTube: an interrupted chunk asks the session where to go on, and the vid
 test("YouTube: a later run continues a saved session from the bytes that YouTube has", async () => {
   const yt = await fakeYoutube();
   try {
-    const first = tracked();
-    // Stop the first run after its first chunk: the next chunk's read fails, like a crash.
-    let reads = 0;
-    const crash = async (path, start, end) => { if (++reads === 2) throw Error("crash"); return readChunk(path, start, end); };
-    await assert.rejects(uploadToYoutube({ ...first, target: ytTarget(), accessToken: "A", sleep, now: () => NOW, readChunk: crash, endpoints: yt.endpoints, chunkSize: 8 }), /crash/u);
-    assert.equal(first.entry.state, "sending");
+    // The process stops before its third save (the one before the last bytes). The next run gets the last saved entry.
+    const entry = { state: "pending" };
+    let saves = 0, persisted = null;
+    const crash = async () => { if (++saves === 3) throw Error("crash"); persisted = structuredClone(entry); };
+    await assert.rejects(uploadToYoutube({ entry, save: crash, target: ytTarget(), accessToken: "A", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 }), /crash/u);
+    assert.equal(persisted.state, "sending");
+    assert.equal(persisted.finalChunkSent, false);
+    const second = tracked(persisted);
     const before = yt.requests.length;
-    await uploadToYoutube({ ...first, target: ytTarget(), accessToken: "B", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
-    assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"]), ["bytes */20", "bytes 8-15/20", "bytes 16-19/20"]);
+    await uploadToYoutube({ ...second, target: ytTarget(), accessToken: "B", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"]), ["bytes */20", "bytes 16-19/20"]);
     assert.equal(yt.requests.filter(r => r.method === "POST").length, 1);   // no second session
-    assert.equal(first.entry.state, "done");
+    assert.equal(second.entry.state, "done");
+    assert.deepEqual(yt.sessions.get("s1").data, VIDEO);
   } finally { await yt.close(); }
 });
 
@@ -124,6 +130,91 @@ test("YouTube: no bytes go to a session URL on another host, and a schedule unde
   } finally { await yt.close(); }
 });
 
+test("YouTube: a later run never finishes an old session with metadata that is not the approved metadata", async () => {
+  // The first run starts with publishAt Dec 10 and stops after two chunks.
+  const yt = await fakeYoutube();
+  try {
+    const entry = { state: "pending" };
+    let saves = 0, persisted = null;
+    const crash = async () => { if (++saves === 3) throw Error("crash"); persisted = structuredClone(entry); };
+    await assert.rejects(uploadToYoutube({ entry, save: crash, target: ytTarget(), accessToken: "A", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 }), /crash/u);
+    // The plan now has no publishAt. The old session has part of the bytes, so it makes no video: a new session sends the new metadata.
+    const draft = tracked(structuredClone(persisted));
+    await uploadToYoutube({ ...draft, target: ytTarget({ publishAt: undefined }), accessToken: "A", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(yt.requests.filter(r => r.method === "POST").length, 2);
+    assert.equal(yt.sessions.get("s2").metadata.status.publishAt, undefined);
+    assert.equal(yt.sessions.get("s1").data.length, 16);   // the old session never got its last bytes
+    assert.equal(draft.entry.publishAt, null);
+    assert.equal(draft.entry.metadataSha256, ytTarget({ publishAt: undefined }).metadataSha256);
+
+    // A finished old session made its video with the old metadata. The entry keeps that metadata, so check can say so.
+    const finished = tracked(structuredClone(persisted));
+    yt.sessions.get("s1").data = VIDEO;
+    await uploadToYoutube({ ...finished, target: ytTarget({ publishAt: undefined }), accessToken: "A", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(finished.entry.state, "done");
+    assert.equal(finished.entry.publishAt, "2026-12-10T00:00:00.000Z");
+    assert.equal(finished.entry.metadataSha256, ytTarget().metadataSha256);
+
+    // A schedule that is now too near: the unfinished session is left, and nothing is sent.
+    const late = tracked(structuredClone(persisted));
+    const before = yt.requests.length;
+    yt.sessions.get("s1").data = VIDEO.subarray(0, 16);
+    await uploadToYoutube({ ...late, target: ytTarget(), accessToken: "A", sleep, now: () => Date.parse("2026-12-09T23:50:00Z"), readChunk, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(late.entry.state, "failed");
+    assert.equal(late.entry.error.reason, "publish-at-too-soon");
+    assert.equal(late.entry.session, undefined);
+    assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"]), ["bytes */20"]);
+  } finally { await yt.close(); }
+});
+
+test("YouTube: a session in the ledger on another host gets no request", async () => {
+  let requests = 0;
+  const fetch = async () => { requests++; throw Error("no request expected"); };
+  const moved = tracked({ state: "sending", session: { uri: "https://elsewhere.example/upload/session" }, finalChunkSent: false });
+  await assert.rejects(uploadToYoutube({ ...moved, target: ytTarget(), accessToken: "A", fetch, sleep, now: () => NOW, readChunk, endpoints: { upload: "https://www.googleapis.com/upload/youtube/v3/videos" } }),
+    (error) => error instanceof PlatformStop && /not on the YouTube upload host/u.test(error.message));
+  assert.equal(requests, 0);
+});
+
+test("YouTube: a session that never takes bytes, or confirms bytes the video does not have, stops the run", async () => {
+  const stuck = await fakeYoutube({ put: (record, res) => { res.writeHead(308); res.end(); return true; } });
+  try {
+    const { entry, save } = tracked();
+    await assert.rejects(uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk, endpoints: stuck.endpoints, chunkSize: 8 }),
+      (error) => error instanceof PlatformStop && /did not take the video bytes after 3 tries/u.test(error.message));
+    assert.equal(stuck.requests.filter(r => r.method === "PUT").length, 4);
+    assert.equal(entry.state, "sending");   // the next run asks the session again
+  } finally { await stuck.close(); }
+  const beyond = await fakeYoutube({ put: (record, res) => { res.writeHead(308, { range: "bytes=0-99" }); res.end(); return true; } });
+  try {
+    const { entry, save } = tracked();
+    await assert.rejects(uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk, endpoints: beyond.endpoints, chunkSize: 8 }),
+      (error) => error instanceof PlatformStop && /does not fit the video/u.test(error.message));
+  } finally { await beyond.close(); }
+});
+
+test("a video file that changes during the upload never gets its last bytes sent", async () => {
+  // The file is rendered again after the approval: the second half is not the approved bytes.
+  const changed = async (_path, start, end) => Buffer.concat([VIDEO.subarray(0, 10), Buffer.from("XXXXXXXXXX")]).subarray(start, end);
+  const yt = await fakeYoutube();
+  try {
+    const { entry, save } = tracked();
+    await uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk: changed, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(entry.state, "failed");
+    assert.equal(entry.error.reason, "video-changed");
+    assert.equal(entry.finalChunkSent, false);
+    assert.deepEqual(yt.requests.filter(r => r.method === "PUT").map(r => r.headers["content-range"]), ["bytes 0-7/20", "bytes 8-15/20"]);
+  } finally { await yt.close(); }
+  const tt = await fakeTiktok({}, { processingPolls: 0 });
+  try {
+    const { entry, save } = tracked();
+    await uploadToTiktok({ entry, target: ttTarget(), accessToken: "T", save, sleep, readChunk: changed, endpoints: tt.endpoints, pollEveryMs: 1 });
+    assert.equal(entry.state, "failed");
+    assert.equal(entry.error.reason, "video-changed");
+    assert.equal(tt.requests.filter(r => r.method === "PUT").length, 0);
+  } finally { await tt.close(); }
+});
+
 test("YouTube tokens: the code exchange sends the PKCE verifier; a refused refresh says how to connect again", async () => {
   let answer = { access_token: "a", refresh_token: "r", scope: "https://www.googleapis.com/auth/youtube.upload" };
   const server = await fakeServer((record, res) => reply(res, answer.error ? 400 : 200, answer));
@@ -172,7 +263,7 @@ test("TikTok: a large video goes in 32 MiB chunks with a larger last chunk", asy
   try {
     const size = 100_000_000;
     const { entry, save } = tracked();
-    await uploadToTiktok({ entry, target: ttTarget(size), accessToken: "T", save, sleep, readChunk: async (_p, start, end) => Buffer.alloc(end - start), endpoints: tt.endpoints, pollEveryMs: 1 });
+    await uploadToTiktok({ entry, target: ttTarget(size, sha256(Buffer.alloc(size))), accessToken: "T", save, sleep, readChunk: async (_p, start, end) => Buffer.alloc(end - start), endpoints: tt.endpoints, pollEveryMs: 1 });
     assert.deepEqual(tt.requests.filter(r => r.method === "PUT").map(r => r.headers["content-range"]), ["bytes 0-33554431/100000000", "bytes 33554432-99999999/100000000"]);
     assert.equal(entry.state, "done");
   } finally { await tt.close(); }
@@ -224,6 +315,31 @@ test("TikTok: a later run starts again only when the old upload cannot make a dr
     assert.equal(sent.entry.state, "uncertain");
     assert.equal(tt.requests.filter(r => r.path === "/init").length, 1);
   } finally { await tt.close(); }
+});
+
+test("TikTok: a later run starts again when TikTok has only part of the bytes, and sends nothing to an upload URL off TikTok", async () => {
+  const tt = await fakeTiktok({}, { processingPolls: 0 });
+  try {
+    // The last PUT was lost with the process. TikTok has 12 of 20 bytes, so the old upload cannot make a draft.
+    await uploadToTiktok({ ...tracked(), target: ttTarget(), accessToken: "T", sleep, readChunk: async (_p, s, e) => VIDEO.subarray(s, e), endpoints: tt.endpoints, pollEveryMs: 1 });
+    tt.uploads.get("p1").bytes = 12;
+    tt.uploads.get("p1").status = "PROCESSING_UPLOAD";
+    const stuck = tracked({ state: "sending", remote: { publishId: "p1" }, finalChunkSent: true });
+    await uploadToTiktok({ ...stuck, target: ttTarget(), accessToken: "T", sleep, readChunk, endpoints: tt.endpoints, pollEveryMs: 1 });
+    assert.equal(stuck.entry.state, "done");
+    assert.equal(stuck.entry.remote.publishId, "p2");
+  } finally { await tt.close(); }
+  const elsewhere = await fakeTiktok({ init: (record, res) => {
+    reply(res, 200, { data: { publish_id: "p9", upload_url: "https://upload.example.com/up/p9" }, error: { code: "ok", message: "", log_id: "l" } });
+    return true;
+  } });
+  try {
+    const { entry, save } = tracked();
+    await assert.rejects(uploadToTiktok({ entry, target: ttTarget(), accessToken: "T", save, sleep, readChunk, endpoints: elsewhere.endpoints }),
+      (error) => error instanceof PlatformStop && /no_upload_url/u.test(error.message));
+    assert.equal(entry.state, "pending");
+    assert.equal(elsewhere.requests.filter(r => r.method === "PUT").length, 0);
+  } finally { await elsewhere.close(); }
 });
 
 test("TikTok tokens: each refresh gives a new refresh token, and a token without the upload scope is refused", async () => {

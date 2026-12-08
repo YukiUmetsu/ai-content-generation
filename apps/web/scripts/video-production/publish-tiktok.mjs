@@ -1,7 +1,7 @@
 /** TikTok: sign in, refresh the access token, and send one video to the creator's inbox as a draft.
  *  The upload flow takes no caption: https://developers.tiktok.com/doc/content-posting-api-reference-upload-video */
 import { setTimeout as pause } from "node:timers/promises";
-import { PlatformStop, formBody, jsonBody, readChunk as readFileChunk, requestWithRetry } from "./publish-net.mjs";
+import { PlatformStop, VideoChanged, approvedChunks, formBody, jsonBody, readChunk as readFileChunk, requestWithRetry, uploadTimeoutMs } from "./publish-net.mjs";
 
 export const TIKTOK_ENDPOINTS = Object.freeze({
   auth: "https://www.tiktok.com/v2/auth/authorize/",
@@ -94,7 +94,15 @@ export function applyTiktokStatus(entry, data) {
  *  Throws PlatformStop when TikTok must stop for this run. */
 export async function uploadToTiktok({ entry, target, accessToken, save, fetch = globalThis.fetch, sleep = pause, readChunk = readFileChunk,
   endpoints = TIKTOK_ENDPOINTS, pollEveryMs = 5000, pollTimes = 24 }) {
-  const { size: total, mime, path } = target.video;
+  const { size: total, mime } = target.video;
+  const chunk = approvedChunks(target.video.path, target.video, readChunk);
+  // The upload URL must be on TikTok's API domain, with the scheme of the init request.
+  const onUploadHost = (url) => {
+    try {
+      const upload = new URL(url), api = new URL(endpoints.init);
+      return upload.protocol === api.protocol && (upload.host === api.host || upload.hostname.endsWith(`.${api.hostname.split(".").slice(-2).join(".")}`));
+    } catch { return false; }
+  };
   const status = () => tiktokPostStatus({ publishId: entry.remote.publishId, accessToken, fetch, sleep, endpoints });
   const poll = async () => {
     entry.state = "processing";
@@ -112,9 +120,11 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
     // A run before this one stopped during the upload: ask TikTok about it.
     const answer = await status();
     if (answer.data && applyTiktokStatus(entry, answer.data)) return save();
-    if (answer.data && (entry.state === "processing" || entry.finalChunkSent)) return poll();
+    if (answer.data && (entry.state === "processing" || answer.data.uploaded_bytes === total)) return poll();
     if (answer.error && STOP_CODES.has(answer.error.code)) throw stopFor(answer.error);
-    if (entry.finalChunkSent) {
+    // TikTok has only part of the bytes, and no process sends the rest, so this upload cannot make a draft.
+    const partial = Number.isInteger(answer.data?.uploaded_bytes) && answer.data.uploaded_bytes < total;
+    if (entry.finalChunkSent && !partial) {
       entry.state = "uncertain";
       entry.error = { reason: answer.error?.code ?? "unknown", message: "The CLI sent the last bytes, and TikTok does not know the upload now. The inbox can have this video." };
       return save();
@@ -128,9 +138,9 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
   await save();
   const started = await api(endpoints.init, { source_info: { source: "FILE_UPLOAD", video_size: total, chunk_size: chunkSize, total_chunk_count: count } },
     { accessToken, fetch, sleep, what: "The TikTok upload request" });
-  if (started.error || typeof started.data.publish_id !== "string" || typeof started.data.upload_url !== "string") {
+  if (started.error || typeof started.data.publish_id !== "string" || !onUploadHost(started.data.upload_url)) {
     entry.state = "pending";
-    const error = started.error ?? { code: "no_upload_url", message: "TikTok gave no upload URL." };
+    const error = started.error ?? { code: "no_upload_url", message: "TikTok gave no usable upload URL." };
     if (STOP_CODES.has(error.code) || !started.error) { await save(); throw stopFor(error); }
     entry.state = "failed";
     entry.error = { reason: error.code, message: error.message, logId: error.logId };
@@ -146,12 +156,20 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
     const start = index * chunkSize;
     const end = index === count - 1 ? total - 1 : start + chunkSize - 1;
     const last = index === count - 1;
+    let body;
+    try { body = await chunk(start, end + 1); } catch (error) {
+      if (!(error instanceof VideoChanged)) throw error;
+      // The last bytes did not go out, so this upload makes no draft.
+      entry.state = "failed";
+      entry.error = { reason: "video-changed", message: error.message };
+      delete entry.uploadUrl;
+      return save();
+    }
     if (last) { entry.finalChunkSent = true; await save(); }
-    const body = await readChunk(path, start, end + 1);
     let answer = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        answer = await fetch(entry.uploadUrl, { method: "PUT", redirect: "manual", signal: AbortSignal.timeout(5 * 60_000),
+        answer = await fetch(entry.uploadUrl, { method: "PUT", redirect: "manual", signal: AbortSignal.timeout(uploadTimeoutMs(body.length)),
           headers: { "content-type": mime, "content-range": `bytes ${start}-${end}/${total}` }, body });
       } catch { answer = null; }
       if (answer && ![500, 502, 503, 504].includes(answer.status)) break;

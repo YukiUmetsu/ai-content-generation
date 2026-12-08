@@ -1,12 +1,14 @@
 /** The publish ledger: each approval, and the state of each upload target.
  *  It holds upload session URLs, so it is written with mode 0600. It holds no OAuth token. */
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { chmod, link, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 
-const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
-export const DEFAULT_LEDGER = join(repoRoot, "data", "publish", "ledger.json");
+/** One ledger for each user, not for each checkout, so that a second worktree cannot send a video again. */
+export const DEFAULT_LEDGER = process.platform === "darwin"
+  ? join(homedir(), "Library", "Application Support", "ContentGen", "publish", "ledger.json")
+  : join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "contentgen", "publish", "ledger.json");
 const KIND = "contentgen-publish-ledger";
 
 const emptyLedger = () => ({ kind: KIND, schemaVersion: 1, approvals: [], targets: {} });
@@ -46,24 +48,25 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
 }
 
+/** The lock file appears with its process ID in one step (a hard link), so no process reads an empty lock.
+ *  The CLI never removes a lock of another process: two processes that both remove a dead lock can both get in. */
 async function lock(path) {
   const lockPath = `${path}.lock`;
+  const mine = String(process.pid);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const handle = await open(lockPath, "wx", 0o600);
-      await handle.writeFile(String(process.pid));
-      await handle.close();
-      return () => unlink(lockPath).catch(() => {});
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const pid = Number(await readFile(lockPath, "utf8").catch(() => ""));
-      // A lock with no live process is left by a crash. Take it over once.
-      if (Number.isInteger(pid) && pid > 0 && alive(pid)) throw Error(`Another publish command (process ${pid}) uses the ledger ${path}. Wait for it to stop.`);
-      await unlink(lockPath).catch(() => {});
-    }
-  }
-  throw Error(`The ledger lock ${lockPath} cannot be taken.`);
+  const temp = `${lockPath}.${randomBytes(6).toString("hex")}.tmp`;
+  await writeFile(temp, mine, { flag: "wx", mode: 0o600 });
+  try {
+    await link(temp, lockPath);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const pid = Number(await readFile(lockPath, "utf8").catch(() => ""));
+    if (Number.isInteger(pid) && pid > 0 && alive(pid)) throw Error(`Another publish command (process ${pid}) uses the ledger ${path}. Wait for it to stop.`);
+    throw Error(`An earlier publish command (process ${pid || "unknown"}) stopped and left the lock ${lockPath}. If no publish command runs now, delete that file, then run the command again.`);
+  } finally { await unlink(temp).catch(() => {}); }
+  return async () => {
+    if (await readFile(lockPath, "utf8").catch(() => "") === mine) await unlink(lockPath).catch(() => {});
+  };
 }
 
 /** Run `work(ledger, save)` with the ledger locked. `save` writes the ledger at once, so a crash keeps each state change. */

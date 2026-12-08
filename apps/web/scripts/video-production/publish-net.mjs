@@ -38,6 +38,37 @@ export const challengeS256 = (verifier) => createHash("sha256").update(verifier)
 /** TikTok's desktop Login Kit page asks for the hex SHA-256 of the verifier. */
 export const challengeHex = (verifier) => createHash("sha256").update(verifier).digest("hex");
 
+/** The time limit for one upload request: one minute, plus one second for each 50 KB. */
+export const uploadTimeoutMs = (bytes) => 60_000 + Math.ceil(bytes / 50);
+
+/** The video file is not the approved video now. */
+export class VideoChanged extends Error {
+  constructor() { super("The video file changed after the approval. The CLI did not send its last bytes. Approve the new file, then upload again."); }
+}
+
+/** Reads the chunks of one video and hashes the bytes that go out. Before it gives the chunk that ends the
+ *  video, it proves that the bytes are the approved bytes. If not, it throws VideoChanged. */
+export function approvedChunks(path, { size, sha256 }, read = readChunk) {
+  let hash = null, next = 0;
+  return async (start, end) => {
+    try {
+      if (!hash || start !== next) {
+        // A step back, or a run that continues an earlier upload: hash the bytes before `start` again.
+        hash = createHash("sha256");
+        for (let at = 0; at < start; at += 8 * 1024 * 1024) hash.update(await read(path, at, Math.min(at + 8 * 1024 * 1024, start)));
+      }
+      const bytes = await read(path, start, end);
+      hash.update(bytes);
+      next = end;
+      if (end < size) return bytes;
+      const same = hash.digest("hex") === sha256;
+      hash = null;
+      if (same) return bytes;
+    } catch { /* A file that became shorter is not the approved file. */ }
+    throw new VideoChanged();
+  };
+}
+
 /** Bytes [start, end) of a file. */
 export async function readChunk(path, start, end) {
   const handle = await open(path, "r");

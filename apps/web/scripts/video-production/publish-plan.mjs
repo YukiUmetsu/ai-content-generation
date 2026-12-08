@@ -19,7 +19,17 @@ const FIELDS = Object.freeze({
 });
 const ID = /^[\p{L}\p{N}][\p{L}\p{N}._-]{0,79}$/u;
 const LANGUAGE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
-const ZONED_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/u;
+const ZONED_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+/** A time with Z or an offset, and with a real calendar date: Date.parse moves 2026-02-30 to March 2. */
+function zonedTime(text) {
+  const parts = typeof text === "string" && ZONED_TIME.exec(text);
+  if (!parts || !Number.isFinite(Date.parse(text))) return false;
+  const [year, month, day, hour, minute, second = 0] = parts.slice(1, 7).map(part => (part === undefined ? undefined : Number(part)));
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+    && date.getUTCHours() === hour && date.getUTCMinutes() === minute && date.getUTCSeconds() === second;
+}
 const CONTAINERS = Object.freeze({ ".mp4": ["video/mp4", "mp4"], ".m4v": ["video/mp4", "mp4"], ".mov": ["video/quicktime", "mov"], ".webm": ["video/webm", "webm"] });
 const TIKTOK_CODECS = new Set(["h264", "hevc", "vp8", "vp9"]);
 const MB = 1000 * 1000;
@@ -84,7 +94,7 @@ function youtubeFields(fields, at, errors, warnings) {
     else errors.push(`${at}.${key} must be a language tag such as "en" or "ja"`);
   }
   if (fields.publishAt !== undefined) {
-    if (typeof fields.publishAt === "string" && ZONED_TIME.test(fields.publishAt) && Number.isFinite(Date.parse(fields.publishAt))) out.publishAt = fields.publishAt;
+    if (zonedTime(fields.publishAt)) out.publishAt = fields.publishAt;
     else errors.push(`${at}.publishAt must be an ISO 8601 time with Z or an offset, such as 2026-12-10T09:00:00+09:00`);
   }
   return out;

@@ -32,7 +32,7 @@ async function setup({ youtubeFaults, tiktokFaults, tiktokOptions = { processing
   const lines = [];
   const ledgerPath = join(dir, "ledger", "ledger.json");
   const deps = {
-    log: (line) => lines.push(line), ledgerPath, now: () => NOW, sleep: async () => {}, actor: "tester",
+    log: (line) => lines.push(line), ledgerPath, now: () => NOW, sleep: async () => {}, actor: "tester", canStoreSecrets: true,
     probe: async (path) => {
       const bytes = await readFile(path);
       return { path, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), mime: "video/mp4", codec: "h264", width: 1080, height: 1920, fps: 30, seconds: 30 };
@@ -185,17 +185,58 @@ test("status asks TikTok about a draft that is still in processing", async () =>
   } finally { await s.close(); }
 });
 
-test("a live lock stops a second command; a lock without its process and a damaged ledger do as the docs say", async () => {
+test("a lock stops a second command until its owner or a person removes it; a damaged ledger is not replaced", async () => {
   const s = await setup();
   try {
     await s.run("approve", s.plan);
-    await writeFile(`${s.ledgerPath}.lock`, String(process.pid));
+    const lockPath = `${s.ledgerPath}.lock`;
+    await writeFile(lockPath, String(process.pid));
     await assert.rejects(s.run("upload", s.plan, "--allow-network"), /Another publish command/u);
-    await writeFile(`${s.ledgerPath}.lock`, "2147483646");
+    // A lock of a process that stopped: two runs that both remove it could both get in, so the CLI asks a person.
+    await writeFile(lockPath, "2147483646");
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /process 2147483646\) stopped and left the lock .*delete that file/u);
+    assert.equal(await readFile(lockPath, "utf8"), "2147483646");
+    assert.equal(s.tt.requests.length + s.yt.requests.length, 0);
+    await rm(lockPath);
     assert.deepEqual(await s.run("upload", s.plan, "--allow-network", "--platform", "tiktok"), { done: 1, notDone: 0 });
+    await assert.rejects(readFile(lockPath), { code: "ENOENT" });   // released
     await writeFile(s.ledgerPath, "{");
     await assert.rejects(s.run("approve", s.plan), /not valid JSON/u);
     assert.equal(await readFile(s.ledgerPath, "utf8"), "{");
+  } finally { await s.close(); }
+});
+
+test("check --json leaves out the upload session URLs that the ledger holds", async () => {
+  const s = await setup();
+  try {
+    const report = await s.run("check", s.plan);
+    const [yt, tt] = report.targets;
+    await s.run("approve", s.plan);
+    const ledger = await s.ledger();
+    ledger.targets[yt.key] = { platform: "youtube", state: "sending", session: { uri: "https://upload.example/session-capability" } };
+    ledger.targets[tt.key] = { platform: "tiktok", state: "sending", remote: { publishId: "p7" }, uploadUrl: "https://upload.example/upload-capability" };
+    await writeFile(s.ledgerPath, JSON.stringify(ledger));
+    s.lines.length = 0;
+    await s.run("check", s.plan, "--json");
+    const printed = s.lines.join("\n");
+    assert.ok(!printed.includes("capability"), printed);
+    assert.equal(JSON.parse(printed).targets[1].ledger.remote.publishId, "p7");
+  } finally { await s.close(); }
+});
+
+test("with no Keychain to save a new TikTok refresh token, the CLI does not ask TikTok for one", async () => {
+  const s = await setup();
+  try {
+    s.deps.canStoreSecrets = false;
+    await s.run("approve", s.plan);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /1 target\(s\) are not done/u);
+    assert.ok(s.lines.some(line => line.includes("only the macOS Keychain can save it")));
+    assert.equal(s.tt.requests.length, 0);
+    assert.equal(s.yt.sessions.size, 2);
+    let listened = false;
+    s.deps.listen = async () => { listened = true; };
+    await assert.rejects(s.run("connect", "tiktok", "--allow-network"), /macOS Keychain/u);
+    assert.equal(listened, false);
   } finally { await s.close(); }
 });
 

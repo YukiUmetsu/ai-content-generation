@@ -7,7 +7,7 @@
  *   pnpm video:publish -- status <plan.json> [--allow-network] [--json]
  *   pnpm video:publish -- connect youtube|tiktok --allow-network [--port <n>]
  *
- * check, approve, upload and status take --ledger <path> (default <repo>/data/publish/ledger.json).
+ * check, approve, upload and status take --ledger <path> (default: one ledger for each user, see publish-ledger.mjs).
  * docs/how-to-upload-drafts.md describes the plan, the target states and the platform rules.
  */
 import { execFile } from "node:child_process";
@@ -99,7 +99,7 @@ function printReport(report, log) {
       : "draft in the creator's TikTok inbox";
     log(`${target.itemId} → ${target.platform} · ${what}`);
     const v = target.video;
-    if (v) log(`  video ${basename(v.path)} · ${v.width}×${v.height} · ${v.fps} fps · ${v.seconds} s · ${megabytes(v.size)}${target.platform === "youtube" ? ` · ${target.short ? "a Short" : "not a Short"}` : ""}`);
+    if (v) log(`  video ${v.path} · ${v.width}×${v.height} · ${v.fps} fps · ${v.seconds} s · ${megabytes(v.size)}${target.platform === "youtube" ? ` · ${target.short ? "a Short" : "not a Short"}` : ""}`);
     if (target.platform === "youtube") {
       const { snippet, status } = target.metadata;
       log(`  title: ${snippet.title}`);
@@ -128,7 +128,7 @@ async function loadChecked(planPath, ledger, { probe, now }) {
 }
 
 /** Access tokens for this run. TikTok's new refresh token is saved before its access token is used. */
-function tokenSource({ env, fetch, sleep, now, readSecret, storeSecret, endpoints, log }) {
+function tokenSource({ env, fetch, sleep, now, readSecret, storeSecret, canStoreSecrets, endpoints, log }) {
   const tokens = new Map();
   const secret = (name) => readSecret(name, { env });
   return async (platform) => {
@@ -145,6 +145,8 @@ function tokenSource({ env, fetch, sleep, now, readSecret, storeSecret, endpoint
     } else {
       const [clientKey, clientSecret, refreshToken] = await Promise.all([secret("tiktok-client-key"), secret("tiktok-client-secret"), secret("tiktok-refresh-token")]);
       if (!clientKey || !clientSecret || !refreshToken) throw new PlatformStop('TikTok is not connected. Put the client key and secret in the Keychain, then run "connect tiktok --allow-network".');
+      // A refresh ends the old refresh token, so the CLI asks for one only when it can save the new one.
+      if (!canStoreSecrets) throw new PlatformStop("TikTok changes the refresh token at each use, and only the macOS Keychain can save it here. Upload to TikTok on macOS.");
       const token = await tiktokAccessToken({ clientKey, clientSecret, refreshToken, fetch, sleep, endpoints: endpoints.tiktok });
       try { await storeSecret("tiktok-refresh-token", token.refreshToken); } catch (error) {
         throw new PlatformStop(`TikTok gave a new refresh token and ended the old one, and the Keychain did not save it (${error.message}). Run "connect tiktok --allow-network" again.`);
@@ -182,9 +184,9 @@ async function upload(args, ctx) {
         entry.state = "pending";
         entry.finalChunkSent = false;
       }
-      Object.assign(entry, { itemId: target.itemId, plan: report.plan.path, planSha256: report.plan.sha256, video: target.video.path, metadataSha256: target.metadataSha256 });
-      if (target.platform === "youtube") entry.publishAt = target.metadata.status.publishAt ?? null;
-      else entry.caption = target.metadata.caption;
+      Object.assign(entry, { itemId: target.itemId, plan: report.plan.path, planSha256: report.plan.sha256, video: target.video.path });
+      // TikTok takes no metadata. uploadToYoutube records the metadata that its upload session sends.
+      if (target.platform === "tiktok") Object.assign(entry, { metadataSha256: target.metadataSha256, caption: target.metadata.caption });
       const saveEntry = () => { entry.updatedAt = new Date(now()).toISOString(); return save(); };
       try {
         const accessToken = await token(target.platform);
@@ -232,7 +234,7 @@ async function status(args, ctx) {
       }
     }
     const rows = report.targets.map(t => ({ itemId: t.itemId, platform: t.platform, state: t.ledger?.state ?? "not sent", remote: t.ledger?.remote ?? null,
-      error: t.ledger?.error ?? null, caption: t.platform === "tiktok" ? t.metadata.caption : undefined, metadataChanged: Boolean(t.ledger && t.ledger.metadataSha256 !== t.metadataSha256) }));
+      error: t.ledger?.error ?? null, caption: t.platform === "tiktok" ? t.metadata.caption : undefined, metadataChanged: t.ledger?.state === "done" && t.ledger.metadataSha256 !== t.metadataSha256 }));
     if (args.json) log(JSON.stringify(rows, null, 2));
     else for (const t of report.targets) {
       log(`${t.itemId} → ${t.platform}: ${entryLine(t.ledger)}`);
@@ -244,6 +246,7 @@ async function status(args, ctx) {
 
 async function connect(args, ctx) {
   const { log, env, readSecret, storeSecret } = ctx;
+  if (!ctx.canStoreSecrets) fail("connect saves the refresh token in the macOS Keychain, and this system has none.");
   const secret = (name) => readSecret(name, { env });
   const youtube = args.platform === "youtube";
   const [clientId, clientSecret] = await Promise.all(youtube ? [secret("youtube-client-id"), secret("youtube-client-secret")] : [secret("tiktok-client-key"), secret("tiktok-client-secret")]);
@@ -279,12 +282,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     env, log: deps.log ?? ((line) => process.stdout.write(`${line}\n`)), ledgerPath: args.ledger ?? deps.ledgerPath ?? DEFAULT_LEDGER,
     probe: deps.probe ?? probeVideo, now: deps.now ?? Date.now, fetch: deps.fetch ?? globalThis.fetch, sleep: deps.sleep ?? pause,
     readSecret: deps.readSecret ?? productionProviderKey, storeSecret: deps.storeSecret ?? storeProviderKey, openBrowser: deps.openBrowser ?? openWithSystem,
+    canStoreSecrets: deps.canStoreSecrets ?? process.platform === "darwin",
     listen: deps.listen, actor: deps.actor ?? userInfo().username, tiktokPoll: deps.tiktokPoll ?? {},
     endpoints: { youtube: deps.endpoints?.youtube ?? YOUTUBE_ENDPOINTS, tiktok: deps.endpoints?.tiktok ?? TIKTOK_ENDPOINTS },
   };
   if (args.command === "check") {
     const report = await loadChecked(args.plan, await readLedger(ctx.ledgerPath), ctx);
-    if (args.json) ctx.log(JSON.stringify(report, null, 2)); else printReport(report, ctx.log);
+    // Upload session URLs let anyone send bytes to an open upload, so the JSON leaves them out.
+    if (args.json) ctx.log(JSON.stringify(report, (key, value) => (key === "session" || key === "uploadUrl" ? undefined : value), 2));
+    else printReport(report, ctx.log);
     if (report.errorCount) fail(`The plan has ${report.errorCount} error(s).`);
     return report;
   }
