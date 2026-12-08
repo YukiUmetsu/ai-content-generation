@@ -20,6 +20,8 @@ Commerce-neutral model: local products/variants/offers and optional provider ref
 
 `prepare(package, destination)` checks exact asset versions, source licensing, citations, localizations, page metadata, canonical URL and QA; creates preview/branch/PR or a local export. `approve(publish_plan)` binds actor/time/revision/destination; `publish` acts once via provider adapter with idempotency and auditable remote reference; partial failures are resumable and do **not** silently repost. Git/draft export is MVP. Publishing targets (MDX site, CMS, YouTube, newsletter) are optional plugins with platform-specific capabilities and actual authorization. Read destination code/schema before implementation; never assume API support from the site's home URL.
 
+The first video destination is a local CLI that uploads private YouTube videos and TikTok inbox drafts, with an approval and an idempotency ledger. It is not a Rust provider adapter yet. Refer to [how-to-upload-drafts](how-to-upload-drafts.md).
+
 **Article package:** `article.mdx` + typed frontmatter/metadata + sanitized HTML if needed + images in supported formats + alt/captions + structured data + source manifest + internal link/canonical plan + QA report. **Video package:** scripted scene/timeline, voice/caption tracks, rendered MP4, cover thumbnails, rights and render manifest. **Course product:** objective map, ordered lessons/exercises/media, student downloads, verified answer keys and immutable release record.
 
 ## Product-led content and analytics
