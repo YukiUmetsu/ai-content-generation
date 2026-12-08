@@ -82,8 +82,8 @@ test("an upload needs an approval of this plan and these videos, and sends each 
     assert.equal(s.yt.sessions.size, 2);
     assert.equal(s.tt.uploads.size, 1);
     assert.deepEqual(s.yt.sessions.get("s1").metadata.status.publishAt, "2026-12-10T00:00:00.000Z");
-    // The CLI proves that the Keychain takes a write before the refresh, and saves the new refresh token before the first upload request.
-    assert.deepEqual(s.stored.map(x => [x.name, x.value, x.requestsBefore]), [["tiktok-refresh-token", "tt-refresh-0", []], ["tiktok-refresh-token", "tt-refresh-1", ["/token"]]]);
+    // TikTok's new refresh token is in the Keychain before the first upload request.
+    assert.deepEqual(s.stored.map(x => [x.name, x.value, x.requestsBefore]), [["tiktok-refresh-token", "tt-refresh-1", ["/token"]]]);
     assert.ok(s.lines.some(line => line.includes("Paste this caption: 水 #kanji")));
 
     const saved = await readFile(s.ledgerPath, "utf8");
@@ -224,17 +224,23 @@ test("check --json leaves out the upload session URLs that the ledger holds", as
   } finally { await s.close(); }
 });
 
-test("when the Keychain does not take a write, the CLI does not ask TikTok for a new refresh token", async () => {
+test("TikTok uses a refresh token only from the Keychain, and stops when the Keychain does not save the new one", async () => {
   const s = await setup();
   try {
-    // A locked Keychain: the refresh token comes from the environment, but a new one cannot be saved.
-    s.deps.storeSecret = async () => { throw Error("User interaction is not allowed."); };
     await s.run("approve", s.plan);
-    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /1 target\(s\) are not done/u);
-    assert.ok(s.lines.some(line => line.includes("The Keychain does not take the TikTok refresh token now (User interaction is not allowed.)")));
+    // A locked Keychain gives no refresh token. The CLI cannot save a new token, so it does not use the token in the environment.
+    s.deps.readSecret = async (name, { env }) => (name === "tiktok-refresh-token" ? env.CONTENTGEN_TIKTOK_REFRESH_TOKEN ?? "" : s.secrets[name] ?? "");
+    await assert.rejects(main(["upload", s.plan, "--allow-network"], { CONTENTGEN_TIKTOK_REFRESH_TOKEN: "tt-refresh-0" }, s.deps), /1 target\(s\) are not done/u);
+    assert.ok(s.lines.some(line => line.includes("the Keychain gives no TikTok refresh token")));
     assert.equal(s.tt.requests.length, 0);
-    assert.equal(s.secrets["tiktok-refresh-token"], "tt-refresh-0");
     assert.equal(s.yt.sessions.size, 2);
+
+    // The Keychain gives the token but does not save the new one: the CLI sends no video with the access token.
+    s.deps.readSecret = async (name) => s.secrets[name] ?? "";
+    s.deps.storeSecret = async () => { throw Error("User interaction is not allowed."); };
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /1 target\(s\) are not done/u);
+    assert.ok(s.lines.some(line => line.includes("the Keychain did not save it (User interaction is not allowed.)")));
+    assert.deepEqual(s.tt.requests.map(r => r.path), ["/token"]);
     s.deps.canStoreSecrets = false;
     let listened = false;
     s.deps.listen = async () => { listened = true; };

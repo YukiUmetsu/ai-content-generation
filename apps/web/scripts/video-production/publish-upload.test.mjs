@@ -108,6 +108,44 @@ test("YouTube: a retry of the last chunk sends the same bytes, so a file read er
   } finally { await yt.close(); }
 });
 
+test("YouTube: after the last bytes went out, a refusal or a session with all bytes is uncertain, not failed", async () => {
+  // YouTube takes the last bytes, but the answer and the next question are lost. Then it refuses the second send.
+  let finalPuts = 0, asks = 0;
+  const yt = await fakeYoutube({ put: (record, res, session) => {
+    const range = record.headers["content-range"];
+    if (range === "bytes */20" && ++asks === 1) { res.destroy(); return true; }
+    if (range !== "bytes 16-19/20" || ++finalPuts > 1) return false;
+    session.data = Buffer.concat([session.data, record.body]);
+    res.destroy();
+    return true;
+  } });
+  try {
+    const { entry, save } = tracked();
+    await uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(finalPuts, 2);
+    assert.equal(entry.state, "uncertain");
+    assert.equal(entry.error.status, 400);
+
+    // A later run: the old session says 308 with all bytes. The CLI does not start a second upload.
+    const full = tracked({ state: "sending", session: { uri: `${yt.base}/session/s1` }, finalChunkSent: true });
+    yt.sessions.get("s1").total = 21;   // the fake now answers 308 for the 20 bytes that it has
+    const before = yt.requests.length;
+    await uploadToYoutube({ ...full, target: ytTarget(), accessToken: "A", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(full.entry.state, "uncertain");
+    assert.equal(full.entry.error.reason, "session-has-all-bytes");
+    assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"]), ["bytes */20"]);
+
+    // --retry-uncertain starts again. A refused start then fails the target: no bytes of the new session went out.
+    const retry = tracked({ state: "uncertain", finalChunkSent: true });
+    const refuse = await fakeYoutube({ init: (record, res) => { reply(res, 400, { error: { code: 400, message: "m", errors: [{ reason: "invalidTitle" }] } }); return true; } });
+    try {
+      await uploadToYoutube({ ...retry, target: ytTarget(), accessToken: "A", sleep, now: () => NOW, readChunk, endpoints: refuse.endpoints, chunkSize: 8 });
+      assert.equal(retry.entry.state, "failed");
+      assert.equal(retry.entry.error.reason, "invalidTitle");
+    } finally { await refuse.close(); }
+  } finally { await yt.close(); }
+});
+
 test("YouTube: an expired session before the last bytes starts again; after the last bytes it is uncertain", async () => {
   const yt = await fakeYoutube();
   try {

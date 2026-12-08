@@ -143,12 +143,11 @@ function tokenSource({ env, fetch, sleep, now, readSecret, storeSecret, endpoint
         await storeSecret("youtube-refresh-token", token.refreshToken).catch(error => log(`warning: Google gave a new refresh token, and the Keychain did not save it: ${error.message}`));
       accessToken = token.accessToken;
     } else {
-      const [clientKey, clientSecret, refreshToken] = await Promise.all([secret("tiktok-client-key"), secret("tiktok-client-secret"), secret("tiktok-refresh-token")]);
-      if (!clientKey || !clientSecret || !refreshToken) throw new PlatformStop('TikTok is not connected. Put the client key and secret in the Keychain, then run "connect tiktok --allow-network".');
-      // A refresh ends the old refresh token. Write the current token again first, to prove that the Keychain takes the new one.
-      try { await storeSecret("tiktok-refresh-token", refreshToken); } catch (error) {
-        throw new PlatformStop(`The Keychain does not take the TikTok refresh token now (${error.message}), so the CLI did not refresh it. TikTok uploads need an unlocked macOS Keychain.`);
-      }
+      // A refresh ends the old refresh token, and only the Keychain can save the new one. Thus the refresh token comes only from
+      // the Keychain, with no environment fallback: a Keychain that the CLI cannot read cannot save the new token either.
+      const [clientKey, clientSecret, refreshToken] = await Promise.all([secret("tiktok-client-key"), secret("tiktok-client-secret"), readSecret("tiktok-refresh-token", { env: {} })]);
+      if (!clientKey || !clientSecret) throw new PlatformStop('TikTok is not connected. Put the client key and secret in the Keychain, then run "connect tiktok --allow-network".');
+      if (!refreshToken) throw new PlatformStop('TikTok is not connected, or the macOS Keychain is locked: the Keychain gives no TikTok refresh token. Unlock it, or run "connect tiktok --allow-network".');
       const token = await tiktokAccessToken({ clientKey, clientSecret, refreshToken, fetch, sleep, endpoints: endpoints.tiktok });
       try { await storeSecret("tiktok-refresh-token", token.refreshToken); } catch (error) {
         throw new PlatformStop(`TikTok gave a new refresh token and ended the old one, and the Keychain did not save it (${error.message}). Run "connect tiktok --allow-network" again.`);

@@ -57,7 +57,8 @@ async function refused(response, entry, save) {
     await save();
     throw new PlatformStop(`YouTube stopped uploads for now (${reason}${message ? `: ${message}` : ""}). The remaining videos stay unsent. Run upload again later.`);
   }
-  entry.state = "failed";
+  // After the last bytes went out once, a refusal does not prove that YouTube has no video.
+  entry.state = entry.finalChunkSent ? "uncertain" : "failed";
   entry.error = { status: response.status, reason, message };
   delete entry.session;
   await save();
@@ -112,6 +113,13 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
       delete entry.session;
       return save();
     }
+    if (answer.status === 308 && confirmedEnd(answer) + 1 >= total) {
+      await answer.body?.cancel().catch(() => {});
+      entry.state = "uncertain";
+      entry.error = { reason: "session-has-all-bytes", message: "The upload session has all bytes, but it gave no video ID. YouTube can have this video." };
+      delete entry.session;
+      return save();
+    }
     if (answer.status !== 404 && answer.status !== 308) return refused(answer, entry, save);
     await answer.body?.cancel().catch(() => {});
     // 308 or 404: the session has only part of the bytes, or it expired, so it makes no video. Start a new one.
@@ -126,6 +134,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
     return save();
   }
   entry.state = "starting";
+  entry.finalChunkSent = false;
   delete entry.error;
   await save();
   const started = await requestWithRetry(fetch, `${endpoints.upload}?uploadType=resumable&part=snippet,status`, {
@@ -145,7 +154,6 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
   // The metadata that this session sent. A video from this session has it, whatever the plan says later.
   entry.metadataSha256 = target.metadataSha256;
   entry.publishAt = publishAt ?? null;
-  entry.finalChunkSent = false;
   await save();
 
   const uri = entry.session.uri;
@@ -168,7 +176,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
     if (!answer || [500, 502, 503, 504].includes(answer.status)) {
       // Interrupted: wait, then ask the session where to continue.
       failed = true;
-      if (++failures > 3) throw new PlatformStop("The YouTube upload stopped after 3 failed tries. Run upload again to continue it.");
+      if (++failures > 3) throw new PlatformStop("The YouTube upload stopped after 3 failed tries. Run upload again later.");
       await answer?.body?.cancel().catch(() => {});
       await sleep(1000 * 4 ** (failures - 1));
       answer = await ask(uri);
@@ -180,7 +188,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
       const next = confirmedEnd(answer) + 1;
       // A 308 that takes no new bytes counts as a failed try, so a session that never moves cannot hold the run.
       if (next > offset) failures = 0;
-      else if (!failed && ++failures > 3) throw new PlatformStop("YouTube did not take the video bytes after 3 tries. Run upload again to continue it.");
+      else if (!failed && ++failures > 3) throw new PlatformStop("YouTube did not take the video bytes after 3 tries. Run upload again later.");
       offset = next;
       continue;
     }

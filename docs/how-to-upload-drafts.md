@@ -53,8 +53,8 @@ Each target moves through these states:
 
 A target becomes `uncertain` when the CLI cannot prove whether a video exists:
 
-- The CLI sent the last bytes and lost the answer. Then the upload session expired, or TikTok does not know the upload.
-- YouTube finished the upload but gave no video ID.
+- The CLI sent the last bytes and lost the answer. Then the upload session expired, YouTube refused a second send, or TikTok does not know the upload.
+- YouTube finished the upload but gave no video ID, or an old upload session has all bytes but did not finish.
 
 Then the platform can have the video. The CLI does not send it again by itself, because a second upload can make a duplicate post.
 
@@ -102,7 +102,7 @@ If the old session got all bytes, the video exists with the metadata that the se
   - At most 10 minutes and 4 GB.
 
   Most accounts can post 3 minutes, so `check` gives a warning above 3 minutes.
-- **Tokens.** An access token lasts 2 hours and a refresh token 180 days. Each refresh gives a new refresh token and ends the old one. Before a refresh, the CLI writes the current token to the Keychain again, to make sure that the Keychain takes a write. If that write fails, it stops before the refresh. After the refresh, it saves the new token before it uploads.
+- **Tokens.** An access token lasts 2 hours and a refresh token 180 days. Each refresh gives a new refresh token and ends the old one. Thus the CLI reads the refresh token only from the Keychain, which must also save the new token. It saves the new token before it uploads. If the save fails, it stops. If the answer to a refresh is lost, the new token is lost too. Then run `connect tiktok` again.
 - **App review.** TikTok must approve your app for the `video.upload` scope. TikTok's [guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines) list "a utility tool to help upload contents to the account(s) you or your team manages" as not acceptable. Thus TikTok can refuse the review of a private tool. It is not confirmed if a sandbox or an unaudited app can use the upload flow.
 - **Not in this version:** Direct Post (publish with a caption and privacy). It needs an audited app. It also has no schedule field. Unaudited apps can post only as private.
 
@@ -110,7 +110,7 @@ If the old session got all bytes, the video exists with the metadata that the se
 
 ### Credentials
 
-The CLI reads secrets from the macOS Keychain (service `com.contentgen.local.credentials`). An environment variable is the fallback for each Keychain item. The CLI never writes a secret to the plan, the ledger or the log.
+The CLI reads secrets from the macOS Keychain (service `com.contentgen.local.credentials`). An environment variable is the fallback for each Keychain item, except the TikTok refresh token. The CLI never writes a secret to the plan, the ledger or the log.
 
 | Keychain account | Environment variable | Holds |
 |---|---|---|
@@ -119,7 +119,7 @@ The CLI reads secrets from the macOS Keychain (service `com.contentgen.local.cre
 | `youtube-upload-refresh-token` | `CONTENTGEN_YOUTUBE_REFRESH_TOKEN` | Written by `connect youtube` |
 | `tiktok-client-key` | `CONTENTGEN_TIKTOK_CLIENT_KEY` | TikTok client key |
 | `tiktok-client-secret` | `CONTENTGEN_TIKTOK_CLIENT_SECRET` | TikTok client secret |
-| `tiktok-refresh-token` | `CONTENTGEN_TIKTOK_REFRESH_TOKEN` | Written by `connect tiktok` |
+| `tiktok-refresh-token` | None. The CLI must save each new token in the Keychain. | Written by `connect tiktok` |
 
 To put a client ID or a secret in the Keychain, use this command. Give no value after `-w`, so `security` asks for the value and it does not go into the shell history.
 
