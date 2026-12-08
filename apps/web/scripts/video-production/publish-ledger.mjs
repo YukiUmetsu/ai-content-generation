@@ -61,7 +61,8 @@ async function lock(path) {
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
     const pid = Number(await readFile(lockPath, "utf8").catch(() => ""));
-    if (Number.isInteger(pid) && pid > 0 && alive(pid)) throw Error(`Another publish command (process ${pid}) uses the ledger ${path}. Wait for it to stop.`);
+    if (Number.isInteger(pid) && pid > 0 && alive(pid))
+      throw Error(`Another publish command (process ${pid}) uses the ledger ${path}. Wait for it to stop. If process ${pid} is not a publish command, delete ${lockPath}.`);
     throw Error(`An earlier publish command (process ${pid || "unknown"}) stopped and left the lock ${lockPath}. If no publish command runs now, delete that file, then run the command again.`);
   } finally { await unlink(temp).catch(() => {}); }
   return async () => {

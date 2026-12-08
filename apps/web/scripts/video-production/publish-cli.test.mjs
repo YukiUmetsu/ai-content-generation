@@ -82,8 +82,8 @@ test("an upload needs an approval of this plan and these videos, and sends each 
     assert.equal(s.yt.sessions.size, 2);
     assert.equal(s.tt.uploads.size, 1);
     assert.deepEqual(s.yt.sessions.get("s1").metadata.status.publishAt, "2026-12-10T00:00:00.000Z");
-    // TikTok's new refresh token is in the Keychain before the first upload request.
-    assert.deepEqual(s.stored.map(x => [x.name, x.value, x.requestsBefore]), [["tiktok-refresh-token", "tt-refresh-1", ["/token"]]]);
+    // The CLI proves that the Keychain takes a write before the refresh, and saves the new refresh token before the first upload request.
+    assert.deepEqual(s.stored.map(x => [x.name, x.value, x.requestsBefore]), [["tiktok-refresh-token", "tt-refresh-0", []], ["tiktok-refresh-token", "tt-refresh-1", ["/token"]]]);
     assert.ok(s.lines.some(line => line.includes("Paste this caption: 水 #kanji")));
 
     const saved = await readFile(s.ledgerPath, "utf8");
@@ -191,7 +191,7 @@ test("a lock stops a second command until its owner or a person removes it; a da
     await s.run("approve", s.plan);
     const lockPath = `${s.ledgerPath}.lock`;
     await writeFile(lockPath, String(process.pid));
-    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /Another publish command/u);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /Another publish command .*delete .*ledger\.json\.lock/u);
     // A lock of a process that stopped: two runs that both remove it could both get in, so the CLI asks a person.
     await writeFile(lockPath, "2147483646");
     await assert.rejects(s.run("upload", s.plan, "--allow-network"), /process 2147483646\) stopped and left the lock .*delete that file/u);
@@ -224,15 +224,18 @@ test("check --json leaves out the upload session URLs that the ledger holds", as
   } finally { await s.close(); }
 });
 
-test("with no Keychain to save a new TikTok refresh token, the CLI does not ask TikTok for one", async () => {
+test("when the Keychain does not take a write, the CLI does not ask TikTok for a new refresh token", async () => {
   const s = await setup();
   try {
-    s.deps.canStoreSecrets = false;
+    // A locked Keychain: the refresh token comes from the environment, but a new one cannot be saved.
+    s.deps.storeSecret = async () => { throw Error("User interaction is not allowed."); };
     await s.run("approve", s.plan);
     await assert.rejects(s.run("upload", s.plan, "--allow-network"), /1 target\(s\) are not done/u);
-    assert.ok(s.lines.some(line => line.includes("only the macOS Keychain can save it")));
+    assert.ok(s.lines.some(line => line.includes("The Keychain does not take the TikTok refresh token now (User interaction is not allowed.)")));
     assert.equal(s.tt.requests.length, 0);
+    assert.equal(s.secrets["tiktok-refresh-token"], "tt-refresh-0");
     assert.equal(s.yt.sessions.size, 2);
+    s.deps.canStoreSecrets = false;
     let listened = false;
     s.deps.listen = async () => { listened = true; };
     await assert.rejects(s.run("connect", "tiktok", "--allow-network"), /macOS Keychain/u);

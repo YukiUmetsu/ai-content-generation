@@ -46,26 +46,25 @@ export class VideoChanged extends Error {
   constructor() { super("The video file changed after the approval. The CLI did not send its last bytes. Approve the new file, then upload again."); }
 }
 
-/** Reads the chunks of one video and hashes the bytes that go out. Before it gives the chunk that ends the
- *  video, it proves that the bytes are the approved bytes. If not, it throws VideoChanged. */
+/** Reads the chunks of one upload session and hashes the bytes that go out. Before it gives the chunk that
+ *  ends the video, it proves that the platform has the approved bytes. If not, it throws VideoChanged.
+ *  The hash comes only from sent bytes: the file is never read again for bytes before `start`. */
 export function approvedChunks(path, { size, sha256 }, read = readChunk) {
-  let hash = null, next = 0;
+  let before = createHash("sha256"), last = null;   // `before` hashes the sent bytes before `last.start`
   return async (start, end) => {
-    try {
-      if (!hash || start !== next) {
-        // A step back, or a run that continues an earlier upload: hash the bytes before `start` again.
-        hash = createHash("sha256");
-        for (let at = 0; at < start; at += 8 * 1024 * 1024) hash.update(await read(path, at, Math.min(at + 8 * 1024 * 1024, start)));
-      }
-      const bytes = await read(path, start, end);
-      hash.update(bytes);
-      next = end;
-      if (end < size) return bytes;
-      const same = hash.digest("hex") === sha256;
-      hash = null;
-      if (same) return bytes;
-    } catch { /* A file that became shorter is not the approved file. */ }
-    throw new VideoChanged();
+    // A retry of the same bytes gets the same buffer, so a read error after the last bytes went out cannot hide a video that exists.
+    if (last?.start === start && last.end === end) return last.bytes;
+    // The platform keeps the bytes before `start`. They must be bytes that the CLI sent: from the start of the last chunk to its end.
+    if (last ? start < last.start || start > last.end : start !== 0)
+      throw new PlatformStop("The platform gave an upload position that the CLI cannot check against the sent bytes. Run upload again later.");
+    const at = before.copy();
+    if (last) at.update(last.bytes.subarray(0, start - last.start));
+    // A read error, or a file that became shorter, is not the approved file.
+    const bytes = await read(path, start, end).catch(() => { throw new VideoChanged(); });
+    if (end === size && at.copy().update(bytes).digest("hex") !== sha256) throw new VideoChanged();
+    before = at;
+    last = { start, end, bytes };
+    return bytes;
   };
 }
 

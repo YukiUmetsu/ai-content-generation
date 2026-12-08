@@ -62,7 +62,7 @@ test("YouTube: an interrupted chunk asks the session where to go on, and the vid
   } finally { await yt.close(); }
 });
 
-test("YouTube: a later run continues a saved session from the bytes that YouTube has", async () => {
+test("YouTube: a later run sends the whole video in a new session, because it cannot prove the bytes of the old one", async () => {
   const yt = await fakeYoutube();
   try {
     // The process stops before its third save (the one before the last bytes). The next run gets the last saved entry.
@@ -75,10 +75,36 @@ test("YouTube: a later run continues a saved session from the bytes that YouTube
     const second = tracked(persisted);
     const before = yt.requests.length;
     await uploadToYoutube({ ...second, target: ytTarget(), accessToken: "B", sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 });
-    assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"]), ["bytes */20", "bytes 16-19/20"]);
-    assert.equal(yt.requests.filter(r => r.method === "POST").length, 1);   // no second session
+    assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"] ?? r.method), ["bytes */20", "POST", "bytes 0-7/20", "bytes 8-15/20", "bytes 16-19/20"]);
     assert.equal(second.entry.state, "done");
-    assert.deepEqual(yt.sessions.get("s1").data, VIDEO);
+    assert.equal(second.entry.remote.videoId, "video-s2");
+    assert.equal(yt.sessions.get("s1").data.length, 16);   // the old session never gets its last bytes, so it makes no video
+    assert.deepEqual(yt.sessions.get("s2").data, VIDEO);
+  } finally { await yt.close(); }
+});
+
+test("YouTube: a retry of the last chunk sends the same bytes, so a file read error then cannot hide the video", async () => {
+  // YouTube takes the last bytes, but the answer and the next question are lost.
+  let finalPuts = 0, asks = 0, finalReads = 0;
+  const yt = await fakeYoutube({ put: (record, res, session) => {
+    const range = record.headers["content-range"];
+    if (range === "bytes */20" && ++asks === 1) { res.destroy(); return true; }
+    if (range !== "bytes 16-19/20") return false;
+    if (++finalPuts === 1) { session.data = Buffer.concat([session.data, record.body]); res.destroy(); return true; }
+    reply(res, 201, { id: "video-s1", status: { uploadStatus: "uploaded", privacyStatus: "private" } });
+    return true;
+  } });
+  try {
+    const flaky = async (path, start, end) => { if (start === 16 && ++finalReads > 1) throw Error("EIO"); return readChunk(path, start, end); };
+    const { entry, states, save } = tracked();
+    await uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk: flaky, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.deepEqual(yt.requests.slice(1).map(r => r.headers["content-range"]), ["bytes 0-7/20", "bytes 8-15/20", "bytes 16-19/20", "bytes */20", "bytes 16-19/20"]);
+    assert.deepEqual(yt.requests[5].body, VIDEO.subarray(16));
+    assert.equal(finalReads, 1);
+    assert.equal(entry.state, "done");
+    assert.equal(entry.remote.videoId, "video-s1");
+    assert.ok(!states.includes("failed"));
+    assert.equal(yt.requests.filter(r => r.method === "POST").length, 1);
   } finally { await yt.close(); }
 });
 
@@ -155,7 +181,7 @@ test("YouTube: a later run never finishes an old session with metadata that is n
     assert.equal(finished.entry.publishAt, "2026-12-10T00:00:00.000Z");
     assert.equal(finished.entry.metadataSha256, ytTarget().metadataSha256);
 
-    // A schedule that is now too near: the unfinished session is left, and nothing is sent.
+    // A schedule that is now too near: the unfinished session is dropped, and no bytes are sent.
     const late = tracked(structuredClone(persisted));
     const before = yt.requests.length;
     yt.sessions.get("s1").data = VIDEO.subarray(0, 16);
@@ -191,6 +217,46 @@ test("YouTube: a session that never takes bytes, or confirms bytes the video doe
     await assert.rejects(uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk, endpoints: beyond.endpoints, chunkSize: 8 }),
       (error) => error instanceof PlatformStop && /does not fit the video/u.test(error.message));
   } finally { await beyond.close(); }
+});
+
+test("YouTube: after a 308 for part of a chunk, the hash holds the bytes that went out, not a new read of the file", async () => {
+  // The first read gets bytes that a render writes at that time. Later reads get the approved bytes.
+  let reads = 0, cut = false;
+  const rendering = async (path, start, end) => (++reads === 1 ? Buffer.alloc(end - start, 0x58) : readChunk(path, start, end));
+  const yt = await fakeYoutube({ put: (record, res, session) => {
+    if (cut || record.headers["content-range"] !== "bytes 8-15/20") return false;
+    cut = true;   // YouTube keeps only 4 bytes of this chunk.
+    session.data = Buffer.concat([session.data, record.body.subarray(0, 4)]);
+    res.writeHead(308, { range: "bytes=0-11" });
+    res.end();
+    return true;
+  } });
+  try {
+    const { entry, save } = tracked();
+    await uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk: rendering, endpoints: yt.endpoints, chunkSize: 8 });
+    assert.equal(entry.state, "failed");
+    assert.equal(entry.error.reason, "video-changed");
+    assert.equal(yt.sessions.get("s1").data.length, 12);   // the last bytes never went out
+    assert.equal(reads, 3);   // [0,8), [8,16) and [12,20): no new read of the bytes before 12
+  } finally { await yt.close(); }
+});
+
+test("YouTube: a 308 position before the last chunk, or after it, stops the run before more bytes go out", async () => {
+  for (const [range, at] of [["bytes 8-15/20", "bytes=0-3"], ["bytes 0-7/20", "bytes=0-9"]]) {
+    const yt = await fakeYoutube({ put: (record, res) => {
+      if (record.headers["content-range"] !== range) return false;
+      res.writeHead(308, { range: at });
+      res.end();
+      return true;
+    } });
+    try {
+      const { entry, save } = tracked();
+      await assert.rejects(uploadToYoutube({ entry, target: ytTarget(), accessToken: "A", save, sleep, now: () => NOW, readChunk, endpoints: yt.endpoints, chunkSize: 8 }),
+        (error) => error instanceof PlatformStop && /cannot check against the sent bytes/u.test(error.message));
+      assert.equal(yt.requests.at(-1).headers["content-range"], range);
+      assert.equal(entry.state, "sending");   // the next run starts a new session
+    } finally { await yt.close(); }
+  }
 });
 
 test("a video file that changes during the upload never gets its last bytes sent", async () => {

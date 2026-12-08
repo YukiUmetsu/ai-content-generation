@@ -45,7 +45,7 @@ Each target moves through these states:
 |---|---|---|
 | `pending`, or no entry | Nothing sent. | Sends it. |
 | `starting` | The CLI asked for an upload session. No video bytes went out. | Starts again. A session with no bytes makes no video. |
-| `sending` | Bytes go out on a saved session. | YouTube: asks the session for its received bytes and continues (see below). TikTok: asks the post status. If TikTok has all bytes, it waits for the draft. If TikTok has only part of the bytes, it starts again. |
+| `sending` | Bytes go out on a saved session. | YouTube: asks the session if it has all bytes. If not, it sends the whole video in a new session (see below). TikTok: asks the post status. If TikTok has all bytes, it waits for the draft. If TikTok has only part of the bytes, it starts again. |
 | `processing` | TikTok has all bytes and processes the video. | Asks the post status. |
 | `done` | YouTube gave a video ID, or TikTok put the draft in the inbox. | Skips it. |
 | `failed` | The platform refused the target. The ledger holds the reason. | Sends it again. |
@@ -58,7 +58,9 @@ A target becomes `uncertain` when the CLI cannot prove whether a video exists:
 
 Then the platform can have the video. The CLI does not send it again by itself, because a second upload can make a duplicate post.
 
-A YouTube upload session holds the metadata that the CLI sent when the session started. A later run continues the session only in two conditions: the plan has the same metadata, and `publishAt` is 15 minutes or more away. If not, the run leaves the session and starts a new one with the approved metadata. A session with part of the bytes makes no video. If the old session got all bytes, the video exists with the old metadata. Then `check` says that the metadata changed after the upload.
+A later run does not continue an unfinished YouTube session. The file can change between two runs, so the CLI cannot prove which bytes the earlier run sent. The run asks the session if it has all bytes. If not, the run leaves the session and sends the whole video in a new session with the approved metadata. A session with part of the bytes makes no video.
+
+If the old session got all bytes, the video exists with the metadata that the session started with. Then `check` says that the metadata changed after the upload.
 
 ### Stops and retries
 
@@ -68,7 +70,7 @@ A YouTube upload session holds the metadata that the CLI sent when the session s
 
 ### YouTube
 
-- The CLI uses the [resumable upload protocol](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol). It sends 8 MiB chunks. After an interruption, it asks the session for the received bytes and continues from there.
+- The CLI uses the [resumable upload protocol](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol). It sends 8 MiB chunks. After an interruption in a run, it asks the session for the received bytes and continues from there. If that position is not in the last chunk that the CLI sent, the CLI cannot check the bytes. Then it stops YouTube for the run. A later run does not continue the session.
 - The request always sets `status.privacyStatus` to `private`. YouTube makes a video **public** when this field is not given.
 - **Schedule.** `publishAt` must be an ISO 8601 time with `Z` or an offset, such as `2026-12-10T09:00:00+09:00`, and a real calendar date. YouTube publishes a video at once when `publishAt` is in the past. Thus the CLI refuses a `publishAt` less than 15 minutes after the check or the start of each upload.
 - **Shorts.** YouTube has no API field for Shorts. YouTube makes a video a Short when it is 3 minutes or shorter and square or vertical. `check` says if a video will be a Short.
@@ -100,7 +102,7 @@ A YouTube upload session holds the metadata that the CLI sent when the session s
   - At most 10 minutes and 4 GB.
 
   Most accounts can post 3 minutes, so `check` gives a warning above 3 minutes.
-- **Tokens.** An access token lasts 2 hours and a refresh token 180 days. Each refresh gives a new refresh token and ends the old one. The CLI saves the new token in the Keychain before it uploads. If the save fails, it stops.
+- **Tokens.** An access token lasts 2 hours and a refresh token 180 days. Each refresh gives a new refresh token and ends the old one. Before a refresh, the CLI writes the current token to the Keychain again, to make sure that the Keychain takes a write. If that write fails, it stops before the refresh. After the refresh, it saves the new token before it uploads.
 - **App review.** TikTok must approve your app for the `video.upload` scope. TikTok's [guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines) list "a utility tool to help upload contents to the account(s) you or your team manages" as not acceptable. Thus TikTok can refuse the review of a private tool. It is not confirmed if a sandbox or an unaudited app can use the upload flow.
 - **Not in this version:** Direct Post (publish with a caption and privacy). It needs an audited app. It also has no schedule field. Unaudited apps can post only as private.
 
@@ -205,6 +207,7 @@ pnpm video:publish -- connect tiktok --allow-network --port 3455
 - The ledger is a local file of the CLI. The Studio and the Rust Jobs do not show uploads yet. Move the ledger into Rust Jobs and SQLite when the Studio gets a publish step.
 - An approval is a ledger record with the OS user name. It does not prove that a person approved: any process that can run the CLI can approve. Do not let an agent run `approve` without your instruction.
 - An approval does not name the YouTube channel or the TikTok account. If you run `connect` with another account after the approval, `upload` sends the videos to that account.
+- A later run sends an unfinished YouTube video again from the first byte. For long videos, record a hash of each sent chunk in the ledger, so that a later run can continue the session.
 - The plan has no schedule generator. Write `publishAt` for each item, or make the plan with a script.
 - If YouTube processing rejects a video after upload, the CLI does not see it. Check YouTube Studio.
 

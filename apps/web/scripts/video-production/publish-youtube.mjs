@@ -98,9 +98,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
   // The access token and the bytes go only to the upload host that the upload request went to.
   const onUploadHost = (uri) => { try { return new URL(uri, endpoints.upload).origin === new URL(endpoints.upload).origin; } catch { return false; } };
   const publishAt = target.metadata.status.publishAt;
-  const tooSoon = () => publishAt && Date.parse(publishAt) - now() < MIN_PUBLISH_LEAD_MS;
 
-  let offset = null;
   if (entry.state === "sending" && entry.session?.uri) {
     // A run before this one stopped during the upload: ask the session what it has.
     if (!onUploadHost(entry.session.uri)) throw new PlatformStop("The ledger names an upload session that is not on the YouTube upload host. The CLI sent nothing. Check the ledger.");
@@ -108,59 +106,57 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
     if (!answer) throw new PlatformStop("YouTube did not answer about an earlier upload. Run upload again later.");
     // A finished session made a video with the metadata of its start. The entry keeps that metadata.
     if (answer.status === 200 || answer.status === 201) return finish(answer, entry, save);
-    if (answer.status === 308) {
-      await answer.body?.cancel().catch(() => {});
-      // A session with only part of the bytes makes no video. Continue it only with the approved metadata and a schedule that is still ahead.
-      if (entry.metadataSha256 === target.metadataSha256 && !tooSoon()) offset = confirmedEnd(answer) + 1;
-      else delete entry.session;
-    } else if (answer.status === 404 && entry.finalChunkSent) {
+    if (answer.status === 404 && entry.finalChunkSent) {
       entry.state = "uncertain";
       entry.error = { reason: "session-expired-after-last-bytes", message: "The CLI sent the last bytes, lost the answer, and the session expired. YouTube can have this video." };
       delete entry.session;
       return save();
-    } else if (answer.status !== 404) return refused(answer, entry, save);
-    // 404 before the last bytes: the session expired and made no video. Start a new one.
-  }
-  if (offset === null) {
-    if (tooSoon()) {
-      entry.state = "failed";
-      entry.error = { reason: "publish-at-too-soon", message: "publishAt is less than 15 minutes away. Change it in the plan and approve again." };
-      delete entry.session;
-      return save();
     }
-    entry.state = "starting";
-    delete entry.error;
-    await save();
-    const started = await requestWithRetry(fetch, `${endpoints.upload}?uploadType=resumable&part=snippet,status`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json; charset=UTF-8", "x-upload-content-length": String(total), "x-upload-content-type": mime },
-      body: JSON.stringify(target.metadata),
-    }, { sleep, what: "The YouTube upload request" });
-    if (started.status !== 200) return refused(started, entry, save);
-    const uri = started.headers.get("location");
-    if (!uri || !onUploadHost(uri)) {
-      entry.state = "pending";
-      await save();
-      throw new PlatformStop("YouTube gave no usable upload session. Run upload again later.");
-    }
-    entry.state = "sending";
-    entry.session = { uri: new URL(uri, endpoints.upload).toString(), startedAt: new Date(now()).toISOString() };
-    // The metadata that this session sent. A video from this session has it, whatever the plan says later.
-    entry.metadataSha256 = target.metadataSha256;
-    entry.publishAt = publishAt ?? null;
-    entry.finalChunkSent = false;
-    await save();
-    offset = 0;
+    if (answer.status !== 404 && answer.status !== 308) return refused(answer, entry, save);
+    await answer.body?.cancel().catch(() => {});
+    // 308 or 404: the session has only part of the bytes, or it expired, so it makes no video. Start a new one.
+    // shortcut: a later run sends the whole video again, because the CLI cannot prove which bytes the earlier
+    // run sent. Save a hash of each sent chunk in the ledger if long videos need to continue across runs.
+    delete entry.session;
   }
+  if (publishAt && Date.parse(publishAt) - now() < MIN_PUBLISH_LEAD_MS) {
+    entry.state = "failed";
+    entry.error = { reason: "publish-at-too-soon", message: "publishAt is less than 15 minutes away. Change it in the plan and approve again." };
+    delete entry.session;
+    return save();
+  }
+  entry.state = "starting";
+  delete entry.error;
+  await save();
+  const started = await requestWithRetry(fetch, `${endpoints.upload}?uploadType=resumable&part=snippet,status`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json; charset=UTF-8", "x-upload-content-length": String(total), "x-upload-content-type": mime },
+    body: JSON.stringify(target.metadata),
+  }, { sleep, what: "The YouTube upload request" });
+  if (started.status !== 200) return refused(started, entry, save);
+  const location = started.headers.get("location");
+  if (!location || !onUploadHost(location)) {
+    entry.state = "pending";
+    await save();
+    throw new PlatformStop("YouTube gave no usable upload session. Run upload again later.");
+  }
+  entry.state = "sending";
+  entry.session = { uri: new URL(location, endpoints.upload).toString(), startedAt: new Date(now()).toISOString() };
+  // The metadata that this session sent. A video from this session has it, whatever the plan says later.
+  entry.metadataSha256 = target.metadataSha256;
+  entry.publishAt = publishAt ?? null;
+  entry.finalChunkSent = false;
+  await save();
 
   const uri = entry.session.uri;
+  let offset = 0;
   for (let failures = 0; ;) {
     if (offset >= total) throw new PlatformStop("YouTube gave an upload position that does not fit the video. Run upload again later.");
     const end = Math.min(offset + chunkSize, total) - 1;
     let bytes;
     try { bytes = await chunk(offset, end + 1); } catch (error) {
       if (!(error instanceof VideoChanged)) throw error;
-      // The last bytes did not go out, so the session makes no video.
+      // The session makes no video: the last bytes did not go out, or a 308 answer said that YouTube does not have them all.
       entry.state = "failed";
       entry.error = { reason: "video-changed", message: error.message };
       delete entry.session;
