@@ -11,12 +11,13 @@ export const TIKTOK_ENDPOINTS = Object.freeze({
 });
 const TIKTOK_SCOPE = "video.upload";
 const SINGLE_CHUNK_MAX = 64 * 1000 * 1000;
-const CHUNK = 32 * 1024 * 1024;
+const CHUNK = 16 * 1024 * 1024;
 const STOP_CODES = new Set(["access_token_invalid", "scope_not_authorized", "rate_limit_exceeded", "spam_risk_too_many_pending_share",
   "spam_risk_too_many_posts", "spam_risk_user_banned_from_posting", "reached_active_user_cap", "internal_error"]);
 const IN_INBOX = new Set(["SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"]);
 
-/** The chunk plan of the media transfer guide: one chunk up to 64 MB, else 32 MiB chunks and a larger last chunk. */
+/** The chunk plan of the media transfer guide: one chunk up to 64 MB, else 16 MiB chunks and a larger last chunk.
+ *  16 MiB gives a video above 64 MB at least 3 chunks, so no chunk is larger than 64 MB. */
 export function tiktokChunks(size) {
   if (size <= SINGLE_CHUNK_MAX) return { chunkSize: size, count: 1 };
   return { chunkSize: CHUNK, count: Math.floor(size / CHUNK) };
@@ -111,7 +112,9 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
     for (let i = 0; i < pollTimes; i++) {
       await sleep(pollEveryMs);
       const answer = await status().catch(() => null);
-      if (answer?.data && applyTiktokStatus(entry, answer.data)) return save();
+      // No answer after the request's own tries: the network is down. "status --allow-network" asks again later.
+      if (!answer) return;
+      if (answer.data && applyTiktokStatus(entry, answer.data)) return save();
     }
     // Still in processing: "status --allow-network" asks again later.
   };
@@ -122,11 +125,10 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
     if (answer.data && applyTiktokStatus(entry, answer.data)) return save();
     if (answer.data && (entry.state === "processing" || answer.data.uploaded_bytes === total)) return poll();
     if (answer.error && STOP_CODES.has(answer.error.code)) throw stopFor(answer.error);
-    // TikTok has only part of the bytes, and no process sends the rest, so this upload cannot make a draft.
-    const partial = Number.isInteger(answer.data?.uploaded_bytes) && answer.data.uploaded_bytes < total;
-    if (entry.finalChunkSent && !partial) {
+    // After the last bytes went out, a status that is not final does not prove that no draft comes: the byte count can lag.
+    if (entry.finalChunkSent) {
       entry.state = "uncertain";
-      entry.error = { reason: answer.error?.code ?? "unknown", message: "The CLI sent the last bytes, and TikTok does not know the upload now. The inbox can have this video." };
+      entry.error = { reason: answer.error?.code ?? answer.data?.status ?? "unknown", message: "The CLI sent the last bytes, and TikTok does not confirm the upload. The inbox can have this video." };
       return save();
     }
     // The old upload never got its last bytes, so it cannot make a draft. Start a new one.
@@ -152,6 +154,7 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
   entry.finalChunkSent = false;
   await save();
 
+  let finalLost = false;   // a send of the last bytes got no answer, so TikTok can have them all
   for (let index = 0; index < count; index++) {
     const start = index * chunkSize;
     const end = index === count - 1 ? total - 1 : start + chunkSize - 1;
@@ -173,6 +176,7 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
           headers: { "content-type": mime, "content-range": `bytes ${start}-${end}/${total}` }, body });
       } catch { answer = null; }
       if (answer && ![500, 502, 503, 504].includes(answer.status)) break;
+      if (last) finalLost = true;
       await answer?.body?.cancel().catch(() => {});
       if (attempt < 3) await sleep(1000 * 4 ** (attempt - 1));
     }
@@ -184,6 +188,13 @@ export async function uploadToTiktok({ entry, target, accessToken, save, fetch =
       if (asked?.data && applyTiktokStatus(entry, asked.data)) return save();
       if (asked?.data && asked.data.uploaded_bytes === total) return poll();
       if (!asked?.data) throw new PlatformStop("TikTok did not answer about the last part of an upload. Run upload again later to check it.");
+      // Only a direct refusal of each send proves that TikTok did not take the last bytes.
+      if (finalLost || answer.status < 400) {
+        entry.state = "uncertain";
+        entry.error = { reason: `chunk_http_${answer?.status ?? "none"}`, message: "The CLI sent the last bytes, and TikTok does not confirm the upload. The inbox can have this video." };
+        delete entry.uploadUrl;
+        return save();
+      }
     }
     entry.state = "failed";
     entry.error = { reason: answer ? `chunk_http_${answer.status}` : "chunk_no_answer", message: `TikTok did not take part ${index + 1} of ${count}. The next upload run starts again.` };

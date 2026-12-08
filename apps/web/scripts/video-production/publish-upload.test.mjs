@@ -352,9 +352,13 @@ test("YouTube tokens: the code exchange sends the PKCE verifier; a refused refre
 test("TikTok: chunk plans follow the media transfer guide", () => {
   assert.deepEqual(tiktokChunks(3_000_000), { chunkSize: 3_000_000, count: 1 });
   assert.deepEqual(tiktokChunks(64_000_000), { chunkSize: 64_000_000, count: 1 });
-  const big = tiktokChunks(100_000_000);
-  assert.deepEqual(big, { chunkSize: 33_554_432, count: 2 });
-  assert.ok(100_000_000 - big.chunkSize <= 128_000_000);   // the last chunk takes the rest
+  // Above 64 MB, no chunk is larger than 64 MB: the last chunk takes the rest.
+  for (const size of [64_000_001, 67_108_863, 100_000_000, 4_000_000_000]) {
+    const { chunkSize, count } = tiktokChunks(size);
+    assert.equal(chunkSize, 16_777_216);
+    assert.ok(count >= 3 && size - (count - 1) * chunkSize <= 64_000_000, `${size}`);
+  }
+  assert.deepEqual(tiktokChunks(100_000_000), { chunkSize: 16_777_216, count: 5 });
 });
 
 test("TikTok: an upload sends the file to the inbox and polls until TikTok puts it there", async () => {
@@ -377,13 +381,14 @@ test("TikTok: an upload sends the file to the inbox and polls until TikTok puts 
   } finally { await tt.close(); }
 });
 
-test("TikTok: a large video goes in 32 MiB chunks with a larger last chunk", async () => {
+test("TikTok: a large video goes in 16 MiB chunks with a larger last chunk", async () => {
   const tt = await fakeTiktok({}, { processingPolls: 0 });
   try {
     const size = 100_000_000;
     const { entry, save } = tracked();
     await uploadToTiktok({ entry, target: ttTarget(size, sha256(Buffer.alloc(size))), accessToken: "T", save, sleep, readChunk: async (_p, start, end) => Buffer.alloc(end - start), endpoints: tt.endpoints, pollEveryMs: 1 });
-    assert.deepEqual(tt.requests.filter(r => r.method === "PUT").map(r => r.headers["content-range"]), ["bytes 0-33554431/100000000", "bytes 33554432-99999999/100000000"]);
+    assert.deepEqual(tt.requests.filter(r => r.method === "PUT").map(r => r.headers["content-range"]), ["bytes 0-16777215/100000000", "bytes 16777216-33554431/100000000",
+      "bytes 33554432-50331647/100000000", "bytes 50331648-67108863/100000000", "bytes 67108864-99999999/100000000"]);
     assert.equal(entry.state, "done");
   } finally { await tt.close(); }
 });
@@ -420,6 +425,55 @@ test("TikTok: a lost answer to the last bytes asks the status before anything is
   } finally { await tt.close(); }
 });
 
+test("TikTok: after a lost answer to the last bytes, a status that does not confirm the upload is uncertain", async () => {
+  // TikTok takes the bytes, but the answer is lost. The second send gets 416, and the status has no byte count yet.
+  const tt = await fakeTiktok({
+    put: (record, res, upload) => {
+      if (upload.bytes) { reply(res, 416, {}); return true; }
+      upload.bytes += record.body.length;
+      res.destroy();
+      return true;
+    },
+    status: (record, res) => { reply(res, 200, { data: { status: "PROCESSING_UPLOAD" }, error: { code: "ok", message: "", log_id: "l" } }); return true; },
+  });
+  try {
+    const { entry, save } = tracked();
+    await uploadToTiktok({ entry, target: ttTarget(), accessToken: "T", save, sleep, readChunk, endpoints: tt.endpoints, pollEveryMs: 1 });
+    assert.equal(entry.state, "uncertain");
+    assert.equal(tt.requests.filter(r => r.path === "/init").length, 1);
+  } finally { await tt.close(); }
+  // An answer below 400 that is not 201 does not refuse the last bytes.
+  const odd = await fakeTiktok({
+    put: (record, res, upload) => { upload.bytes += record.body.length; reply(res, 206, {}); return true; },
+    status: (record, res) => { reply(res, 200, { data: { status: "PROCESSING_UPLOAD" }, error: { code: "ok", message: "", log_id: "l" } }); return true; },
+  });
+  try {
+    const { entry, save } = tracked();
+    await uploadToTiktok({ entry, target: ttTarget(), accessToken: "T", save, sleep, readChunk, endpoints: odd.endpoints, pollEveryMs: 1 });
+    assert.equal(entry.state, "uncertain");
+    assert.equal(entry.error.reason, "chunk_http_206");
+  } finally { await odd.close(); }
+  // A direct refusal of the only send: TikTok did not take the last bytes.
+  const refusing = await fakeTiktok({ put: (record, res) => { reply(res, 416, {}); return true; } });
+  try {
+    const { entry, save } = tracked();
+    await uploadToTiktok({ entry, target: ttTarget(), accessToken: "T", save, sleep, readChunk, endpoints: refusing.endpoints, pollEveryMs: 1 });
+    assert.equal(entry.state, "failed");
+    assert.equal(entry.error.reason, "chunk_http_416");
+  } finally { await refusing.close(); }
+});
+
+test("TikTok: polling stops when TikTok does not answer, so the run does not hold the ledger", async () => {
+  let asks = 0;
+  const tt = await fakeTiktok({ status: (record, res) => { asks++; res.destroy(); return true; } });
+  try {
+    const { entry, save } = tracked();
+    await uploadToTiktok({ entry, target: ttTarget(), accessToken: "T", save, sleep, readChunk, endpoints: tt.endpoints, pollEveryMs: 1, pollTimes: 24 });
+    assert.equal(entry.state, "processing");
+    assert.equal(asks, 3);   // one poll, with the request's own 3 tries
+  } finally { await tt.close(); }
+});
+
 test("TikTok: a later run starts again only when the old upload cannot make a draft", async () => {
   const tt = await fakeTiktok({}, { processingPolls: 0 });
   try {
@@ -436,14 +490,19 @@ test("TikTok: a later run starts again only when the old upload cannot make a dr
   } finally { await tt.close(); }
 });
 
-test("TikTok: a later run starts again when TikTok has only part of the bytes, and sends nothing to an upload URL off TikTok", async () => {
+test("TikTok: a later run starts again only when the last bytes never went out, and sends nothing to an upload URL off TikTok", async () => {
   const tt = await fakeTiktok({}, { processingPolls: 0 });
   try {
-    // The last PUT was lost with the process. TikTok has 12 of 20 bytes, so the old upload cannot make a draft.
-    await uploadToTiktok({ ...tracked(), target: ttTarget(), accessToken: "T", sleep, readChunk: async (_p, s, e) => VIDEO.subarray(s, e), endpoints: tt.endpoints, pollEveryMs: 1 });
+    await uploadToTiktok({ ...tracked(), target: ttTarget(), accessToken: "T", sleep, readChunk, endpoints: tt.endpoints, pollEveryMs: 1 });
     tt.uploads.get("p1").bytes = 12;
     tt.uploads.get("p1").status = "PROCESSING_UPLOAD";
-    const stuck = tracked({ state: "sending", remote: { publishId: "p1" }, finalChunkSent: true });
+    // The last bytes went out, and TikTok counts 12 of 20. The count can lag, so the inbox can still get a draft.
+    const sent = tracked({ state: "sending", remote: { publishId: "p1" }, finalChunkSent: true });
+    await uploadToTiktok({ ...sent, target: ttTarget(), accessToken: "T", sleep, readChunk, endpoints: tt.endpoints, pollEveryMs: 1 });
+    assert.equal(sent.entry.state, "uncertain");
+    assert.equal(tt.requests.filter(r => r.path === "/init").length, 1);
+    // The last bytes never went out: the old upload cannot make a draft, so a new one starts.
+    const stuck = tracked({ state: "sending", remote: { publishId: "p1" }, finalChunkSent: false });
     await uploadToTiktok({ ...stuck, target: ttTarget(), accessToken: "T", sleep, readChunk, endpoints: tt.endpoints, pollEveryMs: 1 });
     assert.equal(stuck.entry.state, "done");
     assert.equal(stuck.entry.remote.publishId, "p2");

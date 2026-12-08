@@ -22,7 +22,7 @@ export async function readLedger(path) {
   }
   let ledger;
   try { ledger = JSON.parse(text); } catch { throw Error(`The ledger ${path} is not valid JSON. Repair it by hand. The CLI does not replace it.`); }
-  if (ledger?.kind !== KIND || ledger.schemaVersion !== 1 || !Array.isArray(ledger.approvals) || typeof ledger.targets !== "object" || ledger.targets === null)
+  if (ledger?.kind !== KIND || ledger.schemaVersion !== 1 || !Array.isArray(ledger.approvals) || typeof ledger.targets !== "object" || ledger.targets === null || Array.isArray(ledger.targets))
     throw Error(`The ledger ${path} is not a schemaVersion 1 ${KIND}.`);
   return ledger;
 }

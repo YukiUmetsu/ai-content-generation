@@ -90,8 +90,9 @@ export async function startOAuthListener({ port = 0, timeoutMs = 5 * 60_000 } = 
   const result = new Promise((resolveResult, reject) => { settle = { resolve: resolveResult, reject }; });
   let expectedState = null;
   const server = createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const reply = (status, text) => { response.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }); response.end(text); };
+    let url;
+    try { url = new URL(request.url ?? "/", "http://127.0.0.1"); } catch { return reply(400, "Bad request."); }
     if (request.method !== "GET" || !["/callback", "/callback/"].includes(url.pathname)) return reply(404, "Not found.");
     if (!expectedState || url.searchParams.get("state") !== expectedState) return reply(400, "This sign-in answer does not match the waiting command.");
     const error = url.searchParams.get("error");

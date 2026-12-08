@@ -85,6 +85,16 @@ test("counts YouTube tags as YouTube does, and always makes the video private", 
   assert.equal(youtubeVideoResource({ ...youtube, publishAt: "2026-12-10T09:00:00+09:00" }).status.publishAt, "2026-12-10T00:00:00.000Z");
 });
 
+test("warns about the tags that YouTube drops with no error", async () => {
+  await withPlan(plan([{ id: "a", video: "a.mp4", youtube: { ...youtube, tags: ["x", "水", "Kanji", "kanji", "é"] } }]), async (path) => {
+    const { warnings } = await readPublishPlan(path);
+    assert.ok(warnings.some(w => w.includes('"x" has one ASCII or Latin-1 character; YouTube drops it')));
+    assert.ok(warnings.some(w => w.includes('"é" has one ASCII or Latin-1 character')));
+    assert.ok(warnings.some(w => w.includes('"kanji" twice')));
+    assert.ok(!warnings.some(w => w.includes('"水"')));
+  });
+});
+
 test("checks each target against its platform with no network", async () => {
   const videos = {
     "/ok.mp4": video({ path: "/ok.mp4" }),

@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -78,7 +78,7 @@ function youtubeFields(fields, at, errors, warnings) {
     else {
       out.tags = fields.tags;
       const length = youtubeTagLength(fields.tags);
-      if (length > 500) errors.push(`${at}.tags count ${length} characters; YouTube allows 500 (commas and the quotes around a tag with a space count)`);
+      if (length > 500) errors.push(`${at}.tags count ${length} characters; YouTube allows 500 (one character between tags and the quotes around a tag with a space count)`);
       if (/[<>]/u.test(fields.tags.join(""))) errors.push(`${at}.tags cannot contain < or >`);
       const seen = new Set();
       for (const tag of fields.tags) {
@@ -86,6 +86,7 @@ function youtubeFields(fields, at, errors, warnings) {
         if (seen.has(key)) warnings.push(`${at}.tags has "${tag}" twice; YouTube drops the second one`);
         seen.add(key);
         if (chars(tag) > 100) warnings.push(`${at}.tags "${tag.slice(0, 20)}…" is over 100 characters; YouTube drops it`);
+        if (/^[\u0000-\u00ff]$/u.test(tag)) warnings.push(`${at}.tags "${tag}" has one ASCII or Latin-1 character; YouTube drops it`);
       }
     }
   }
@@ -110,7 +111,9 @@ function tiktokFields(fields, at, errors) {
 
 /** Read the plan. A broken file throws. Each wrong field is collected in `errors`, so one check shows them all. */
 export async function readPublishPlan(planPath) {
-  const path = resolve(planPath);
+  const given = resolve(planPath);
+  // The ledger names the plan by its real path, so a symlink or another letter case finds the same uploads.
+  const path = await realpath(given);
   const bytes = await readFile(path);
   let raw;
   try { raw = JSON.parse(bytes.toString("utf8")); } catch { throw Error(`${path} is not valid JSON.`); }
@@ -137,7 +140,7 @@ export async function readPublishPlan(planPath) {
     if (typeof item.id !== "string" || !ID.test(item.id)) errors.push(`${at}.id must be 1 to 80 letters, digits, ".", "_" or "-", and start with a letter or a digit`);
     else if (seen.has(item.id)) errors.push(`${at}.id "${item.id}" is used twice`);
     else { seen.add(item.id); label = item.id; }
-    const video = typeof item.video === "string" && item.video.trim() ? resolvePath(item.video, dirname(path)) : undefined;
+    const video = typeof item.video === "string" && item.video.trim() ? resolvePath(item.video, dirname(given)) : undefined;
     if (!video) errors.push(`${label}.video must be a file path`);
     const out = { id: label, video };
     for (const platform of PLATFORMS) if (item[platform] !== undefined) {
@@ -203,6 +206,9 @@ function videoRules(platform, video, errors, warnings) {
   else if (video.seconds > 180) warnings.push("most TikTok accounts can post at most 3 minutes; the creator can trim it in the app");
 }
 
+/** A ledger entry from which the platform can have a video. */
+const mayHaveVideo = (entry) => ["done", "processing", "uncertain"].includes(entry.state) || (entry.state === "sending" && entry.finalChunkSent === true);
+
 /** Check every target with no network. `ledger` gives the state of a target that went out before. */
 export async function checkPlan(plan, { probe = probeVideo, now = Date.now(), ledger } = {}) {
   const videos = new Map();
@@ -228,6 +234,11 @@ export async function checkPlan(plan, { probe = probeVideo, now = Date.now(), le
         else byKey.set(target.key, item.id);
         target.ledger = ledger?.targets?.[target.key] ?? null;
       }
+      // Uploads of this plan item from another video file: a video rendered again, or a video that moved or is gone.
+      const others = Object.entries(ledger?.targets ?? {}).filter(([key, e]) => key !== target.key && e.platform === platform && e.plan === plan.path && e.itemId === item.id);
+      const sent = others.findLast(([, e]) => mayHaveVideo(e));
+      target.ledger ??= sent?.[1] ?? (video ? null : others.at(-1)?.[1] ?? null);
+      if (video && sent) errors.push(`${platform} can already have this item from the video ${sent[1].video} (${sent[1].state}). Another upload makes a second post. To post this file as a new post, give the item a new id. If you deleted the earlier post, delete the ledger entry "${sent[0]}".`);
       // A schedule that went out before can be in the past now. It is not a problem of this run.
       if (platform === "youtube" && item.youtube.publishAt && target.ledger?.state !== "done" && Date.parse(item.youtube.publishAt) - now < MIN_PUBLISH_LEAD_MS)
         errors.push(`publishAt ${item.youtube.publishAt} is less than 15 minutes away; YouTube publishes a past time at once`);

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { connect as connectSocket } from "node:net";
 import { main, parsePublishArgs } from "./publish-cli.mjs";
+import { startOAuthListener } from "./publish-net.mjs";
 import { fakeServer, fakeTiktok, fakeYoutube, form, reply } from "./publish.fixture.mjs";
 
 const NOW = Date.parse("2026-12-07T00:00:00Z");
@@ -109,9 +111,10 @@ test("an upload needs an approval of this plan and these videos, and sends each 
     await s.run("check", s.plan);
     assert.ok(s.lines.includes("  note: the plan's metadata changed after the upload. The platform keeps the earlier metadata."));
 
-    // A changed video needs a new approval too.
+    // A changed video of an item that went out is an error: another upload makes a second post.
     await writeFile(join(s.dir, "b.mp4"), "video b, rendered again");
-    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /changed after the last approval/u);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /The plan has 1 error/u);
+    assert.ok(s.lines.some(line => line.includes("youtube can already have this item")));
   } finally { await s.close(); }
 });
 
@@ -203,7 +206,80 @@ test("a lock stops a second command until its owner or a person removes it; a da
     await writeFile(s.ledgerPath, "{");
     await assert.rejects(s.run("approve", s.plan), /not valid JSON/u);
     assert.equal(await readFile(s.ledgerPath, "utf8"), "{");
+    // An array drops the named entries when it is written, so the uploads would be lost.
+    await writeFile(s.ledgerPath, JSON.stringify({ kind: "contentgen-publish-ledger", schemaVersion: 1, approvals: [], targets: [] }));
+    await assert.rejects(s.run("approve", s.plan), /not a schemaVersion 1/u);
   } finally { await s.close(); }
+});
+
+test("an item that went out from another video file is not sent again, and status finds it when the video is gone", async () => {
+  const s = await setup();
+  try {
+    await s.run("approve", s.plan);
+    await s.run("upload", s.plan, "--allow-network");
+    // The video of item a is rendered again: new bytes for the same plan item.
+    await writeFile(join(s.dir, "a.mp4"), "video a bytes, rendered again");
+    s.lines.length = 0;
+    await assert.rejects(s.run("approve", s.plan), /error/u);
+    assert.equal(s.lines.filter(line => line.includes("can already have this item from the video") && line.includes("Another upload makes a second post")).length, 2);
+    // The same plan file through a symlink is the same plan.
+    await symlink(s.dir, join(s.dir, "self"));
+    s.lines.length = 0;
+    await assert.rejects(s.run("approve", join(s.dir, "self", "plan.json")), /error/u);
+    assert.equal(s.lines.filter(line => line.includes("can already have this item from the video")).length, 2);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /error/u);
+    assert.equal(s.yt.sessions.size, 2);
+    assert.equal(s.tt.uploads.size, 1);
+    // A new id is a new post. A video that changes after the approval needs a new approval.
+    await s.writePlan([{ ...ITEMS[0], id: "a2" }, ITEMS[1]]);
+    await s.run("approve", s.plan);
+    await writeFile(join(s.dir, "a.mp4"), "video a bytes, rendered a third time");
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /changed after the last approval/u);
+    assert.equal(s.yt.sessions.size, 2);
+    // The video is gone: status still shows the earlier uploads.
+    await rm(join(s.dir, "a.mp4"));
+    await s.writePlan();
+    const rows = await s.run("status", s.plan);
+    assert.deepEqual(rows.filter(row => row.itemId === "a").map(row => [row.platform, row.state]), [["youtube", "done"], ["tiktok", "done"]]);
+  } finally { await s.close(); }
+});
+
+test("status --allow-network fails when TikTok cannot be checked; an upload that selects nothing fails", async () => {
+  const faults = {};
+  const s = await setup({ tiktokFaults: faults, tiktokOptions: { processingPolls: 1000 } });
+  try {
+    s.deps.tiktokPoll = { pollEveryMs: 1, pollTimes: 1 };
+    await s.run("approve", s.plan);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network", "--platform", "tiktok"), /1 target\(s\) are not done/u);
+    // TikTok answers the status request with an error: the draft was not checked.
+    faults.status = (record, res) => { reply(res, 503, {}); return true; };
+    await assert.rejects(s.run("status", s.plan, "--allow-network"), /status check did not finish: TikTok did not give the status of a \(internal_error\)/u);
+    delete faults.status;
+    delete s.secrets["tiktok-refresh-token"];
+    await assert.rejects(s.run("status", s.plan, "--allow-network"), /TikTok status check did not finish: TikTok is not connected/u);
+    const requests = s.yt.requests.length + s.tt.requests.length;
+    await assert.rejects(s.run("upload", s.plan, "--allow-network", "--only", "b", "--platform", "tiktok"), /No target of the plan matches/u);
+    assert.equal(s.yt.requests.length + s.tt.requests.length, requests);
+  } finally { await s.close(); }
+});
+
+test("the sign-in listener answers a malformed request and keeps waiting", async () => {
+  const listener = await startOAuthListener({ timeoutMs: 5000 });
+  try {
+    const { port } = new URL(listener.redirectUri);
+    const raw = await new Promise((resolveRaw, reject) => {
+      const socket = connectSocket(Number(port), "127.0.0.1", () => socket.end("GET //[ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+      let text = "";
+      socket.on("data", (data) => { text += data; });
+      socket.on("end", () => resolveRaw(text));
+      socket.on("error", reject);
+    });
+    assert.match(raw, /^HTTP\/1\.1 400/u);
+    const code = listener.waitForCode("state-1");
+    const answer = await fetch(`${listener.redirectUri}?state=state-1&code=c1`);
+    assert.equal(answer.status, 200);
+    assert.equal(await code, "c1");
+  } finally { await listener.close(); }
 });
 
 test("check --json leaves out the upload session URLs that the ledger holds", async () => {

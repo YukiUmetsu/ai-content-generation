@@ -167,6 +167,7 @@ async function upload(args, ctx) {
     if (!findApproval(ledger, report)) fail("This plan, or a video in it, changed after the last approval, or it has no approval. Run check, then approve.");
     for (const id of args.only) if (!report.targets.some(t => t.itemId === id)) fail(`--only ${id}: the plan has no item with this id`);
     const selected = report.targets.filter(t => (!args.only.length || args.only.includes(t.itemId)) && (!args.platform || t.platform === args.platform));
+    if (!selected.length) fail("No target of the plan matches --only and --platform. The CLI sent nothing.");
     const token = tokenSource(ctx);
     const stopped = new Map();
     const outcome = { done: 0, notDone: 0 };
@@ -218,6 +219,7 @@ async function status(args, ctx) {
   const { log, ledgerPath } = ctx;
   return withLedger(ledgerPath, async (ledger, save) => {
     const report = await loadChecked(args.plan, ledger, ctx);
+    let stopped = null;
     if (args.allowNetwork) {
       const token = tokenSource(ctx);
       for (const target of report.targets) {
@@ -226,10 +228,14 @@ async function status(args, ctx) {
         try {
           const answer = await tiktokPostStatus({ publishId: entry.remote.publishId, accessToken: await token("tiktok"), fetch: ctx.fetch, sleep: ctx.sleep, endpoints: ctx.endpoints.tiktok });
           if (answer.data && applyTiktokStatus(entry, answer.data)) { entry.updatedAt = new Date(ctx.now()).toISOString(); await save(); }
-          else if (answer.error) log(`${target.itemId} → tiktok: TikTok did not give the status (${answer.error.code}).`);
+          else if (answer.error) {
+            log(`${target.itemId} → tiktok: TikTok did not give the status (${answer.error.code}).`);
+            stopped ??= `TikTok did not give the status of ${target.itemId} (${answer.error.code}).`;
+          }
         } catch (error) {
           if (!(error instanceof PlatformStop)) throw error;
           log(`tiktok: ${error.message}`);
+          stopped = error.message;
           break;
         }
       }
@@ -241,6 +247,7 @@ async function status(args, ctx) {
       log(`${t.itemId} → ${t.platform}: ${entryLine(t.ledger)}`);
       if (t.platform === "tiktok" && t.ledger?.state === "done") log(`  caption to paste: ${t.metadata.caption || "(none)"}`);
     }
+    if (stopped) fail(`The TikTok status check did not finish: ${stopped}`);
     return rows;
   });
 }

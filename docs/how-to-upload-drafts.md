@@ -39,13 +39,17 @@ A command locks the ledger with the file `ledger.json.lock`, which holds its pro
 
 The idempotency key of a target is the platform and the video's SHA-256. The key does not include the plan. Thus a second plan with the same video does not upload it again. To send the same video again to the same platform, delete its entry from the ledger.
 
+The CLI also finds a plan item that went out from another video file, for example a video that you rendered again. Then `check` gives an error, because a second upload makes a second post. To post the new file as a new post, give the item a new `id`. The CLI finds the item by its `id` and the real path of the plan file. Thus, if you use a plan file again for new videos, give each item a new `id`.
+
+If the video of an item that went out is gone, `check` gives an error for that item. To send the other items, take that item out of the plan.
+
 Each target moves through these states:
 
 | State | Meaning | Next `upload` run |
 |---|---|---|
 | `pending`, or no entry | Nothing sent. | Sends it. |
 | `starting` | The CLI asked for an upload session. No video bytes went out. | Starts again. A session with no bytes makes no video. |
-| `sending` | Bytes go out on a saved session. | YouTube: asks the session if it has all bytes. If not, it sends the whole video in a new session (see below). TikTok: asks the post status. If TikTok has all bytes, it waits for the draft. If TikTok has only part of the bytes, it starts again. |
+| `sending` | Bytes go out on a saved session. | YouTube: asks the session if it has all bytes. If not, it sends the whole video in a new session (see below). TikTok: asks the post status. If TikTok has all bytes, it waits for the draft. If the CLI did not send the last bytes, it starts again. If not, the target becomes `uncertain`. |
 | `processing` | TikTok has all bytes and processes the video. | Asks the post status. |
 | `done` | YouTube gave a video ID, or TikTok put the draft in the inbox. | Skips it. |
 | `failed` | The platform refused the target. The ledger holds the reason. | Sends it again. |
@@ -53,7 +57,7 @@ Each target moves through these states:
 
 A target becomes `uncertain` when the CLI cannot prove whether a video exists:
 
-- The CLI sent the last bytes and lost the answer. Then the upload session expired, YouTube refused a second send, or TikTok does not know the upload.
+- The CLI sent the last bytes and lost the answer. Then the upload session expired, YouTube refused a second send, or TikTok does not confirm the upload.
 - YouTube finished the upload but gave no video ID, or an old upload session has all bytes but did not finish.
 
 Then the platform can have the video. The CLI does not send it again by itself, because a second upload can make a duplicate post.
@@ -78,8 +82,8 @@ If the old session got all bytes, the video exists with the metadata that the se
   - The title is 1 to 100 characters.
   - The description is at most 5,000 characters.
   - The title and the description cannot contain `<` or `>`.
-  - The tags are at most 500 characters in total. The count includes a comma between tags and two quotation marks for each tag with a space.
-  - YouTube drops a duplicate tag and a tag over 100 characters with no error. `check` gives a warning for each.
+  - The tags are at most 500 characters in total. The count includes one character between tags and two quotation marks for each tag with a space.
+  - YouTube drops a duplicate tag, a tag over 100 characters and a tag of one ASCII or Latin-1 character with no error. `check` gives a warning for each.
 - **Audience and disclosure.** `madeForKids` and `containsSyntheticMedia` are required in the plan. The CLI sends them as `status.selfDeclaredMadeForKids` and `status.containsSyntheticMedia`. YouTube does not require them on upload, but a person must make these choices. A missing value must not become a default.
 - **Quota.** Since December 2025, uploads use their own quota: 100 uploads each day for each Google Cloud project. The Google pages do not agree on the cost of one upload. Check the quota page of your project.
 - **Tokens.** In the "Testing" publishing status, Google ends a refresh token after 7 days. Then run `connect youtube` again, or publish the OAuth app.
@@ -89,7 +93,7 @@ If the old session got all bytes, the video exists with the metadata that the se
 
 - The CLI uses the [Content Posting API upload flow](https://developers.tiktok.com/doc/content-posting-api-get-started-upload-content) with `FILE_UPLOAD`. The video goes to the creator's inbox as a draft.
 - **Caption.** The upload flow takes no caption. The plan's `caption` stays in the ledger. `upload` and `status` show it for you to paste in the app.
-- **Chunks.** A video of 64,000,000 bytes or less goes in one chunk. A larger video goes in 32 MiB chunks, and the last chunk takes the remaining bytes.
+- **Chunks.** A video of 64,000,000 bytes or less goes in one chunk. A larger video goes in 16 MiB chunks, and the last chunk takes the remaining bytes.
 - **Limits:**
   - At most 5 pending drafts in 24 hours. The CLI stops TikTok at the cap, and the next run continues.
   - 6 upload requests each minute for each token.
@@ -208,6 +212,8 @@ pnpm video:publish -- connect tiktok --allow-network --port 3455
 - An approval is a ledger record with the OS user name. It does not prove that a person approved: any process that can run the CLI can approve. Do not let an agent run `approve` without your instruction.
 - An approval does not name the YouTube channel or the TikTok account. If you run `connect` with another account after the approval, `upload` sends the videos to that account.
 - A later run sends an unfinished YouTube video again from the first byte. For long videos, record a hash of each sent chunk in the ledger, so that a later run can continue the session.
+- The CLI finds an earlier upload of a plan item by the path of the plan file. If you move or copy the plan file, `check` does not find uploads of a video that you rendered again.
+- The CLI does not sync the ledger directory after the rename. A power loss just after a write can lose the last state change.
 - The plan has no schedule generator. Write `publishAt` for each item, or make the plan with a script.
 - If YouTube processing rejects a video after upload, the CLI does not see it. Check YouTube Studio.
 
