@@ -135,6 +135,21 @@ test("YouTube: after the last bytes went out, a refusal or a session with all by
     assert.equal(full.entry.error.reason, "session-has-all-bytes");
     assert.deepEqual(yt.requests.slice(before).map(r => r.headers["content-range"]), ["bytes */20"]);
 
+    // A direct refusal of the first send of the last bytes, or a direct 404: the session has only part of the bytes.
+    for (const [status, reason] of [[400, "invalidRequest"], [404, "session-expired"]]) {
+      const direct = await fakeYoutube({ put: (record, res) => {
+        if (record.headers["content-range"] !== "bytes 16-19/20") return false;
+        reply(res, status, { error: { code: status, message: "m", errors: [{ reason: "invalidRequest" }] } });
+        return true;
+      } });
+      try {
+        const { entry: refusedEntry, save: refusedSave } = tracked();
+        await uploadToYoutube({ entry: refusedEntry, target: ytTarget(), accessToken: "A", save: refusedSave, sleep, now: () => NOW, readChunk, endpoints: direct.endpoints, chunkSize: 8 });
+        assert.equal(refusedEntry.state, "failed");
+        assert.equal(refusedEntry.error.reason, reason);
+      } finally { await direct.close(); }
+    }
+
     // --retry-uncertain starts again. A refused start then fails the target: no bytes of the new session went out.
     const retry = tracked({ state: "uncertain", finalChunkSent: true });
     const refuse = await fakeYoutube({ init: (record, res) => { reply(res, 400, { error: { code: 400, message: "m", errors: [{ reason: "invalidTitle" }] } }); return true; } });

@@ -47,7 +47,7 @@ export async function youtubeAccessToken({ clientId, clientSecret, refreshToken,
 }
 
 /** Record a refused target, or stop YouTube for this run on a quota or a token problem. */
-async function refused(response, entry, save) {
+async function refused(response, entry, save, mayExist = false) {
   const body = await jsonBody(response);
   const reason = body?.error?.errors?.[0]?.reason ?? body?.error?.status ?? `HTTP ${response.status}`;
   const message = String(body?.error?.message ?? "").slice(0, 300);
@@ -57,8 +57,8 @@ async function refused(response, entry, save) {
     await save();
     throw new PlatformStop(`YouTube stopped uploads for now (${reason}${message ? `: ${message}` : ""}). The remaining videos stay unsent. Run upload again later.`);
   }
-  // After the last bytes went out once, a refusal does not prove that YouTube has no video.
-  entry.state = entry.finalChunkSent ? "uncertain" : "failed";
+  // After a send of the last bytes lost its answer, a refusal does not prove that YouTube has no video.
+  entry.state = mayExist ? "uncertain" : "failed";
   entry.error = { status: response.status, reason, message };
   delete entry.session;
   await save();
@@ -120,7 +120,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
       delete entry.session;
       return save();
     }
-    if (answer.status !== 404 && answer.status !== 308) return refused(answer, entry, save);
+    if (answer.status !== 404 && answer.status !== 308) return refused(answer, entry, save, entry.finalChunkSent);
     await answer.body?.cancel().catch(() => {});
     // 308 or 404: the session has only part of the bytes, or it expired, so it makes no video. Start a new one.
     // shortcut: a later run sends the whole video again, because the CLI cannot prove which bytes the earlier
@@ -158,6 +158,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
 
   const uri = entry.session.uri;
   let offset = 0;
+  let finalLost = false;   // a send of the last bytes got no answer, so YouTube can have the whole video
   for (let failures = 0; ;) {
     if (offset >= total) throw new PlatformStop("YouTube gave an upload position that does not fit the video. Run upload again later.");
     const end = Math.min(offset + chunkSize, total) - 1;
@@ -176,6 +177,7 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
     if (!answer || [500, 502, 503, 504].includes(answer.status)) {
       // Interrupted: wait, then ask the session where to continue.
       failed = true;
+      if (end === total - 1) finalLost = true;
       if (++failures > 3) throw new PlatformStop("The YouTube upload stopped after 3 failed tries. Run upload again later.");
       await answer?.body?.cancel().catch(() => {});
       await sleep(1000 * 4 ** (failures - 1));
@@ -193,13 +195,13 @@ export async function uploadToYoutube({ entry, target, accessToken, save, fetch 
       continue;
     }
     if (answer.status === 404) {
-      entry.state = entry.finalChunkSent ? "uncertain" : "failed";
-      entry.error = entry.finalChunkSent
+      entry.state = finalLost ? "uncertain" : "failed";
+      entry.error = finalLost
         ? { reason: "session-expired-after-last-bytes", message: "The CLI sent the last bytes, lost the answer, and the session expired. YouTube can have this video." }
         : { reason: "session-expired", message: "The upload session expired. The next upload run starts a new one." };
       delete entry.session;
       return save();
     }
-    return refused(answer, entry, save);
+    return refused(answer, entry, save, finalLost);
   }
 }
