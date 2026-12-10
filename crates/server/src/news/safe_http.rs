@@ -107,6 +107,13 @@ pub fn redirect_allowed(next: &Url, hops: usize, mode: Mode) -> Result<(), Fetch
     if hops > MAX_REDIRECTS {
         return Err(FetchError::TooManyRedirects);
     }
+    // An IP-literal host is judged before the scheme so a private target is
+    // always stored as `blocked-address`, whatever its scheme.
+    match next.host() {
+        Some(Host::Ipv4(ip)) => literal_ok(IpAddr::V4(ip), mode)?,
+        Some(Host::Ipv6(ip)) => literal_ok(IpAddr::V6(ip), mode)?,
+        _ => {}
+    }
     match next.scheme() {
         "https" => {}
         "http" if mode == Mode::Testing => {}
@@ -125,8 +132,7 @@ pub fn redirect_allowed(next: &Url, hops: usize, mode: Mode) -> Result<(), Fetch
                 Ok(())
             }
         }
-        Some(Host::Ipv4(ip)) => literal_ok(IpAddr::V4(ip), mode),
-        Some(Host::Ipv6(ip)) => literal_ok(IpAddr::V6(ip), mode),
+        Some(_) => Ok(()),
     }
 }
 
@@ -225,6 +231,9 @@ impl SafeHttp {
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(policy)
+            // A proxy (ALL_PROXY/HTTPS_PROXY, or the macOS system settings)
+            // would resolve the target itself, bypassing PublicOnlyResolver.
+            .no_proxy()
             .dns_resolver(Arc::new(PublicOnlyResolver { mode }))
             .build()
             .map_err(|_| FetchError::Network)?;
@@ -538,10 +547,7 @@ mod tests {
             "https://[fd00::1]/",
         ] {
             let e = redirect_allowed(&url(s), 1, Mode::Public).unwrap_err();
-            assert!(
-                matches!(e, FetchError::BlockedAddress | FetchError::BlockedScheme),
-                "{s}: {e:?}"
-            );
+            assert!(matches!(e, FetchError::BlockedAddress), "{s}: {e:?}");
         }
         let e = redirect_allowed(&url("https://10.0.0.5/"), 1, Mode::Public).unwrap_err();
         assert!(matches!(e, FetchError::BlockedAddress));
