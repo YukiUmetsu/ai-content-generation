@@ -23,12 +23,14 @@ function capture() {
 
 test("only a loopback http server is called", () => {
   assert.equal(apiBase({}).href, "http://127.0.0.1:8787/");
-  for (const ok of ["http://127.0.0.1:9000", "http://localhost:8787/", "http://[::1]:8787"]) {
+  for (const ok of ["http://127.0.0.1:9000", "http://localhost:8787/"]) {
     assert.ok(apiBase({ CONTENTGEN_API: ok }), ok);
   }
   for (const bad of [
     "https://example.com",
     "http://10.0.0.5:8787",
+    // The server trusts only 127.0.0.1 and localhost as Host.
+    "http://[::1]:8787",
     "http://127.0.0.1.example.com:8787",
     "http://localhost.example.com",
     "http://user:pw@127.0.0.1:8787",

@@ -9,7 +9,8 @@
 import { pathToFileURL } from "node:url";
 
 export const DEFAULT_API = "http://127.0.0.1:8787";
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+// The hosts the server accepts as Host; it refuses [::1].
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const TEXT_CAP = 200;
 const USAGE = "使い方 / Usage: pnpm news pair|status|preview  (pair --replace で別のチャットに変更 / to pair another chat)";
 

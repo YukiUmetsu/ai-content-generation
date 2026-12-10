@@ -158,6 +158,13 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
         report.busy = true;
         return Ok(report);
     };
+    // `now` advanced by the time this tick has run: slow feeds and pages
+    // must not make a failed send look older than it is.
+    let started = Instant::now();
+    let clock = || {
+        let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
+        now.saturating_add(elapsed)
+    };
     let factory = || open(state);
 
     if let Err(err) = factory()
@@ -180,7 +187,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
         Ok(picked) => report.deadline_picks = usize::from(picked.is_some()),
         Err(err) => report.failed("deadline", &err),
     }
-    if let Err(err) = send(state, deps, &factory, now, &mut report).await {
+    if let Err(err) = send(state, deps, &factory, &clock, &mut report).await {
         report.failed("send", &err);
     }
     runtime.record(&report);
@@ -293,7 +300,7 @@ async fn send(
     state: &AppState,
     deps: &NewsDeps,
     factory: &impl Fn() -> Result<Connection, NewsError>,
-    now: i64,
+    clock: &impl Fn() -> i64,
     report: &mut TickReport,
 ) -> Result<(), NewsError> {
     let (paired, due): (bool, bool) = factory()?.query_row(
@@ -301,7 +308,7 @@ async fn send(
             EXISTS(SELECT 1 FROM news_telegram WHERE id = 1 AND chat_id IS NOT NULL),
             EXISTS(SELECT 1 FROM news_telegram_messages WHERE state = 'pending'
                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?1))",
-        [now],
+        [clock()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if !paired {
@@ -317,7 +324,7 @@ async fn send(
         return Ok(());
     }
     let token = token.unwrap_or_default();
-    report.sent = telegram::send_pending(deps, &token, factory, now).await?;
+    report.sent = telegram::send_pending(deps, &token, factory, clock).await?;
     Ok(())
 }
 

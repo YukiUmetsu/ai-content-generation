@@ -803,13 +803,16 @@ fn next_attempt_at(attempts: i64, now: i64) -> Option<i64> {
 /// Sends due pending messages to the paired chat, oldest first. A failure
 /// waits 1 minute, then 5, and the third is final: the row stays `failed`
 /// with a fixed `last_error_kind`. Returns how many were sent. Unpaired, it
-/// sends nothing and leaves the queue as it is.
+/// sends nothing and leaves the queue as it is. `clock` is read when the
+/// queue is selected and again as each reply arrives, so the wait before a
+/// retry starts when the send failed, however long the tick ran before it.
 pub async fn send_pending(
     deps: &NewsDeps,
     token: &str,
     conn_factory: &impl Fn() -> Result<Connection, NewsError>,
-    now: i64,
+    clock: &impl Fn() -> i64,
 ) -> Result<usize, NewsError> {
+    let now = clock();
     let (chat_id, pending) = {
         let conn = conn_factory()?;
         let Some(chat_id) = load_desk(&conn)?.chat_id else {
@@ -851,6 +854,7 @@ pub async fn send_pending(
             )),
         };
         // Matching body and attempts: a pick re-queued meanwhile is kept.
+        let at = clock();
         let conn = conn_factory()?;
         match outcome {
             Ok(message_id) => {
@@ -860,11 +864,11 @@ pub async fn send_pending(
                         next_attempt_at = NULL, last_error_kind = NULL
                      WHERE run_id = ?1 AND kind = ?2 AND state = 'pending'
                         AND body = ?5 AND attempts = ?6",
-                    params![run_id, kind, message_id, now, body, attempts],
+                    params![run_id, kind, message_id, at, body, attempts],
                 )?;
             }
             Err((error_kind, error)) => {
-                let next = next_attempt_at(attempts, now);
+                let next = next_attempt_at(attempts, at);
                 conn.execute(
                     "UPDATE news_telegram_messages SET attempts = attempts + 1, last_error = ?3,
                         last_error_kind = ?4, next_attempt_at = ?5,
@@ -1750,7 +1754,7 @@ mod tests {
         assert!(queue_top3(&conn, "nr_ffffffffffffffffffffffff", &cfg()).is_err());
         let (base, seen) =
             stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":77}}"#.into())).await;
-        let sent = send_pending(&deps(&base), TOKEN, &db.factory(), 100)
+        let sent = send_pending(&deps(&base), TOKEN, &db.factory(), &|| 100)
             .await
             .unwrap();
         assert_eq!(sent, 2);
@@ -1776,7 +1780,7 @@ mod tests {
             ("sent", 1, Some(77), Some(100))
         );
         assert_eq!(
-            send_pending(&deps(&base), TOKEN, &db.factory(), 101)
+            send_pending(&deps(&base), TOKEN, &db.factory(), &|| 101)
                 .await
                 .unwrap(),
             0
@@ -1805,7 +1809,7 @@ mod tests {
         let (base, seen) = stub(move |_, _| (400, reply.clone())).await;
         let send = |now: i64| {
             let (deps, factory) = (deps(&base), db.factory());
-            async move { send_pending(&deps, TOKEN, &factory, now).await.unwrap() }
+            async move { send_pending(&deps, TOKEN, &factory, &|| now).await.unwrap() }
         };
         assert_eq!(send(1).await, 0);
         assert!(seen.lock().unwrap().is_empty(), "nothing goes out unpaired");
@@ -1855,7 +1859,7 @@ mod tests {
         let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
         drop(closed);
         assert_eq!(
-            send_pending(&deps(&dead), TOKEN, &db.factory(), 500)
+            send_pending(&deps(&dead), TOKEN, &db.factory(), &|| 500)
                 .await
                 .unwrap(),
             0
@@ -1866,7 +1870,7 @@ mod tests {
         let (base, seen) =
             stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":9}}"#.into())).await;
         assert_eq!(
-            send_pending(&deps(&base), TOKEN, &db.factory(), 559)
+            send_pending(&deps(&base), TOKEN, &db.factory(), &|| 559)
                 .await
                 .unwrap(),
             0
@@ -1876,7 +1880,7 @@ mod tests {
             "not before the minute is up"
         );
         assert_eq!(
-            send_pending(&deps(&base), TOKEN, &db.factory(), 560)
+            send_pending(&deps(&base), TOKEN, &db.factory(), &|| 560)
                 .await
                 .unwrap(),
             1
@@ -1887,6 +1891,48 @@ mod tests {
             ("sent", 2, Some(9), None)
         );
         assert_eq!(retry_state(&conn), (None, None));
+    }
+
+    /// A clock that reads `first` once, then `later`: a send that fails long
+    /// after the tick began.
+    fn slow_clock(first: i64, later: i64) -> impl Fn() -> i64 {
+        let calls = std::cell::Cell::new(0);
+        move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { first } else { later }
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_waits_from_the_failure_not_the_tick_start() {
+        let db = TempDb::new(date());
+        let conn = db.open();
+        pair(&conn);
+        queue_problem(&conn, RUN, "problem").unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
+        drop(closed);
+        // The tick began at 500; slow feeds meant the send failed at 635.
+        send_pending(&deps(&dead), TOKEN, &db.factory(), &slow_clock(500, 635))
+            .await
+            .unwrap();
+        assert_eq!(retry_state(&conn), (Some(695), Some("network".into())));
+        let (base, seen) =
+            stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":9}}"#.into())).await;
+        let sent = send_pending(&deps(&base), TOKEN, &db.factory(), &|| 694)
+            .await
+            .unwrap();
+        assert_eq!(sent, 0);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "not within a minute of the failure"
+        );
+        // Sent at the moment the reply came back, not when the tick began.
+        let sent = send_pending(&deps(&base), TOKEN, &db.factory(), &slow_clock(700, 712))
+            .await
+            .unwrap();
+        assert_eq!(sent, 1);
+        assert_eq!(message(&conn, "problem").unwrap().4, Some(712));
     }
 
     #[test]
@@ -1928,7 +1974,7 @@ mod tests {
         let err = poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0, &real_now)
             .await
             .unwrap_err();
-        send_pending(&deps(&base), TOKEN, &db.factory(), 1)
+        send_pending(&deps(&base), TOKEN, &db.factory(), &|| 1)
             .await
             .unwrap();
         let stored = message(&db.open(), "problem").unwrap().3.unwrap();

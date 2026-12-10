@@ -156,7 +156,7 @@ AI news 今日の3本（12/11(金)）
 How to read it:
 
 - 「一次情報: なし（報道のみ）」 means no official source was found for that story.
-- Headlines and names come from the feeds. They are shown as plain text, and each is cut at 120 characters.
+- Headlines and names come from the feeds. They are shown as plain text, and each is cut to fit 120 Telegram text units after escaping (about 120 characters, fewer when it contains `&`, `<`, `>`, `"` or emoji).
 - 「取得できないソース」 lists feeds that have failed 3 times in a row. It names the first 5 and counts the rest (「ほか12件」).
 
 When you press a button, you see 「#2を深掘りします。」, and a confirmation follows. You can change your pick until 06:00 JST. After 06:00 JST, a press is refused and the pick stays.
