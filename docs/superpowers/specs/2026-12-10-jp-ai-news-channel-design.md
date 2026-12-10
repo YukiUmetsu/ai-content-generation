@@ -39,7 +39,7 @@ Already standing rules from the repo and earlier sessions: nothing publishes wit
 - Downloading video from YouTube or any site that forbids it.
 - On-screen animated characters. The two deep-dive voices are voice-only at first; characters can come later through Character Studio.
 - Instagram and Facebook versions.
-- Analytics import (doc 15 §6 stays the plan for later).
+- Analytics import before project N7 (§5.6).
 
 **Anti-goals (failure even if it runs)**
 - Videos that look mass-produced: the same script shape with names swapped, or a press release read aloud. YouTube's inauthentic-content rule refuses ads for these.
@@ -75,18 +75,67 @@ Stories first seen after the cutoff go to the next day. Script and render times 
 
 ### 5.1 Short show (2:30–2:55, 9:16, YouTube Shorts and TikTok)
 
+Evidence: [2026-12-10 short-form retention scan](../../research/2026-12-10-short-form-retention-scan.md). The show must pass two gates. In the first seconds the viewer decides whether to stay (YouTube's "stayed to watch"). Then they must be held through two story changes (TikTok pays only for videos over one minute and scores finish rate).
+
 | Part | Time | Content |
 |---|---|---|
-| アバン | 0–3 s | The most striking fact of the day as a question, with a date stamp 「米国時間12/9 13時時点」 |
-| 今日の3本 | ~7 s | Title card and a headline board; the three headlines revealed one by one |
-| Story × 3 | ~45 s each | 何が起きた → そもそも → 日本への影響 / 日本で使える? |
-| 今日の3行 | ~15 s | Three summary lines. No promise about tonight's deep dive: the short show is made before the pick, and the deep dive can still fail or come out too thin. The creator can link the deep dive from the YouTube app once it is out. |
+| アバン | 0–3 s | Frame 0 is already a finished cover: the headline as text, a visual specific to story 1, the brand palette. No black frame, fade, logo or title card. Narration starts by 0.2 s. By 3 s, voice and screen both name the subject, what changed and, if the story has one, a sourced number or date (結論ファースト). Date stamp 「米国時間12/9」. A question only when its answer starts within 3 s. |
+| 今日の3本 | 3–8 s, at most 3 s | After the first concrete fact, a three-slot agenda naming stories 2 and 3. A show ident, if any, lasts ≤1 s and does not pause the voice. |
+| Story × 3 | 45–55 s each | 何が起きた → そもそも → 日本への影響 / 日本で使える?. Story 1 is the strongest and the shortest. Each story's first 2 s show its subject as a concrete noun or number. |
+| Bridge | ~1.5 s | The story counter ticks (2/3, 3/3). A teaser names something concrete from the next story and is paid off within that story's first 20 s; otherwise it is a plain cut. |
+| End | ≤1 s after the last line | Story 3's payoff is the last spoken line. No recap, sign-off or spoken request to subscribe. The last frame's layout matches frame 0. The three summary lines go in the description and the TikTok caption instead. No promise about tonight's deep dive: the short show is made before the pick, and the deep dive can still fail or come out too thin. |
 
 - One anchor voice. Every term a Japanese viewer may not know is explained in one line.
-- Hard cap **2:58**: YouTube treats vertical videos of 3:00 or less as Shorts, and a claimed Short of 1–3 minutes is blocked. TikTok rewards need at least 60 s.
+- Hard cap **2:58**, target ≤2:55: YouTube treats vertical videos of 3:00 or less as Shorts. TikTok rewards need more than 60 s.
 - **No third-party video clips, ever.** Primary-source screenshots are allowed with on-screen attribution.
-- Layout stays inside the overlap of the YouTube Shorts and TikTok safe areas (TikTok's buttons on the right and caption at the bottom).
+- Essential text and key visuals stay inside x 65–888, y 288–1248 of the 1080×1920 frame: the overlap of the YouTube Shorts and TikTok safe areas. Going lower needs a dated check against current TikTok templates.
 - The short show is laid out for 9:16 on its own. It is never cropped from the deep dive.
+
+**Retention contract (`short-retention/v1`).** The scan's 46 rules (IDs O1–P4) are frozen as this contract. Each rule has a check that runs against the script, the word timestamps, the timeline, the caption track, rendered frames, loudness or the licence manifest.
+- QA runs every check on every short show. Its report gives each rule ID, the measured value and pass or fail.
+- A failed rule graded **A or B** (policy, or good evidence) blocks the draft. Telegram lists it with what to fix.
+- A failed rule graded **C or H** (practitioner consensus, or a house threshold) logs a warning. These thresholds are starting guesses that the experiment loop (§5.6) replaces with the channel's own data.
+- The creator's standing rules block whatever their grade:
+  - no still stretch over 2.5 s, which is stricter than the scan's 3.0 s;
+  - no decorative motion;
+  - the named thing appears at the word;
+  - no flashing text.
+- Changing a threshold or a grade makes `short-retention/v2`. Each episode records the contract version it was checked against.
+
+The rules that shape the show most:
+- **Persistent layer, nothing else:**
+  - a one-line topic label, at most 12 full-width characters, changed only at story boundaries;
+  - a discrete story counter, 1/3 → 3/3;
+  - a small brand mark.
+  
+  No progress bar.
+- **Captions:**
+  - Size and length: at most 2 lines of 13 full-width characters, at least 60 px.
+  - Reading time: at most 4 characters per second (hard cap 7), and each caption stays at least 0.5 s.
+  - Condensing: captions carry 50–70% of the script's characters, cut mainly at sentence endings. Names, numbers, dates and sources stay verbatim.
+  - Keyword cards: at most 10 characters at 80–100 px, placed next to the graphic they label.
+- **Text style:**
+  - one gothic font family, white with a dark outline or box;
+  - at least 4.5:1 contrast, measured on rendered frames;
+  - one accent span per sentence, and red only for a risk;
+  - colour is never the only signal;
+  - no 。 or 、 in captions.
+- **Every promise is paid.**
+  - A promise ledger records the hook, the agenda and each bridge, with its source passage and the timestamp where the payoff appears on screen. A missing payoff blocks the draft.
+  - Hype words (衝撃, ヤバい, 終わった, ついに, 速報) appear only when the evidence supports them. 速報 only for confirmed same-day news. Leaks carry 【未確認】.
+- **Sources on the card:** every quote or figure shows 出典, and a time-sensitive claim shows its date and time zone.
+- **Voice and mix:**
+  - narration at 300–380 字/分 including pauses (default 340);
+  - pauses fill 18–22% of narration time, never under 15%;
+  - music at least 10 LU under the voice (default 14), ducking further under names and numbers;
+  - sound effects only on story events, never over a key word.
+- **Clean audio, two masters.**
+  - A Short over one minute with any Content ID claim is blocked worldwide, and audio-library songs may cover at most 90 s of it.
+  - The YouTube master therefore has no claimable audio or footage.
+  - The TikTok master uses only owned audio or TikTok's Commercial Music Library.
+  - Each master has a licence manifest.
+- **Not a template:** each story has at least one story-specific visual (the product's UI, the actual chart, the source document) and a 「なぜ大事か」 line. YouTube's inauthentic-content policy refuses ads for template-made shows.
+- **Publishing:** the creator publishes when ready, with no time-of-day tuning. A published Short is never deleted and re-uploaded to retry it. 「直す」 happens before publishing, so it is not a re-upload.
 
 ### 5.2 Deep dive (8–12 min, 16:9, YouTube)
 
@@ -150,7 +199,7 @@ The insight check rejects a brief whose analysis items only restate the announce
 
 - **Nested questions.** The title and each chapter open with a question and answer it before the chapter ends.
 - **Audio stands alone.** Many viewers listen while getting ready. Every number, name and chart conclusion is spoken. Never 「ご覧のように」. Each chapter restates its topic for people who just tuned in.
-- **テロップ.** Narration captions in white with a dark edge at one size. One keyword per sentence in the brand accent colour. Red with black only for a risk or warning. A permanent corner label names the current topic.
+- **テロップ.** Narration captions in white with a dark edge at one size. One keyword per sentence in the brand accent colour. Red with black only for a risk or warning. A permanent corner label names the current topic; the short show adds the story counter (§5.1).
 - **めくり panels.** A board whose cells are revealed only after the question is spoken, with one consistent peel sound. At most about six reveals in seven minutes.
 - **The named thing appears.** When the narration names a company, product or object, that thing is what appears, at the word.
 - **Quoted foreign speech** gets a Japanese caption. A real person's words are never re-voiced in a voice that sounds like them.
@@ -187,17 +236,19 @@ The creator asked the system to "automatically create youtube video titles, thum
   - A Japanese captions file built from the aligned narration (`captions.insert`).
 
 **Short show (YouTube Shorts).**
-- YouTube does not A/B test Shorts. Instead the run writes three title hypotheses and uses one style per day in rotation.
-- It records which style ran, so days can be compared once analytics import exists (doc 15 OutcomeObservation).
+- The run writes three title hypotheses. YouTube cannot A/B test Shorts, so title style is one factor in the experiment loop (§5.6).
+  - The house style runs on most days.
+  - While titles are the factor under test, the styles rotate on the loop's schedule.
+  - The episode records which style ran.
 - Metadata:
   - title;
-  - description (summary, sources, the AI-voice line, hashtags);
+  - description (the three summary lines, sources, the AI-voice line, hashtags);
   - tags, category, language and the AI flag;
   - playlist 「毎朝のAIニュース」;
   - a 9:16 custom thumbnail, set with `thumbnails.set` after processing has finished.
 
 **TikTok.**
-- **Caption:** up to 2,200 UTF-16 units. It holds a hook line, the three headlines, short source names, 「AI音声」 and 3–5 hashtags.
+- **Caption:** up to 2,200 UTF-16 units. It holds a hook line, the three headlines or summary lines, short source names, 「AI音声」 and 3–5 hashtags.
 - **Cover:** a suggested frame (timestamp and still).
 - **Delivery:** TikTok drops captions sent with an inbox draft. The short-show-ready message therefore carries the caption as a copy-ready block, next to the AI-label reminder.
 
@@ -209,6 +260,60 @@ The creator asked the system to "automatically create youtube video titles, thum
 - Each version is stored with its hypothesis ID.
 
 **Delivery.** The files and metadata go to the publish ledger and to the synced fallback folder. The deep-dive-ready message shows the three versions as images with their titles.
+
+### 5.6 Learning what keeps viewers (creator request, 2026-12-10)
+
+The creator asked for short shows made "systematically" to be valuable, interesting and attention-capturing. The scan found no controlled study that links hooks, cuts, captions or sound to retention in news shorts. The channel therefore learns from its own episodes, with a loop sized for one episode a day.
+
+- **Unit:** one episode on one platform on one day. Viewers are not independent samples, because topic and luck vary far more between days than the per-video rates do.
+- **Baseline first:** 21 days in one fixed house style before any test, to measure how much each metric varies between episodes.
+  - At one episode a day only large differences are detectable: about 16 episodes per style for a difference the size of one between-episode standard deviation, and 63 for half that.
+  - Tests therefore compare big, genuinely different choices, one factor at a time.
+- **Styles assigned before the news:**
+  - A 21-day cycle puts each of three styles on every weekday once: style = (weekday + week) mod 3.
+  - The label mapping and the week order are reshuffled each cycle.
+  - The day's style is stored before the cutoff and cannot change after the ranking, so strong stories cannot be steered to a favourite style.
+- **Topic strength, scored blind:** at the cutoff, before any script, each story gets a score from the ranking's own inputs (source count, US publisher count, HN points per hour). The analysis uses it as a covariate, together with weekday, a channel-growth trend and the previous day's reach.
+- **Metrics at fixed ages:** pulled 72 hours and 7 days after publishing.
+  - Each row stores the platform's metric-definition version (YouTube redefined views in March 2025, August 2026 and November 2026).
+  - Platform values are untrusted data: they are checked for type and range, and a zero that means "no data" is stored as missing.
+  - **YouTube Shorts:** the Analytics API gives engaged views, views, average percentage viewed and the 100-point retention curve. It needs the creator to approve the OAuth connection. "Stayed to watch" is not in the API, so at 72 hours Telegram asks the creator for that one number from the Studio app. Skipping is fine and is recorded as missing.
+  - **TikTok:** the Display API gives counts only. Average watch time and watched-full % are optional manual entries in the same Telegram prompt.
+- **Primary metric matches the factor:**
+  - opening factors use stayed-to-watch, or engaged ÷ views when it is missing;
+  - hold factors use average % viewed and the retention drop at each story boundary;
+  - guardrails must not fall: shares, subscribers gained, likes per engaged view, and comments calling the hook misleading;
+  - public view counts are never the primary metric.
+- **Decision rule:**
+  - A hierarchical regression: style + weekday + topic strength + trend + platform.
+  - A style is adopted only if the probability that it beats the incumbent by a margin set in advance exceeds 0.9 at the fixed age.
+  - The result must hold with and without viral outliers, and must replicate in a second cycle.
+  - The incumbent stays in rotation as a control.
+- **Test queue** (one factor at a time; the others stay at the house setting):
+  1. Hook type: a what-changed statement, a sourced-number lead, or a visual of the change happening.
+  2. Bridge style: a concrete teaser with the counter tick, or a plain cut with the counter tick.
+  3. Caption density: about 55% of the script, or keywords only (about 25%).
+  4. Narration rate: about 320 or about 380 字/分.
+  5. A platform-specific first line.
+  6. Shorts title style. It is low priority, because feed viewers rarely see the title.
+  
+  A single-story Short just over one minute would also be worth testing, but only with the creator's OK, since they chose the 3-minute show.
+- **Curve diagnosis**, between experiments: the weekly report maps the shape of the retention curve to rules.
+
+  | Shape | Rules to check |
+  |---|---|
+  | Low stayed-to-watch | O1–O5 |
+  | A cliff at 3–8 s | Shorten the agenda |
+  | A step at a story boundary | S3–S5 |
+  | A steady steep decline | A1–A2, T4–T5, M1 |
+  | A cliff before the end | E1, S2 |
+
+- **Weekly report** in the Studio, with a short version in Telegram:
+  - what ran;
+  - the metrics at each age;
+  - which values are missing.
+  
+  It never names a winner before the decision rule does.
 
 ## 6. The creator's note
 
@@ -311,13 +416,15 @@ Each project is a separate plan, branch and pull request, and stops at its exit 
 | N1b | **Viewpoints and insight:** lens source routing, `story-viewpoints/v1`, `story-insight/v1`, the insight check, the Claude provider (first user) | Viewpoint sets and insight briefs for real stories; a seeded empty lens is recorded as a gap; a seeded restating brief is rejected |
 | K1 | **Reusable news-show visuals in kumiki-ui** (in parallel with N1): headline board with めくり, telop system, viewpoint comparison board, quote card, source card, timeline, chapter card, 今日の3行 card, 引用 frame; 16:9 and 9:16 | Gallery renders at both sizes, `pnpm kumiki:verify`, contact sheet reviewed for clipping and overlap |
 | N2 | **Voice and look:** channel BrandKit from rendered stills; Fish voices for anchor, 解説役 and 聞き役 on a paid plan; the AI-term lexicon; particle and read-back checks for long narration | Approved stills; a 60 s two-voice sample in which read-back finds no misreading |
-| N3 | **Short show:** Claude provider, `short-show/v1`, the claim-support check, news items in kumiki-ui, portrait render, QA (length, safe areas, still stretches) | Five consecutive daily short shows from real news, watched and judged by the creator; a seeded unsupported claim is caught |
+| N3 | **Short show:** Claude provider, `short-show/v1`, the claim-support check, news items in kumiki-ui (including the story counter), portrait render, the `short-retention/v1` checks with the promise ledger (§5.1), separate YouTube and TikTok audio masters with licence manifests; each episode stores its style and topic-strength score for N7 | Five consecutive daily short shows from real news, watched and judged by the creator; a seeded unsupported claim is caught; seeded retention failures each block the draft (a black frame 0, a still stretch over 2.5 s, an unpaid teaser, a caption over 7 characters/s, a claimable music track) |
 | N4 | **Deep dive:** `deep-dive/v1`, research depth, notes over Telegram with first-person check, chapters | Three deep dives of 8–12 min, watched by the creator |
 | N4b | **Packaging and metadata (§5.5):** `episode-package/v1` for both shows; three deep-dive title + thumbnail versions; the Shorts title rotation; the TikTok caption and cover frame; Kumiki thumbnails at 16:9 and 9:16; description, tags, chapters and captions file; delivery to Telegram and the fallback folder | Packages for three real episodes; a seeded title claim that the script does not support is rejected; every thumbnail is readable at 168×94 |
 | N5 | **Phone publishing:** standing private-upload policy, per-channel credentials and identity check, live connect (after the creator's go-ahead), YouTube audit check, title, thumbnail (`thumbnails.set`), captions file, playlist and AI flag on upload, ready messages with 「出さない」, 「直す」 and `/yomi`, fallback folder | One real private upload per platform, published by the creator from the phone; one 「直す」 round trip |
 | N6 | **Demo corner and clips:** creator files through the synced folder, screen recordings with step detection, zooms and callouts, narration, the トレたま corner; licensed clip import with provenance and the §9 checks | One demo corner from a real recording; a clip without provenance is refused |
 
-N1 is useful on its own: a daily briefing on the phone.
+| N7 | **Retention loop (§5.6):** metric store with definition versions; YouTube Analytics pull after the creator approves the OAuth connection; Telegram entry for stayed-to-watch and the TikTok numbers; the style schedule committed before each cutoff; blind topic-strength scores; weekly report with curve diagnosis | The 21-day baseline recorded; a test shows the day's style cannot change after the cutoff; a zero or malformed metric is stored as missing; the report names no winner before the decision rule does |
+
+N1 is useful on its own: a daily briefing on the phone. N7 should follow N5 closely, so that the baseline starts with the first published episodes.
 
 ## 13. Risks and open items
 
@@ -327,6 +434,8 @@ N1 is useful on its own: a daily briefing on the phone.
 - **Platform audits** (YouTube API, TikTok review) may force the fallback folder for a while.
 - **A/B test timing:** check in N5 whether YouTube's test can start on a private or scheduled video. If it can start only once the video is public, the creator starts it after the 06:00 CST release.
 - **Legal:** the clip rules are house limits, not legal safe harbours. Japanese law may apply to a channel aimed at Japan. A lawyer should review before any fair-use-only clip is used.
+- **Shorts revenue:** from 2027-02-01 a channel needs 10 million qualified Shorts views per 90 days to earn any Shorts revenue. A new channel will more likely earn first from the deep dive's long-form ads and from TikTok Creator Rewards (videos over one minute; Japan is eligible).
+- **Thin retention evidence:** most rule thresholds are house guesses (grades C and H), and at one episode a day the loop detects only large effects. Expect months, not weeks, before a test gives a result.
 - **Costs:** Fish paid plan and Claude API use. The creator sets the monthly Claude cap; the first week measures the real cost.
 
 ## 14. Left to the builder
@@ -355,3 +464,7 @@ Table and column names; whether a step runs in Rust or Node where §11 does not 
 - Logos in thumbnails need a per-video OK.
 - Voices stay configurable until the creator answers the voice question. Until then, note lines are quoted in third person (「アメリカ在住の運営者いわく」); first person is allowed only when the host voice is marked as the creator's own clone.
 - The eight viewpoint lenses, the fact/analysis labels in the insight brief, and the new deep-dive chapter 「アメリカと日本で見方はどう違う?」.
+- The short show opens with a statement of what changed, not a question, unless the answer starts within 3 s. It ends on story 3's payoff. The 15-second 今日の3行 recap moved to the description and the TikTok caption, because a recap at the end adds a stretch where viewers leave.
+- Retention rules graded A or B block a draft; rules graded C or H only warn. The 2.5 s still limit stays stricter than the scan's 3.0 s.
+- The experiment loop: a 21-day baseline, styles fixed before the news arrives, blind topic scores, metrics at fixed ages, and replication before a style is adopted. The creator's stayed-to-watch number at 72 hours is optional.
+- Shorts title styles rotate only while titles are the factor under test.

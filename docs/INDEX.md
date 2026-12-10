@@ -25,6 +25,7 @@
 | [production-workflow](production-workflow.md) | What the Studio Production flow and the draft render do today: script, evidence, Jobs, recovery, release integrity | Any change to the production path |
 | [semantic-animation-authoring](semantic-animation-authoring.md) | Research-linked `visualStates` and `visualMechanic` authoring for 2D scenes | Semantic scene mechanics |
 | [2026-10-22 duration profiles](research/2026-10-22-duration-destination-profiles.md) | Dated platform limits and editorial duration targets per destination | Choosing a target length |
+| [2026-12-10 short-form retention scan](research/2026-12-10-short-form-retention-scan.md) | Dated evidence on hooks, telop, pacing, audio and platform metrics for 2–3 min vertical shows; 46 graded, checkable rules and an experiment loop | Authoring or checking any Short or TikTok |
 | [how-to-discover-project-ideas](how-to-discover-project-ideas.md), [how-to-import-character-pack](how-to-import-character-pack.md), [how-to-make-kanji-shorts](how-to-make-kanji-shorts.md), [how-to-upload-drafts](how-to-upload-drafts.md) | Task guides for idea discovery, Character Studio ZIP import, kanji study shorts and YouTube/TikTok draft uploads | Using those four features |
 | [cinematic performance director design](superpowers/specs/2026-11-04-cinematic-performance-director-design.md) | Contracts and ownership for Blender-rendered performance shots across the three repositories | Performance shots, `PerformanceIntent`, `ShotBake` |
 
