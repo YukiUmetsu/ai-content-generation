@@ -3,6 +3,7 @@ import { deleteProviderKey, deleteYoutubeKey, loadProviderConnections, saveProvi
 
 const otherProviders = [
   { id: "fish", configured: false, source: "missing" },
+  { id: "telegram", configured: false, source: "missing" },
 ];
 
 const realFetch = globalThis.fetch;
@@ -94,6 +95,10 @@ describe("local provider credentials API", () => {
   it("rejects unexpected status, missing session and secret-shaped provider errors", async () => {
     globalThis.fetch = vi.fn(async () => jsonResponse({ providers: [{ id: "youtube", configured: true, source: "insecure-local-storage" }] }));
     await expect(loadProviderConnections()).rejects.toThrow("Invalid provider connection");
+
+    globalThis.fetch = vi.fn(async () => jsonResponse({ providers: [{ id: "youtube", configured: false, source: "missing" },
+      { id: "fish", configured: false, source: "missing" }] }));
+    await expect(loadProviderConnections()).rejects.toThrow("Invalid provider connections list");
 
     globalThis.fetch = vi.fn(async () => jsonResponse({ token: "" }));
     await expect(saveYoutubeKey("secret-key")).rejects.toThrow("Invalid local settings session");

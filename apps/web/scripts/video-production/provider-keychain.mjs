@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 const providers = Object.freeze({
   fish: { account: "fish-audio-api", environment: "FISH_AUDIO_API_KEY" },
+  telegram: { account: "telegram-bot-token", environment: "CONTENTGEN_TELEGRAM_BOT_TOKEN" },
   // Only the publish CLI uses these accounts. The Rust server does not read them.
   "youtube-client-id": { account: "youtube-upload-client-id", environment: "CONTENTGEN_YOUTUBE_OAUTH_CLIENT_ID" },
   "youtube-client-secret": { account: "youtube-upload-client-secret", environment: "CONTENTGEN_YOUTUBE_OAUTH_CLIENT_SECRET" },

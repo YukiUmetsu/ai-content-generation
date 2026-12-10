@@ -9,6 +9,7 @@ pub mod safe_http;
 pub mod schedule;
 pub mod signals;
 pub mod sources;
+pub mod telegram;
 pub mod urls;
 
 /// Errors shared by the news desk modules. Later tasks add variants.
@@ -25,6 +26,11 @@ pub enum NewsError {
 
     #[error("invalid news desk data: {0}")]
     Invalid(String),
+
+    /// The Bot API said no. Holds Telegram's description, capped and with
+    /// the bot token removed, or fixed text. Never a URL.
+    #[error("Telegram refused the request: {0}")]
+    Telegram(String),
 }
 
 /// Which angle a source covers. One variant for each value the

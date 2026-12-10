@@ -10,6 +10,15 @@ test("Fish fetches its macOS Keychain account without a browser API",async()=>{
   assert.ok(calls.every(call=>call.path==="/usr/bin/security"));
 });
 
+test("the Telegram bot token uses the account the Rust server reads",async()=>{
+  const calls=[];
+  const read=async(path,args)=>{calls.push(args[4]);return {stdout:"123456:mock-bot-token\n"};};
+  assert.equal(await productionProviderKey("telegram",{platform:"darwin",read,env:{}}),"123456:mock-bot-token");
+  assert.deepEqual(calls,["telegram-bot-token"]);
+  const env={CONTENTGEN_TELEGRAM_BOT_TOKEN:"123456:env-bot-token"};
+  assert.equal(await productionProviderKey("telegram",{platform:"linux",env}),env.CONTENTGEN_TELEGRAM_BOT_TOKEN);
+});
+
 test("missing or denied Keychain entries use explicit env fallback without exposing OS diagnostics",async()=>{
   const env={FISH_AUDIO_API_KEY:"fallback-fish-secret"};
   assert.equal(await productionProviderKey("fish",{platform:"darwin",env,

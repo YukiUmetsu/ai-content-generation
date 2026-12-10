@@ -12,6 +12,7 @@ const fieldClass = "min-w-0 w-full rounded-control border border-input bg-surfac
 const providers: {id: ProviderConnection["id"]; name: string; purpose: string; environment: string}[] = [
   {id: "youtube", name: "YouTube Data API v3", purpose: "Research and scheduled topic collection", environment: "CONTENTGEN_YOUTUBE_API_KEY"},
   {id: "fish", name: "Fish Audio", purpose: "Narration and scene voice previews (requires voice permission)", environment: "FISH_AUDIO_API_KEY"},
+  {id: "telegram", name: "Telegram bot", purpose: "Daily news top 3 and pick buttons", environment: "CONTENTGEN_TELEGRAM_BOT_TOKEN"},
 ];
 
 function labelForSource(source: ProviderConnection["source"] | null, ja: boolean) {
@@ -28,7 +29,7 @@ function labelForSource(source: ProviderConnection["source"] | null, ja: boolean
 export function ProviderConnections({ locale }: { locale: Locale }) {
   const ja = locale === "ja";
   const [connections, setConnections] = useState<ProviderConnection[]>([]);
-  const [keys, setKeys] = useState<Record<ProviderConnection["id"], string>>({youtube:"",fish:""});
+  const [keys, setKeys] = useState<Record<ProviderConnection["id"], string>>({youtube:"",fish:"",telegram:""});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<ProviderConnection["id"] | null>(null);
   const [message, setMessage] = useState("");

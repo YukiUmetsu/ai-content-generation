@@ -3,7 +3,7 @@
 const PREFIX = `${(import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "")}/api/settings`;
 
 export interface ProviderConnection {
-  id: "youtube" | "fish";
+  id: "youtube" | "fish" | "telegram";
   configured: boolean;
   source: "keychain" | "environment" | "missing" | "unavailable" | "error";
 }
@@ -17,7 +17,7 @@ function record(value: unknown): Record<string, unknown> {
 
 export function parseConnection(value: unknown): ProviderConnection {
   const raw = record(value);
-  if (!["youtube", "fish"].includes(String(raw.id)) || typeof raw.configured !== "boolean" ||
+  if (!["youtube", "fish", "telegram"].includes(String(raw.id)) || typeof raw.configured !== "boolean" ||
       !["keychain", "environment", "missing", "unavailable", "error"].includes(String(raw.source)) ||
       raw.configured !== ["keychain", "environment"].includes(String(raw.source))) {
     throw Error("Invalid provider connection status from local server.");
@@ -61,11 +61,11 @@ async function sessionToken(): Promise<string> {
 
 export async function loadProviderConnections(): Promise<ProviderConnection[]> {
   const raw = record(await request("/providers"));
-  if (!Array.isArray(raw.providers) || raw.providers.length !== 2) {
+  if (!Array.isArray(raw.providers) || raw.providers.length !== 3) {
     throw Error("Invalid provider connections list from local server.");
   }
   const providers = raw.providers.map(parseConnection);
-  if (new Set(providers.map(provider => provider.id)).size !== 2) throw Error("Duplicate or missing provider connections.");
+  if (new Set(providers.map(provider => provider.id)).size !== 3) throw Error("Duplicate or missing provider connections.");
   return providers;
 }
 

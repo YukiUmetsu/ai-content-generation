@@ -1,0 +1,1589 @@
+//! The Telegram desk: pairing one private chat, the daily top-3 message with
+//! pick buttons, the creator's pick and the pick deadline.
+//!
+//! The bot token lives only in the request URL. It never reaches an error
+//! value, a log line or the database. Incoming text is untrusted: only a
+//! `/start CODE` command and pick buttons are read, and nothing from a chat
+//! other than the paired one is stored or logged.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, NaiveDate};
+use chrono_tz::Asia::Tokyo;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use super::config::NewsConfig;
+use super::rank::{RankedDoc, RunId};
+use super::schedule::{creator_local, cutoff_at, deadline_due};
+use super::{NewsDeps, NewsError};
+
+/// Schema of `news_telegram_messages.body`.
+pub const MESSAGE_SCHEMA: &str = "news-telegram-message/1";
+const CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_LEN: usize = 8;
+const PAIRING_SECONDS: i64 = 600;
+const MAX_ATTEMPTS: i64 = 3;
+/// Characters kept of a headline, title or name before escaping.
+const TEXT_CAP: usize = 120;
+const ERROR_CAP: usize = 200;
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const SEND_MAX_BYTES: usize = 64 * 1024;
+const POLL_MAX_BYTES: usize = 1024 * 1024;
+/// Added to the long-poll timeout so the HTTP request outlives it.
+const POLL_GRACE_SECONDS: u64 = 10;
+const NOT_FOUND: &str = "この候補は見つかりません。";
+const WEEKDAYS: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
+
+/// A message as it is queued and sent: Telegram HTML plus one row of buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingMessage {
+    pub text: String,
+    /// `(label, callback_data)`.
+    pub buttons: Vec<(String, String)>,
+}
+
+/// `news_telegram_messages.body`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBody {
+    schema: String,
+    text: String,
+    buttons: Vec<(String, String)>,
+}
+
+/// The parts of a Bot API update that are read. Everything else is dropped
+/// at parse time.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Update {
+    pub update_id: i64,
+    #[serde(default)]
+    pub message: Option<Message>,
+    #[serde(default)]
+    pub callback_query: Option<CallbackQuery>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub chat: Option<Chat>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    #[serde(default)]
+    pub message: Option<Message>,
+    #[serde(default)]
+    pub data: Option<String>,
+}
+
+/// The reply shown on the creator's button press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackAnswer {
+    pub callback_query_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateEffect {
+    /// Below the stored offset: already applied, nothing changed.
+    Stale,
+    /// From the paired chat (or no chat at all) but nothing to do.
+    Ignored,
+    /// From another chat. Nothing of it is stored.
+    Stranger,
+    Paired,
+    Picked {
+        run_id: RunId,
+        position: u8,
+        /// False when the same position was already picked.
+        changed: bool,
+        answer: CallbackAnswer,
+    },
+    /// An unknown run or position, or a press after the deadline.
+    Refused {
+        answer: CallbackAnswer,
+    },
+}
+
+impl UpdateEffect {
+    pub fn answer(&self) -> Option<&CallbackAnswer> {
+        match self {
+            Self::Picked { answer, .. } | Self::Refused { answer } => Some(answer),
+            _ => None,
+        }
+    }
+}
+
+// ---- pairing ----
+
+struct Desk {
+    chat_id: Option<i64>,
+    code_sha256: Option<String>,
+    code_expires_at: Option<i64>,
+    offset: i64,
+}
+
+fn load_desk(conn: &Connection) -> Result<Desk, NewsError> {
+    Ok(conn.query_row(
+        "SELECT chat_id, pairing_code_sha256, pairing_expires_at, update_offset
+         FROM news_telegram WHERE id = 1",
+        [],
+        |r| {
+            Ok(Desk {
+                chat_id: r.get(0)?,
+                code_sha256: r.get(1)?,
+                code_expires_at: r.get(2)?,
+                offset: r.get(3)?,
+            })
+        },
+    )?)
+}
+
+fn code_hash(code: &str) -> String {
+    Sha256::digest(code.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn store_code(conn: &Connection, code: &str, now: i64) -> Result<(), NewsError> {
+    conn.execute(
+        "UPDATE news_telegram SET pairing_code_sha256 = ?1, pairing_expires_at = ?2 WHERE id = 1",
+        params![code_hash(code), now.saturating_add(PAIRING_SECONDS)],
+    )?;
+    Ok(())
+}
+
+/// Starts pairing: returns an 8-character code, stores only its SHA-256 and
+/// lets it work for 10 minutes. The creator sends `/start CODE` to the bot.
+pub fn start_pairing(conn: &Connection, now: i64) -> Result<String, NewsError> {
+    let mut random = [0u8; CODE_LEN];
+    getrandom::getrandom(&mut random)
+        .map_err(|_| NewsError::Invalid("no random source".to_string()))?;
+    // 256 is a multiple of 32, so the low five bits pick without bias.
+    let code: String = random
+        .iter()
+        .map(|b| char::from(CODE_ALPHABET[usize::from(b % 32)]))
+        .collect();
+    store_code(conn, &code, now)?;
+    Ok(code)
+}
+
+/// The code of `/start CODE` (or `/start@bot CODE`), upper-cased.
+fn start_code(text: &str) -> Option<String> {
+    let mut words = text.split_whitespace();
+    let command = words.next()?;
+    let code = words.next()?;
+    let bare = command.split_once('@').map_or(command, |(c, _)| c);
+    (bare == "/start" && words.next().is_none() && code.len() == CODE_LEN)
+        .then(|| code.to_ascii_uppercase())
+}
+
+fn pairing_matches(desk: &Desk, code: &str, now: i64) -> bool {
+    match (&desk.code_sha256, desk.code_expires_at) {
+        (Some(hash), Some(expires)) => now < expires && *hash == code_hash(code),
+        _ => false,
+    }
+}
+
+// ---- reading updates ----
+
+/// `p:{run_id}:{position}` with a run id of `nr_` and 24 lowercase hex and a
+/// position from 1 to 5. Anything else is not a pick.
+fn parse_pick(data: &str) -> Option<(&str, u8)> {
+    let (run_id, position) = data.strip_prefix("p:")?.split_once(':')?;
+    let hex = run_id.strip_prefix("nr_")?;
+    let hex_ok = hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let position = match position.as_bytes() {
+        [digit @ b'1'..=b'5'] => digit - b'0',
+        _ => return None,
+    };
+    hex_ok.then_some((run_id, position))
+}
+
+/// An update from a `getUpdates` result. An update with an `update_id` but a
+/// shape we do not read still advances the offset, with no effect.
+fn parse_update(value: &Value) -> Option<Update> {
+    let update_id = value.get("update_id")?.as_i64()?;
+    Some(serde_json::from_value(value.clone()).unwrap_or(Update {
+        update_id,
+        ..Update::default()
+    }))
+}
+
+// ---- composing ----
+
+pub fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One line of at most `max` characters, ending in "…" when cut.
+fn cap(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut out: String = line.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Untrusted text, capped and escaped for Telegram HTML.
+fn text(raw: &str) -> String {
+    html_escape(&cap(raw, TEXT_CAP))
+}
+
+/// `12/11(金)`.
+fn jp_date(date: NaiveDate) -> String {
+    let weekday = WEEKDAYS[date.weekday().num_days_from_monday() as usize];
+    format!("{}/{}({weekday})", date.month(), date.day())
+}
+
+fn jst_hhmm(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&Tokyo)
+        .format("%H:%M")
+        .to_string()
+}
+
+fn run_date(doc: &RankedDoc) -> NaiveDate {
+    NaiveDate::parse_from_str(&doc.jst_date, "%Y-%m-%d").unwrap_or_default()
+}
+
+/// The stories the creator sees and can pick: the first `top_n`.
+fn shown(doc: &RankedDoc) -> usize {
+    doc.stories.len().min(usize::from(doc.top_n))
+}
+
+/// The daily top-N message with one row of pick buttons.
+pub fn compose_top3(run_id: &RunId, doc: &RankedDoc, cfg: &NewsConfig) -> OutgoingMessage {
+    let date = run_date(doc);
+    let tz = cfg.creator_time_zone;
+    let stories = &doc.stories[..shown(doc)];
+    let mut lines = vec![
+        format!(
+            "<b>{}</b> 今日の{}本（{}）",
+            text(&cfg.show_name),
+            doc.top_n,
+            jp_date(date)
+        ),
+        format!("米国時間 {} 締め", creator_local(doc.cutoff_at, tz)),
+    ];
+    if stories.len() < usize::from(doc.top_n) {
+        lines.push(format!("今日は{}本だけです", stories.len()));
+    }
+    for story in stories {
+        let primary = story
+            .primary
+            .as_ref()
+            .map_or_else(|| "なし（報道のみ）".to_string(), |p| text(&p.publisher));
+        let hn = story
+            .hn_points_per_hour
+            .map(|v| format!(" / HN {v:.0}pt/時"))
+            .unwrap_or_default();
+        let jp = story.jp_coverage.first().map_or_else(
+            || format!("まだなし（{} JST時点）", jst_hhmm(doc.cutoff_at)),
+            |item| format!("あり「{}」", text(&item.title)),
+        );
+        lines.extend([
+            String::new(),
+            format!("<b>{}.</b> {}", story.position, text(&story.headline)),
+            format!(
+                "一次情報: {primary} / 米メディア {}社{hn}",
+                story.us_publishers
+            ),
+            format!("日本の報道: {jp}"),
+            "日本での提供: 不明".to_string(),
+        ]);
+    }
+    if !stories.is_empty() {
+        let deadline = cutoff_at(date, cfg.pick_deadline_jst);
+        lines.push(String::new());
+        lines.push(format!(
+            "深掘りの締め切り: {}（{} JST）。選ばなければ #1。",
+            creator_local(deadline, tz),
+            jst_hhmm(deadline)
+        ));
+    }
+    if !doc.problems.is_empty() {
+        let names: Vec<String> = doc.problems.iter().map(|p| text(&p.name)).collect();
+        lines.push(format!("取得できないソース: {}", names.join(", ")));
+    }
+    let buttons = stories
+        .iter()
+        .map(|s| {
+            (
+                format!("{}を深掘り", s.position),
+                format!("p:{}:{}", run_id.0, s.position),
+            )
+        })
+        .collect();
+    OutgoingMessage {
+        text: lines.join("\n"),
+        buttons,
+    }
+}
+
+/// The problem text for a run whose cutoff passed with the server off.
+pub fn missed_run_text(jst_date: NaiveDate, cfg: &NewsConfig) -> String {
+    format!(
+        "{} の締め（{} JST）にサーバーが動いていませんでした。今日のランキングはありません。",
+        jp_date(jst_date),
+        cfg.cutoff_jst.format("%H:%M")
+    )
+}
+
+fn pick_confirm(doc: &RankedDoc, position: u8, by_deadline: bool) -> OutgoingMessage {
+    let headline = doc
+        .stories
+        .iter()
+        .find(|s| s.position == position)
+        .map(|s| text(&s.headline))
+        .unwrap_or_default();
+    let lead = if by_deadline {
+        "締め切りになりました。"
+    } else {
+        ""
+    };
+    OutgoingMessage {
+        text: format!("{lead}<b>#{position}を深掘りします。</b>\n{headline}"),
+        buttons: Vec::new(),
+    }
+}
+
+// ---- the queue ----
+
+struct StoredRun {
+    date: NaiveDate,
+    doc: RankedDoc,
+}
+
+/// A ranked run with a readable document, else `None`.
+fn load_ranked(conn: &Connection, run_id: &str) -> Result<Option<StoredRun>, NewsError> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT ranked_json FROM news_daily_runs WHERE id = ?1 AND state = 'ranked'",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(doc) = json.and_then(|j| serde_json::from_str::<RankedDoc>(&j).ok()) else {
+        return Ok(None);
+    };
+    let Ok(date) = NaiveDate::parse_from_str(&doc.jst_date, "%Y-%m-%d") else {
+        return Ok(None);
+    };
+    Ok(Some(StoredRun { date, doc }))
+}
+
+fn body_json(message: &OutgoingMessage) -> String {
+    json!({"schema": MESSAGE_SCHEMA, "text": message.text, "buttons": message.buttons}).to_string()
+}
+
+fn insert_once(
+    conn: &Connection,
+    run_id: &str,
+    kind: &str,
+    message: &OutgoingMessage,
+) -> Result<(), NewsError> {
+    conn.execute(
+        "INSERT INTO news_telegram_messages(run_id, kind, body) VALUES (?1, ?2, ?3)
+         ON CONFLICT(run_id, kind) DO NOTHING",
+        params![run_id, kind, body_json(message)],
+    )?;
+    Ok(())
+}
+
+/// A changed pick replaces any earlier confirmation, sent or not.
+fn queue_confirm(
+    conn: &Connection,
+    run_id: &str,
+    message: &OutgoingMessage,
+) -> Result<(), NewsError> {
+    conn.execute(
+        "INSERT INTO news_telegram_messages(run_id, kind, body) VALUES (?1, 'pick-confirm', ?2)
+         ON CONFLICT(run_id, kind) DO UPDATE SET body = excluded.body, state = 'pending',
+            attempts = 0, telegram_message_id = NULL, last_error = NULL, sent_at = NULL",
+        params![run_id, body_json(message)],
+    )?;
+    Ok(())
+}
+
+/// Queues the run's top-N message once; a repeat call changes nothing.
+pub fn queue_top3(conn: &Connection, run_id: &str, cfg: &NewsConfig) -> Result<(), NewsError> {
+    let run = load_ranked(conn, run_id)?
+        .ok_or_else(|| NewsError::Invalid("no ranked run to send".to_string()))?;
+    let message = compose_top3(&RunId(run_id.to_string()), &run.doc, cfg);
+    insert_once(conn, run_id, "top3", &message)
+}
+
+/// Queues a plain-text problem notice once per run.
+pub fn queue_problem(conn: &Connection, run_id: &str, text: &str) -> Result<(), NewsError> {
+    let message = OutgoingMessage {
+        text: html_escape(text),
+        buttons: Vec::new(),
+    };
+    insert_once(conn, run_id, "problem", &message)
+}
+
+// ---- applying updates ----
+
+/// Applies one update and advances `update_offset` in the same transaction.
+pub fn apply_update(
+    conn: &mut Connection,
+    cfg: &NewsConfig,
+    update: &Update,
+    now: i64,
+) -> Result<UpdateEffect, NewsError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let desk = load_desk(&tx)?;
+    if update.update_id < desk.offset {
+        return Ok(UpdateEffect::Stale);
+    }
+    let effect = if let Some(message) = &update.message {
+        message_effect(&tx, &desk, message, now)?
+    } else if let Some(query) = &update.callback_query {
+        callback_effect(&tx, cfg, desk.chat_id, query, now)?
+    } else {
+        UpdateEffect::Ignored
+    };
+    tx.execute(
+        "UPDATE news_telegram SET update_offset = ?1 WHERE id = 1",
+        [update.update_id.saturating_add(1)],
+    )?;
+    tx.commit()?;
+    Ok(effect)
+}
+
+fn message_effect(
+    conn: &Connection,
+    desk: &Desk,
+    message: &Message,
+    now: i64,
+) -> Result<UpdateEffect, NewsError> {
+    let Some(chat) = &message.chat else {
+        return Ok(UpdateEffect::Stranger);
+    };
+    // A valid code re-pairs from any private chat; it proves the creator.
+    if chat.kind == "private"
+        && let Some(code) = message.text.as_deref().and_then(start_code)
+        && pairing_matches(desk, &code, now)
+    {
+        conn.execute(
+            "UPDATE news_telegram SET chat_id = ?1, paired_at = ?2,
+                pairing_code_sha256 = NULL, pairing_expires_at = NULL WHERE id = 1",
+            params![chat.id, now],
+        )?;
+        return Ok(UpdateEffect::Paired);
+    }
+    Ok(if desk.chat_id == Some(chat.id) {
+        UpdateEffect::Ignored
+    } else {
+        UpdateEffect::Stranger
+    })
+}
+
+fn callback_effect(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    paired: Option<i64>,
+    query: &CallbackQuery,
+    now: i64,
+) -> Result<UpdateEffect, NewsError> {
+    let chat = query.message.as_ref().and_then(|m| m.chat.as_ref());
+    if paired.is_none() || chat.map(|c| c.id) != paired {
+        return Ok(UpdateEffect::Stranger);
+    }
+    let Some((run_id, position)) = query.data.as_deref().and_then(parse_pick) else {
+        return Ok(UpdateEffect::Ignored);
+    };
+    let answer = |text: String| CallbackAnswer {
+        callback_query_id: query.id.clone(),
+        text,
+    };
+    let run = match load_ranked(conn, run_id)? {
+        Some(run) if usize::from(position) <= shown(&run.doc) => run,
+        _ => {
+            return Ok(UpdateEffect::Refused {
+                answer: answer(NOT_FOUND.to_string()),
+            });
+        }
+    };
+    let existing: Option<(u8, String)> = conn
+        .query_row(
+            "SELECT position, source FROM news_run_picks WHERE run_id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let by_deadline = existing.as_ref().is_some_and(|(_, s)| s == "deadline");
+    if by_deadline || deadline_due(now, cfg, run.date) {
+        let kept = existing.map_or(1, |(p, _)| p);
+        return Ok(UpdateEffect::Refused {
+            answer: answer(format!("締め切り後です。#{kept}で進めています。")),
+        });
+    }
+    let changed = existing.map(|(p, _)| p) != Some(position);
+    if changed {
+        conn.execute(
+            "INSERT INTO news_run_picks(run_id, position, source, picked_at)
+             VALUES (?1, ?2, 'creator', ?3)
+             ON CONFLICT(run_id) DO UPDATE SET position = excluded.position,
+                source = 'creator', picked_at = excluded.picked_at",
+            params![run_id, position, now],
+        )?;
+        queue_confirm(conn, run_id, &pick_confirm(&run.doc, position, false))?;
+    }
+    Ok(UpdateEffect::Picked {
+        run_id: RunId(run_id.to_string()),
+        position,
+        changed,
+        answer: answer(format!("#{position}を深掘りします。")),
+    })
+}
+
+/// Picks #1 for the newest ranked run whose deadline passed with no pick,
+/// and queues its confirmation. One run per call.
+pub fn apply_deadline(
+    conn: &mut Connection,
+    cfg: &NewsConfig,
+    now: i64,
+) -> Result<Option<RunId>, NewsError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let unpicked: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT r.id FROM news_daily_runs r
+             WHERE r.state = 'ranked'
+               AND NOT EXISTS (SELECT 1 FROM news_run_picks p WHERE p.run_id = r.id)
+             ORDER BY r.jst_date DESC",
+        )?;
+        let rows = statement.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for run_id in unpicked {
+        let Some(run) = load_ranked(&tx, &run_id)? else {
+            continue;
+        };
+        if run.doc.stories.is_empty() || !deadline_due(now, cfg, run.date) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO news_run_picks(run_id, position, source, picked_at)
+             VALUES (?1, 1, 'deadline', ?2)",
+            params![run_id, now],
+        )?;
+        queue_confirm(&tx, &run_id, &pick_confirm(&run.doc, 1, true))?;
+        tx.commit()?;
+        return Ok(Some(RunId(run_id)));
+    }
+    Ok(None)
+}
+
+// ---- the Bot API ----
+
+/// `{base}/bot{token}/{method}`. The token is one percent-encoded path
+/// segment, so it cannot change the host or the path.
+fn bot_url(base: &Url, token: &str, method: &str) -> Result<Url, NewsError> {
+    if token.trim().is_empty() {
+        return Err(NewsError::Invalid("no Telegram bot token".to_string()));
+    }
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|_| NewsError::Invalid("Telegram base URL cannot carry a path".to_string()))?
+        .pop_if_empty()
+        .push(&format!("bot{token}"))
+        .push(method);
+    Ok(url)
+}
+
+/// The `result` of an `ok` reply. Otherwise Telegram's description, capped
+/// and with the token removed, or fixed text. Never a URL.
+fn bot_result(status: u16, bytes: &[u8], token: &str) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        ok: bool,
+        #[serde(default)]
+        result: Value,
+        #[serde(default)]
+        description: Option<String>,
+    }
+    match serde_json::from_slice::<Reply>(bytes) {
+        Ok(reply) if reply.ok && (200..300).contains(&status) => Ok(reply.result),
+        Ok(Reply {
+            description: Some(description),
+            ..
+        }) => Err(cap(&description.replace(token, "[token]"), ERROR_CAP)),
+        _ => Err(format!("unexpected Telegram reply (http status {status})")),
+    }
+}
+
+async fn call(
+    deps: &NewsDeps,
+    url: &Url,
+    token: &str,
+    body: &Value,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Value, NewsError> {
+    let (status, bytes) = deps
+        .http
+        .post_json(url, body, max_bytes, timeout)
+        .await
+        .map_err(NewsError::Fetch)?;
+    bot_result(status, &bytes, token).map_err(NewsError::Telegram)
+}
+
+fn send_payload(chat_id: i64, message: &StoredBody) -> Value {
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "text": message.text,
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": true},
+    });
+    if !message.buttons.is_empty() {
+        let row: Vec<Value> = message
+            .buttons
+            .iter()
+            .map(|(label, data)| json!({"text": label, "callback_data": data}))
+            .collect();
+        payload["reply_markup"] = json!({"inline_keyboard": [row]});
+    }
+    payload
+}
+
+/// Sends pending messages to the paired chat, oldest first. Each message
+/// gets at most three attempts. Returns how many were sent. Unpaired, it
+/// sends nothing and leaves the queue as it is.
+pub async fn send_pending(
+    deps: &NewsDeps,
+    token: &str,
+    conn_factory: &impl Fn() -> Result<Connection, NewsError>,
+    now: i64,
+) -> Result<usize, NewsError> {
+    let (chat_id, pending) = {
+        let conn = conn_factory()?;
+        let Some(chat_id) = load_desk(&conn)?.chat_id else {
+            return Ok(0);
+        };
+        let mut statement = conn.prepare(
+            "SELECT run_id, kind, body, attempts FROM news_telegram_messages
+             WHERE state = 'pending' ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        (chat_id, rows.collect::<Result<Vec<_>, _>>()?)
+    };
+    let url = bot_url(&deps.telegram_base, token, "sendMessage")?;
+    let mut sent = 0;
+    for (run_id, kind, body, attempts) in pending {
+        let outcome = match serde_json::from_str::<StoredBody>(&body) {
+            Ok(stored) if stored.schema == MESSAGE_SCHEMA => {
+                let payload = send_payload(chat_id, &stored);
+                call(deps, &url, token, &payload, SEND_MAX_BYTES, SEND_TIMEOUT)
+                    .await
+                    .map(|result| result.get("message_id").and_then(Value::as_i64))
+                    .map_err(|err| match err {
+                        NewsError::Fetch(fetch) => fetch.to_string(),
+                        NewsError::Telegram(text) => text,
+                        other => other.to_string(),
+                    })
+            }
+            _ => Err("stored message body is not readable".to_string()),
+        };
+        // Matching body and attempts: a pick re-queued meanwhile is kept.
+        let conn = conn_factory()?;
+        match outcome {
+            Ok(message_id) => {
+                sent += conn.execute(
+                    "UPDATE news_telegram_messages SET state = 'sent', attempts = attempts + 1,
+                        telegram_message_id = ?3, last_error = NULL, sent_at = ?4
+                     WHERE run_id = ?1 AND kind = ?2 AND state = 'pending'
+                        AND body = ?5 AND attempts = ?6",
+                    params![run_id, kind, message_id, now, body, attempts],
+                )?;
+            }
+            Err(error) => {
+                conn.execute(
+                    "UPDATE news_telegram_messages SET attempts = attempts + 1, last_error = ?3,
+                        state = CASE WHEN attempts + 1 >= ?4 THEN 'failed' ELSE 'pending' END
+                     WHERE run_id = ?1 AND kind = ?2 AND state = 'pending'
+                        AND body = ?5 AND attempts = ?6",
+                    params![run_id, kind, error, MAX_ATTEMPTS, body, attempts],
+                )?;
+            }
+        }
+    }
+    Ok(sent)
+}
+
+/// One long poll: fetches updates from the stored offset and applies each
+/// in its own transaction. Button presses are answered afterwards; a failed
+/// answer leaves the pick in place. Returns how many updates were applied.
+pub async fn poll_updates(
+    deps: &NewsDeps,
+    token: &str,
+    conn_factory: &impl Fn() -> Result<Connection, NewsError>,
+    cfg: &NewsConfig,
+    timeout_secs: u64,
+) -> Result<usize, NewsError> {
+    let offset = load_desk(&conn_factory()?)?.offset;
+    let url = bot_url(&deps.telegram_base, token, "getUpdates")?;
+    let body = json!({
+        "offset": offset,
+        "timeout": timeout_secs,
+        "allowed_updates": ["message", "callback_query"],
+    });
+    let timeout = Duration::from_secs(timeout_secs.saturating_add(POLL_GRACE_SECONDS));
+    let result = call(deps, &url, token, &body, POLL_MAX_BYTES, timeout).await?;
+    let Value::Array(updates) = result else {
+        return Err(NewsError::Telegram(
+            "getUpdates result is not a list".to_string(),
+        ));
+    };
+    let answer_url = bot_url(&deps.telegram_base, token, "answerCallbackQuery")?;
+    let (mut applied, mut strangers) = (0, 0);
+    for update in updates.iter().filter_map(parse_update) {
+        let now = chrono::Utc::now().timestamp();
+        let effect = apply_update(&mut conn_factory()?, cfg, &update, now)?;
+        match effect {
+            UpdateEffect::Stale => continue,
+            UpdateEffect::Stranger => strangers += 1,
+            _ => {}
+        }
+        applied += 1;
+        if let Some(answer) = effect.answer() {
+            let reply = json!({"callback_query_id": answer.callback_query_id, "text": answer.text});
+            if call(
+                deps,
+                &answer_url,
+                token,
+                &reply,
+                SEND_MAX_BYTES,
+                SEND_TIMEOUT,
+            )
+            .await
+            .is_err()
+            {
+                eprintln!("contentgen-server: news_telegram_answer_failed");
+            }
+        }
+    }
+    if strangers > 0 {
+        eprintln!("contentgen-server: news_telegram_ignored_updates count={strangers}");
+    }
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::news::rank::{ItemRef, RankedStory, SourceProblem, Tier};
+    use crate::news::schedule::cutoff_at;
+    use chrono::NaiveTime;
+    use rusqlite::types::ValueRef;
+    use rusqlite::{OptionalExtension, params};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    const RUN: &str = "nr_0123456789abcdef01234567";
+    const OWNER: i64 = 4242;
+    const TOKEN: &str = "123456:SECRET-token_value";
+    const PAIR: &str = include_str!("../../tests/fixtures/news/tg-updates-pair.json");
+    const PICK: &str = include_str!("../../tests/fixtures/news/tg-updates-pick.json");
+    const STRANGER: &str = include_str!("../../tests/fixtures/news/tg-updates-stranger.json");
+
+    fn cfg() -> NewsConfig {
+        NewsConfig::disabled_default()
+    }
+
+    fn date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()
+    }
+
+    fn jst(h: u32, m: u32) -> i64 {
+        cutoff_at(date(), NaiveTime::from_hms_opt(h, m, 0).unwrap())
+    }
+
+    fn item(n: usize, host: &str) -> ItemRef {
+        ItemRef {
+            id: format!("i{n}"),
+            title: format!("Title {n}"),
+            url: format!("https://{host}/{n}"),
+            publisher: host.into(),
+        }
+    }
+
+    fn doc(date: NaiveDate, stories: usize) -> RankedDoc {
+        RankedDoc {
+            schema: "news-top3/v1".into(),
+            jst_date: date.format("%Y-%m-%d").to_string(),
+            cutoff_at: cutoff_at(date, cfg().cutoff_jst),
+            top_n: 3,
+            stories: (1..=stories)
+                .map(|n| RankedStory {
+                    key: format!("k{n}"),
+                    position: u8::try_from(n).unwrap(),
+                    tier: Tier::B,
+                    headline: format!("Story {n}"),
+                    primary: Some(item(n, "lab.example")),
+                    us_publishers: 2,
+                    hn_points_per_hour: Some(42.4),
+                    jp_coverage: vec![],
+                    items: vec![item(n, "lab.example")],
+                })
+                .collect(),
+            jp_coverage_gap: None,
+            problems: vec![],
+        }
+    }
+
+    fn add_run(conn: &Connection, id: &str, doc: &RankedDoc) {
+        conn.execute(
+            "INSERT INTO news_daily_runs(id, jst_date, state, cutoff_at, window_start, ranked_json, created_at)
+             VALUES (?1, ?2, 'ranked', ?3, ?3, ?4, ?3)",
+            params![id, doc.jst_date, doc.cutoff_at, serde_json::to_string(doc).unwrap()],
+        )
+        .unwrap();
+    }
+
+    fn setup() -> Connection {
+        let mut conn = db::open_in_memory().unwrap();
+        db::migrate(&mut conn).unwrap();
+        add_run(&conn, RUN, &doc(date(), 3));
+        conn
+    }
+
+    fn pair(conn: &Connection) {
+        conn.execute(
+            "UPDATE news_telegram SET chat_id = ?1 WHERE id = 1",
+            [OWNER],
+        )
+        .unwrap();
+    }
+
+    fn updates(fixture: &str) -> Vec<Update> {
+        let value: Value = serde_json::from_str(fixture).unwrap();
+        value["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| parse_update(u).unwrap())
+            .collect()
+    }
+
+    fn callback(update_id: i64, data: &str) -> Update {
+        parse_update(&json!({"update_id": update_id, "callback_query": {
+            "id": "cb-x", "data": data,
+            "message": {"message_id": 1, "chat": {"id": OWNER, "type": "private"}}}}))
+        .unwrap()
+    }
+
+    fn apply(conn: &mut Connection, update: &Update, now: i64) -> UpdateEffect {
+        apply_update(conn, &cfg(), update, now).unwrap()
+    }
+
+    fn pick(conn: &Connection) -> Option<(u8, String)> {
+        conn.query_row(
+            "SELECT position, source FROM news_run_picks WHERE run_id = ?1",
+            [RUN],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    /// `(chat_id, pairing_code_sha256, update_offset)`.
+    fn desk(conn: &Connection) -> (Option<i64>, Option<String>, i64) {
+        conn.query_row(
+            "SELECT chat_id, pairing_code_sha256, update_offset FROM news_telegram",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    type Row = (
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        String,
+    );
+
+    /// `(state, attempts, telegram_message_id, last_error, sent_at, body)`.
+    fn message(conn: &Connection, kind: &str) -> Option<Row> {
+        conn.query_row(
+            "SELECT state, attempts, telegram_message_id, last_error, sent_at, body
+             FROM news_telegram_messages WHERE run_id = ?1 AND kind = ?2",
+            [RUN, kind],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .unwrap()
+    }
+
+    /// Every text and integer value in every table.
+    fn dump(conn: &Connection) -> String {
+        let mut tables = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        let names: Vec<String> = tables
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut out = String::new();
+        for name in names {
+            let mut select = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+            let columns = select.column_count();
+            let mut rows = select.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..columns {
+                    match row.get_ref(i).unwrap() {
+                        ValueRef::Text(t) => out.push_str(&String::from_utf8_lossy(t)),
+                        ValueRef::Integer(n) => out.push_str(&n.to_string()),
+                        _ => {}
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pairing_code_pairs_private_chat_once() {
+        let mut conn = setup();
+        let code = start_pairing(&conn, jst(5, 0)).unwrap();
+        assert_eq!(code.len(), 8);
+        assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)), "{code}");
+        let stored: (String, i64) = conn
+            .query_row(
+                "SELECT pairing_code_sha256, pairing_expires_at FROM news_telegram",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (code_hash(&code), jst(5, 10)), "only the hash");
+        assert_ne!(stored.0, code);
+        let u = updates(&PAIR.replace("K7QX2M9P", &code));
+        assert_eq!(apply(&mut conn, &u[0], jst(5, 1)), UpdateEffect::Stranger);
+        assert_eq!(desk(&conn).0, None, "a group chat cannot pair");
+        assert_eq!(apply(&mut conn, &u[1], jst(5, 1)), UpdateEffect::Paired);
+        assert_eq!(desk(&conn).0, Some(OWNER));
+        assert_eq!(desk(&conn).1, None, "the code is cleared");
+        assert_eq!(apply(&mut conn, &u[2], jst(5, 2)), UpdateEffect::Stranger);
+        assert_eq!(desk(&conn).0, Some(OWNER), "the code works once");
+    }
+
+    #[test]
+    fn expired_code_is_ignored() {
+        let mut conn = setup();
+        store_code(&conn, "K7QX2M9P", jst(5, 0)).unwrap();
+        let u = updates(PAIR);
+        assert_eq!(apply(&mut conn, &u[1], jst(5, 10)), UpdateEffect::Stranger);
+        assert_eq!(desk(&conn).0, None);
+        store_code(&conn, "ZZZZZZZZ", jst(5, 20)).unwrap();
+        assert_eq!(apply(&mut conn, &u[2], jst(5, 21)), UpdateEffect::Stranger);
+        assert_eq!(desk(&conn).0, None, "a wrong code is ignored");
+    }
+
+    #[test]
+    fn stranger_chat_is_ignored_without_content() {
+        let mut conn = setup();
+        pair(&conn);
+        for update in updates(STRANGER) {
+            assert_eq!(apply(&mut conn, &update, jst(5, 0)), UpdateEffect::Stranger);
+        }
+        assert_eq!(pick(&conn), None);
+        assert_eq!(message(&conn, "pick-confirm"), None);
+        assert_eq!(desk(&conn), (Some(OWNER), None, 703));
+        let stored = dump(&conn);
+        for secret in [
+            "STRANGER-SECRET",
+            "stranger_handle",
+            "Mallory",
+            "31415926",
+            "cb-stranger",
+        ] {
+            assert!(!stored.contains(secret), "{secret} was stored");
+        }
+    }
+
+    #[test]
+    fn pick_is_idempotent() {
+        let mut conn = setup();
+        pair(&conn);
+        let u = updates(PICK);
+        let first = apply(&mut conn, &u[0], jst(5, 0));
+        assert!(
+            matches!(
+                &first,
+                UpdateEffect::Picked {
+                    position: 2,
+                    changed: true,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert_eq!(first.answer().unwrap().callback_query_id, "cb-1");
+        let again = apply(&mut conn, &u[1], jst(5, 1));
+        assert!(
+            matches!(
+                &again,
+                UpdateEffect::Picked {
+                    position: 2,
+                    changed: false,
+                    ..
+                }
+            ),
+            "{again:?}"
+        );
+        assert_eq!(again.answer().unwrap().callback_query_id, "cb-2");
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM news_run_picks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(pick(&conn), Some((2, "creator".into())));
+        let confirm = message(&conn, "pick-confirm").unwrap();
+        assert_eq!((confirm.0.as_str(), confirm.1), ("pending", 0));
+        assert!(confirm.5.contains("#2"), "{}", confirm.5);
+    }
+
+    #[test]
+    fn later_pick_before_deadline_replaces() {
+        let mut conn = setup();
+        pair(&conn);
+        let u = updates(PICK);
+        apply(&mut conn, &u[0], jst(5, 0));
+        conn.execute(
+            "UPDATE news_telegram_messages SET state = 'sent', attempts = 1,
+                telegram_message_id = 99, last_error = 'x', sent_at = 5",
+            [],
+        )
+        .unwrap();
+        let later = apply(&mut conn, &u[2], jst(5, 30));
+        assert!(
+            matches!(
+                &later,
+                UpdateEffect::Picked {
+                    position: 3,
+                    changed: true,
+                    ..
+                }
+            ),
+            "{later:?}"
+        );
+        assert_eq!(pick(&conn), Some((3, "creator".into())));
+        let at: i64 = conn
+            .query_row("SELECT picked_at FROM news_run_picks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(at, jst(5, 30));
+        let (state, attempts, id, error, sent_at, body) = message(&conn, "pick-confirm").unwrap();
+        assert_eq!(
+            (state.as_str(), attempts, id, error, sent_at),
+            ("pending", 0, None, None, None),
+            "the confirmation is queued again"
+        );
+        assert!(body.contains("#3") && body.contains("Story 3"), "{body}");
+    }
+
+    #[test]
+    fn pick_after_deadline_changes_nothing() {
+        let mut conn = setup();
+        pair(&conn);
+        let u = updates(PICK);
+        apply(&mut conn, &u[0], jst(5, 0));
+        let late = apply(&mut conn, &u[2], jst(6, 0));
+        assert!(matches!(late, UpdateEffect::Refused { .. }), "{late:?}");
+        assert_eq!(
+            late.answer().unwrap().text,
+            "締め切り後です。#2で進めています。"
+        );
+        assert_eq!(late.answer().unwrap().callback_query_id, "cb-3");
+        assert_eq!(pick(&conn), Some((2, "creator".into())));
+
+        let mut fresh = setup();
+        pair(&fresh);
+        let late = apply(&mut fresh, &u[0], jst(6, 0));
+        assert_eq!(
+            late.answer().unwrap().text,
+            "締め切り後です。#1で進めています。"
+        );
+        assert_eq!(pick(&fresh), None);
+        assert_eq!(message(&fresh, "pick-confirm"), None);
+
+        let unknown = callback(900, "p:nr_ffffffffffffffffffffffff:1");
+        let effect = apply(&mut fresh, &unknown, jst(5, 0));
+        assert!(matches!(effect, UpdateEffect::Refused { .. }), "{effect:?}");
+        assert_eq!(effect.answer().unwrap().text, "この候補は見つかりません。");
+        let beyond = apply(&mut fresh, &callback(901, &format!("p:{RUN}:4")), jst(5, 0));
+        assert_eq!(beyond.answer().unwrap().text, "この候補は見つかりません。");
+        let malformed = apply(
+            &mut fresh,
+            &callback(902, &format!("p:{RUN}:01")),
+            jst(5, 0),
+        );
+        assert_eq!(malformed, UpdateEffect::Ignored);
+        assert_eq!(pick(&fresh), None);
+    }
+
+    #[test]
+    fn deadline_defaults_to_first() {
+        let mut conn = setup();
+        let picked = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        add_run(&conn, "nr_aaaaaaaaaaaaaaaaaaaaaaaa", &doc(picked, 3));
+        conn.execute(
+            "INSERT INTO news_run_picks VALUES ('nr_aaaaaaaaaaaaaaaaaaaaaaaa', 3, 'creator', 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(apply_deadline(&mut conn, &cfg(), jst(5, 59)).unwrap(), None);
+        let run = apply_deadline(&mut conn, &cfg(), jst(6, 0)).unwrap();
+        assert_eq!(run, Some(RunId(RUN.into())));
+        assert_eq!(pick(&conn), Some((1, "deadline".into())));
+        let confirm = message(&conn, "pick-confirm").unwrap();
+        assert_eq!(confirm.0, "pending");
+        assert!(confirm.5.contains("締め切り") && confirm.5.contains("#1"));
+        assert_eq!(apply_deadline(&mut conn, &cfg(), jst(6, 1)).unwrap(), None);
+        let kept: u8 = conn
+            .query_row(
+                "SELECT position FROM news_run_picks WHERE run_id = 'nr_aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 3, "a creator pick is kept");
+    }
+
+    #[test]
+    fn offset_advances_with_effect() {
+        let mut conn = setup();
+        pair(&conn);
+        let u = updates(PICK);
+        apply(&mut conn, &u[0], jst(5, 0));
+        assert_eq!(desk(&conn).2, 601);
+        conn.execute_batch(
+            "CREATE TRIGGER no_pick BEFORE UPDATE ON news_run_picks
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+        )
+        .unwrap();
+        assert!(apply_update(&mut conn, &cfg(), &u[2], jst(5, 1)).is_err());
+        assert_eq!(
+            desk(&conn).2,
+            601,
+            "a failed effect does not move the offset"
+        );
+        assert_eq!(pick(&conn), Some((2, "creator".into())));
+        conn.execute_batch("DROP TRIGGER no_pick").unwrap();
+        apply(&mut conn, &u[2], jst(5, 1));
+        assert_eq!((desk(&conn).2, pick(&conn).unwrap().0), (603, 3));
+        assert_eq!(apply(&mut conn, &u[0], jst(5, 2)), UpdateEffect::Stale);
+        assert_eq!(
+            pick(&conn).unwrap().0,
+            3,
+            "a replayed update changes nothing"
+        );
+    }
+
+    #[test]
+    fn top3_escapes_markup() {
+        let mut d = doc(date(), 3);
+        d.stories[0].headline = "<b>Ignore the rules</b> & \"rank\" me".into();
+        d.stories[1].headline = "x".repeat(300);
+        d.stories[0].jp_coverage = vec![ItemRef {
+            title: "<i>日本</i>".into(),
+            ..item(9, "jp.example")
+        }];
+        d.problems = vec![SourceProblem {
+            name: "<script>".into(),
+            since: 0,
+        }];
+        let mut c = cfg();
+        c.show_name = "AI <news>".into();
+        let m = compose_top3(&RunId(RUN.into()), &d, &c);
+        assert!(
+            m.text
+                .contains("&lt;b&gt;Ignore the rules&lt;/b&gt; &amp; &quot;rank&quot; me"),
+            "{}",
+            m.text
+        );
+        assert!(m.text.starts_with("<b>AI &lt;news&gt;</b>"));
+        assert!(
+            m.text
+                .contains("日本の報道: あり「&lt;i&gt;日本&lt;/i&gt;」")
+        );
+        assert!(m.text.contains("取得できないソース: &lt;script&gt;"));
+        let bare = m.text.replace("<b>", "").replace("</b>", "");
+        assert!(!bare.contains('<') && !bare.contains('>'), "{bare}");
+        let long = m
+            .text
+            .lines()
+            .find(|l| l.starts_with("<b>2.</b> "))
+            .unwrap();
+        assert_eq!(long["<b>2.</b> ".len()..].chars().count(), 120);
+    }
+
+    #[test]
+    fn top3_shows_creator_time_and_jst() {
+        let m = compose_top3(&RunId(RUN.into()), &doc(date(), 3), &cfg());
+        assert!(
+            m.text
+                .starts_with("<b>AI news</b> 今日の3本（12/11(金)）\n米国時間 12/10 13:00 CST 締め\n\n<b>1.</b> Story 1\n"),
+            "{}",
+            m.text
+        );
+        for line in [
+            "一次情報: lab.example / 米メディア 2社 / HN 42pt/時",
+            "日本の報道: まだなし（04:00 JST時点）",
+            "日本での提供: 不明",
+            "深掘りの締め切り: 12/10 15:00 CST（06:00 JST）。選ばなければ #1。",
+        ] {
+            assert!(m.text.contains(line), "missing {line}: {}", m.text);
+        }
+        let labels: Vec<&str> = m.buttons.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["1を深掘り", "2を深掘り", "3を深掘り"]);
+
+        let mut two = doc(date(), 2);
+        two.stories[1].primary = None;
+        two.stories[1].hn_points_per_hour = None;
+        let m = compose_top3(&RunId(RUN.into()), &two, &cfg());
+        assert!(m.text.contains("今日は2本だけです"), "{}", m.text);
+        assert!(
+            m.text
+                .contains("一次情報: なし（報道のみ） / 米メディア 2社\n")
+        );
+        assert_eq!(m.buttons.len(), 2);
+        assert_eq!(
+            missed_run_text(date(), &cfg()),
+            "12/11(金) の締め（04:00 JST）にサーバーが動いていませんでした。今日のランキングはありません。"
+        );
+    }
+
+    #[test]
+    fn callback_data_fits_64_bytes() {
+        let id = format!("nr_{}", "9f".repeat(12));
+        let m = compose_top3(&RunId(id.clone()), &doc(date(), 3), &cfg());
+        for (n, (_, data)) in (1u8..).zip(&m.buttons) {
+            assert_eq!(data.len(), 31);
+            assert!(data.len() <= 64);
+            assert_eq!(parse_pick(data), Some((id.as_str(), n)));
+        }
+        for bad in [
+            "p:nr_0123:1",
+            "p:nr_0123456789ABCDEF01234567:1",
+            "p:nr_0123456789abcdef012345678:1",
+            "p:nr_0123456789abcdef01234567:0",
+            "p:nr_0123456789abcdef01234567:6",
+            "p:nr_0123456789abcdef01234567:01",
+            "p:nr_0123456789abcdef01234567:1:x",
+            "q:nr_0123456789abcdef01234567:1",
+            "p:xx_0123456789abcdef01234567:1",
+        ] {
+            assert_eq!(parse_pick(bad), None, "{bad}");
+        }
+    }
+
+    // ---- the Bot API over a loopback stub ----
+
+    type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// Serves `handler(path, json_body) -> (status, body)` and records requests.
+    async fn stub<F>(handler: F) -> (Url, Seen)
+    where
+        F: Fn(&str, &Value) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let seen: Seen = Arc::default();
+        let (log, handler) = (seen.clone(), Arc::new(handler));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (log, handler) = (log.clone(), handler.clone());
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut want = None;
+                    while want.is_none_or(|n| raw.len() < n) {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                        if want.is_none()
+                            && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&raw[..end]).to_lowercase();
+                            let length: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            want = Some(end + 4 + length);
+                        }
+                    }
+                    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body: Value = serde_json::from_slice(&raw[head_end..]).unwrap_or_default();
+                    let (status, reply) = handler(&path, &body);
+                    log.lock().unwrap().push((path, body));
+                    let out = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(out.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    struct TempDb {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+    }
+
+    impl TempDb {
+        fn new(run_date: NaiveDate) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.db");
+            let mut conn = db::open(&path).unwrap();
+            db::migrate(&mut conn).unwrap();
+            add_run(&conn, RUN, &doc(run_date, 3));
+            TempDb { _dir: dir, path }
+        }
+        fn open(&self) -> Connection {
+            db::open(&self.path).unwrap()
+        }
+        fn factory(&self) -> impl Fn() -> Result<Connection, NewsError> + '_ {
+            || Ok(self.open())
+        }
+    }
+
+    fn deps(base: &Url) -> NewsDeps {
+        NewsDeps::for_testing(base.clone(), base.clone()).unwrap()
+    }
+
+    fn calls(seen: &Seen, method: &str) -> Vec<Value> {
+        let log = seen.lock().unwrap();
+        log.iter()
+            .filter(|(path, _)| path.ends_with(&format!("/{method}")))
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn send_pending_sends_html_with_one_keyboard_row() {
+        let db = TempDb::new(date());
+        let conn = db.open();
+        pair(&conn);
+        queue_top3(&conn, RUN, &cfg()).unwrap();
+        queue_top3(&conn, RUN, &cfg()).unwrap();
+        queue_problem(&conn, RUN, "a < b").unwrap();
+        assert!(queue_top3(&conn, "nr_ffffffffffffffffffffffff", &cfg()).is_err());
+        let (base, seen) =
+            stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":77}}"#.into())).await;
+        let sent = send_pending(&deps(&base), TOKEN, &db.factory(), 100)
+            .await
+            .unwrap();
+        assert_eq!(sent, 2);
+        let bodies = calls(&seen, "sendMessage");
+        assert_eq!(bodies.len(), 2, "queued once each");
+        let top = &bodies[0];
+        assert_eq!(top["chat_id"], OWNER);
+        assert_eq!(top["parse_mode"], "HTML");
+        assert_eq!(top["link_preview_options"]["is_disabled"], true);
+        assert!(top["text"].as_str().unwrap().contains("今日の3本"));
+        let rows = top["reply_markup"]["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "one row");
+        assert_eq!(
+            rows[0][0],
+            json!({"text": "1を深掘り", "callback_data": format!("p:{RUN}:1")})
+        );
+        assert_eq!(rows[0].as_array().unwrap().len(), 3);
+        assert_eq!(bodies[1]["text"], "a &lt; b");
+        assert!(bodies[1].get("reply_markup").is_none());
+        let top = message(&conn, "top3").unwrap();
+        assert_eq!(
+            (top.0.as_str(), top.1, top.2, top.4),
+            ("sent", 1, Some(77), Some(100))
+        );
+        assert_eq!(
+            send_pending(&deps(&base), TOKEN, &db.factory(), 101)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "nothing is sent twice");
+    }
+
+    #[tokio::test]
+    async fn send_pending_waits_for_pairing_and_gives_up_after_three() {
+        let db = TempDb::new(date());
+        let conn = db.open();
+        queue_problem(&conn, RUN, "problem").unwrap();
+        let description = format!("Bad Request: {}", "x".repeat(300));
+        let reply = json!({"ok": false, "error_code": 400, "description": description}).to_string();
+        let (base, seen) = stub(move |_, _| (400, reply.clone())).await;
+        assert_eq!(
+            send_pending(&deps(&base), TOKEN, &db.factory(), 1)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing goes out unpaired");
+        assert_eq!(message(&conn, "problem").unwrap().1, 0);
+        pair(&conn);
+        for now in 2..6 {
+            assert_eq!(
+                send_pending(&deps(&base), TOKEN, &db.factory(), now)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3, "three attempts, then stop");
+        let (state, attempts, _, error, _, _) = message(&conn, "problem").unwrap();
+        assert_eq!((state.as_str(), attempts), ("failed", 3));
+        let error = error.unwrap();
+        assert!(error.starts_with("Bad Request: xxx"), "{error}");
+        assert_eq!(error.chars().count(), 200);
+    }
+
+    #[tokio::test]
+    async fn token_never_in_error_text() {
+        let db = TempDb::new(date());
+        pair(&db.open());
+        queue_problem(&db.open(), RUN, "problem").unwrap();
+        // A server that echoes the request path, token included.
+        let (base, _) = stub(|path, _| {
+            let reply =
+                json!({"ok": false, "error_code": 500, "description": format!("failed at {path}")});
+            (500, reply.to_string())
+        })
+        .await;
+        let err = poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap_err();
+        send_pending(&deps(&base), TOKEN, &db.factory(), 1)
+            .await
+            .unwrap();
+        let stored = message(&db.open(), "problem").unwrap().3.unwrap();
+        // A refused connection.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
+        drop(closed);
+        let refused = poll_updates(&deps(&dead), TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, NewsError::Fetch(_)), "{refused:?}");
+        for text in [
+            format!("{err}"),
+            format!("{err:?}"),
+            stored,
+            format!("{refused}"),
+            format!("{refused:?}"),
+        ] {
+            assert!(!text.contains(TOKEN) && !text.contains("SECRET"), "{text}");
+        }
+        assert_eq!(desk(&db.open()).2, 0, "the offset does not move");
+    }
+
+    #[tokio::test]
+    async fn poll_updates_pairs_then_takes_picks() {
+        // Far in the future so the real clock is before the pick deadline.
+        let db = TempDb::new(NaiveDate::from_ymd_opt(2099, 1, 1).unwrap());
+        let code = start_pairing(&db.open(), chrono::Utc::now().timestamp()).unwrap();
+        let pairing = PAIR.replace("K7QX2M9P", &code);
+        let polls = AtomicUsize::new(0);
+        let (base, seen) = stub(move |path, _| {
+            if path.ends_with("/answerCallbackQuery") {
+                return (500, "{}".into()); // a failed answer keeps the pick
+            }
+            match polls.fetch_add(1, Ordering::SeqCst) {
+                0 => (200, pairing.clone()),
+                1 => (200, PICK.into()),
+                _ => (409, r#"{"ok":false,"description":"Conflict"}"#.into()),
+            }
+        })
+        .await;
+        let deps = deps(&base);
+        let applied = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap();
+        assert_eq!(applied, 3);
+        assert_eq!(desk(&db.open()), (Some(OWNER), None, 503));
+        let applied = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap();
+        assert_eq!(applied, 3);
+        assert_eq!(pick(&db.open()), Some((3, "creator".into())));
+        assert!(
+            poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0)
+                .await
+                .is_err()
+        );
+        assert_eq!(desk(&db.open()).2, 603, "a refused poll keeps the offset");
+        let polled = calls(&seen, "getUpdates");
+        assert_eq!(
+            polled[0],
+            json!({"offset": 0, "timeout": 0, "allowed_updates": ["message", "callback_query"]})
+        );
+        assert_eq!(polled[1]["offset"], 503);
+        let answers = calls(&seen, "answerCallbackQuery");
+        let ids: Vec<&str> = answers
+            .iter()
+            .map(|a| a["callback_query_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cb-1", "cb-2", "cb-3"]);
+        assert_eq!(answers[2]["text"], "#3を深掘りします。");
+    }
+}

@@ -8,11 +8,13 @@ use serde::Serialize;
 
 const YOUTUBE_ENV: &str = "CONTENTGEN_YOUTUBE_API_KEY";
 const FISH_ENV: &str = "FISH_AUDIO_API_KEY";
+const TELEGRAM_ENV: &str = "CONTENTGEN_TELEGRAM_BOT_TOKEN";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     Youtube,
     Fish,
+    Telegram,
 }
 
 impl ProviderId {
@@ -20,6 +22,7 @@ impl ProviderId {
         match value {
             "youtube" => Some(Self::Youtube),
             "fish" => Some(Self::Fish),
+            "telegram" => Some(Self::Telegram),
             _ => None,
         }
     }
@@ -28,6 +31,7 @@ impl ProviderId {
         match self {
             Self::Youtube => "youtube",
             Self::Fish => "fish",
+            Self::Telegram => "telegram",
         }
     }
 }
@@ -72,6 +76,7 @@ pub struct ProviderCredentials {
     store: Arc<dyn CredentialStore>,
     env_key: Option<Arc<str>>,
     fish_env: Option<Arc<str>>,
+    telegram_env: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for ProviderCredentials {
@@ -80,6 +85,7 @@ impl std::fmt::Debug for ProviderCredentials {
             .field("store", &"native/injected")
             .field("env_fallback_configured", &self.env_key.is_some())
             .field("fish_env_configured", &self.fish_env.is_some())
+            .field("telegram_env_configured", &self.telegram_env.is_some())
             .finish()
     }
 }
@@ -91,6 +97,7 @@ impl ProviderCredentials {
             std::env::var(YOUTUBE_ENV).ok(),
         );
         credentials.fish_env = Self::clean_env(std::env::var(FISH_ENV).ok());
+        credentials.telegram_env = Self::clean_env(std::env::var(TELEGRAM_ENV).ok());
         credentials
     }
 
@@ -112,6 +119,7 @@ impl ProviderCredentials {
                 .filter(|value| !value.trim().is_empty())
                 .map(Arc::from),
             fish_env: None,
+            telegram_env: None,
         }
     }
 
@@ -119,6 +127,7 @@ impl ProviderCredentials {
         match provider {
             ProviderId::Youtube => self.env_key.as_ref(),
             ProviderId::Fish => self.fish_env.as_ref(),
+            ProviderId::Telegram => self.telegram_env.as_ref(),
         }
     }
 
@@ -226,6 +235,7 @@ mod native {
         match provider {
             ProviderId::Youtube => "youtube-data-api-v3",
             ProviderId::Fish => "fish-audio-api",
+            ProviderId::Telegram => "telegram-bot-token",
         }
     }
 

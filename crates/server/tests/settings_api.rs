@@ -132,7 +132,7 @@ async fn fish_credentials_are_write_only_and_replay_protected() {
         None,
     )
     .await;
-    assert_eq!(statuses["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(statuses["providers"].as_array().unwrap().len(), 3);
     assert_eq!(statuses["providers"][0]["source"], "missing");
     assert_eq!(statuses["providers"][1]["source"], "keychain");
     assert!(!statuses.to_string().contains(fish_key));
@@ -163,6 +163,48 @@ async fn fish_credentials_are_write_only_and_replay_protected() {
     )
     .await;
     assert_eq!(denied, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn settings_lists_three_providers() {
+    let (router, store) = setup();
+    let (code, listed, _) = request(
+        &router,
+        Method::GET,
+        "/api/settings/providers",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let ids: Vec<&str> = listed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["youtube", "fish", "telegram"]);
+    assert_eq!(listed["providers"][2]["source"], "missing");
+    let token_value = "123456:telegram-bot-secret";
+    let token = session(&router).await;
+    let (code, saved, _) = request(
+        &router,
+        Method::PUT,
+        "/api/settings/providers/telegram/key",
+        Some(json!({"key": token_value})),
+        Some("http://127.0.0.1:5173"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{saved:?}");
+    assert_eq!(saved["id"], "telegram");
+    assert_eq!(saved["source"], "keychain");
+    assert!(!saved.to_string().contains(token_value));
+    assert_eq!(
+        store.0.lock().unwrap().get(&ProviderId::Telegram).unwrap(),
+        token_value
+    );
 }
 
 #[tokio::test]

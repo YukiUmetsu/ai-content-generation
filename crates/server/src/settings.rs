@@ -226,7 +226,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(Serialize)]
 struct ProviderStatuses {
-    providers: [ConnectionStatus; 2],
+    providers: [ConnectionStatus; 3],
 }
 
 async fn providers(
@@ -238,6 +238,7 @@ async fn providers(
         providers: [
             state.credentials().status(ProviderId::Youtube),
             state.credentials().status(ProviderId::Fish),
+            state.credentials().status(ProviderId::Telegram),
         ],
     }))
 }
