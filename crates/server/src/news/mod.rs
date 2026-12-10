@@ -1,3 +1,4 @@
+pub mod api;
 pub mod capture;
 pub mod cluster;
 pub mod config;
@@ -11,6 +12,12 @@ pub mod signals;
 pub mod sources;
 pub mod telegram;
 pub mod urls;
+pub mod worker;
+
+/// The loopback-only news desk API, nested at `/api/news`.
+pub fn router() -> axum::Router<crate::state::AppState> {
+    api::router()
+}
 
 /// Errors shared by the news desk modules. Later tasks add variants.
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +38,25 @@ pub enum NewsError {
     /// the bot token removed, or fixed text. Never a URL.
     #[error("Telegram refused the request: {0}")]
     Telegram(String),
+
+    /// The config file exists but cannot be read or is not valid.
+    #[error("news desk config: {0}")]
+    Config(String),
+}
+
+impl NewsError {
+    /// Fixed text naming the kind of failure, safe for logs: never a URL,
+    /// a token or retrieved text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            NewsError::Db(_) => "database",
+            NewsError::Fetch(fetch) => fetch.kind(),
+            NewsError::ParseFailed => "parse-failed",
+            NewsError::Invalid(_) => "invalid",
+            NewsError::Telegram(_) => "telegram-refused",
+            NewsError::Config(_) => "config",
+        }
+    }
 }
 
 /// Which angle a source covers. One variant for each value the

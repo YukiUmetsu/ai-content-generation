@@ -50,11 +50,16 @@ fn time(hour: u32, minute: u32) -> NaiveTime {
     NaiveTime::from_hms_opt(hour, minute, 0).expect("valid constant time")
 }
 
-/// `CONTENTGEN_NEWS_CONFIG` if set, otherwise `<db dir>/news-desk/config.json`.
+/// `CONTENTGEN_NEWS_CONFIG` if set, otherwise `default_config_path`.
 pub fn config_path(db_path: &Path) -> PathBuf {
     if let Some(path) = std::env::var_os("CONTENTGEN_NEWS_CONFIG").filter(|p| !p.is_empty()) {
         return PathBuf::from(path);
     }
+    default_config_path(db_path)
+}
+
+/// `<db dir>/news-desk/config.json`, ignoring the environment.
+pub fn default_config_path(db_path: &Path) -> PathBuf {
     db_path
         .parent()
         .unwrap_or_else(|| Path::new(""))

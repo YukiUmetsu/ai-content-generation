@@ -18,6 +18,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::character_voices::router())
         .merge(crate::scene_cast::router())
         .nest("/api/settings", crate::settings::router())
+        .nest("/api/news", crate::news::router())
         .with_state(state)
 }
 

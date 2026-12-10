@@ -48,7 +48,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let state = AppState::with_system_keychain(db_path);
     let collector = contentgen_server::research::market_worker::spawn(state.clone());
     let recovery = contentgen_server::jobs::recovery_worker::spawn(state.clone());
+    // Idle until the news desk config says `enabled: true`.
+    let news = contentgen_server::news::worker::spawn(state.clone());
     let result = axum::serve(listener, build_router(state)).await;
+    news.abort();
     recovery.abort();
     collector.abort();
     result?;

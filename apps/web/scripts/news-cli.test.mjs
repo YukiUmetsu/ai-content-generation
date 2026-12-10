@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { apiBase, clean, formatPreview, formatStatus, run } from "./news-cli.mjs";
+
+function recorder(replies) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method ?? "GET", headers: init.headers ?? {} });
+    const reply = replies.shift() ?? { status: 500, body: {} };
+    return {
+      ok: reply.status >= 200 && reply.status < 300,
+      status: reply.status,
+      json: async () => reply.body,
+    };
+  };
+  return { calls, fetch };
+}
+
+function capture() {
+  const lines = [];
+  return { lines, out: (line) => lines.push(line), text: () => lines.join("\n") };
+}
+
+test("only a loopback http server is called", () => {
+  assert.equal(apiBase({}).href, "http://127.0.0.1:8787/");
+  for (const ok of ["http://127.0.0.1:9000", "http://localhost:8787/", "http://[::1]:8787"]) {
+    assert.ok(apiBase({ CONTENTGEN_API: ok }), ok);
+  }
+  for (const bad of [
+    "https://example.com",
+    "http://10.0.0.5:8787",
+    "http://127.0.0.1.example.com:8787",
+    "http://localhost.example.com",
+    "http://user:pw@127.0.0.1:8787",
+    "https://127.0.0.1:8787",
+    "file:///etc/passwd",
+    "not a url",
+  ]) {
+    assert.throws(() => apiBase({ CONTENTGEN_API: bad }), /loopback/, bad);
+  }
+});
+
+test("a refused URL makes no request", async () => {
+  const { calls, fetch } = recorder([]);
+  const err = capture();
+  const code = await run(["status"], {
+    env: { CONTENTGEN_API: "https://example.com" },
+    fetch,
+    out: () => {},
+    err: err.out,
+  });
+  assert.equal(code, 1);
+  assert.equal(calls.length, 0);
+  assert.match(err.text(), /ループバック/);
+  assert.match(err.text(), /loopback/);
+});
+
+test("untrusted text loses control characters", () => {
+  assert.equal(clean("a\u001b[31mred\u0007\nnext‮evil"), "a [31mred next evil");
+  assert.equal(clean(null), "");
+  assert.equal(clean("x".repeat(500)).length, 200);
+});
+
+test("pair asks the server for a code with the local header", async () => {
+  const { calls, fetch } = recorder([
+    {
+      status: 200,
+      body: {
+        code: "K7QX2M9P",
+        expiresAt: 1_800_000_600,
+        instructions: "Telegramでボットに /start K7QX2M9P を送ってください",
+      },
+    },
+  ]);
+  const out = capture();
+  assert.equal(await run(["pair", "--replace"], { env: {}, fetch, out: out.out, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/telegram/pairing?replace=true");
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].headers["x-contentgen-news"], "local-only");
+  assert.match(out.text(), /\/start K7QX2M9P/);
+  assert.match(out.text(), /Send \/start K7QX2M9P to the bot/);
+});
+
+test("pair explains an existing pairing", async () => {
+  const { fetch } = recorder([{ status: 409, body: { error: { message: "already paired" } } }]);
+  const err = capture();
+  assert.equal(await run(["pair"], { env: {}, fetch, out: () => {}, err: err.out }), 1);
+  assert.match(err.text(), /--replace/);
+});
+
+test("status prints Japanese and English lines", () => {
+  const text = formatStatus({
+    enabled: true,
+    paired: true,
+    sourcesTotal: 12,
+    sourcesFailing: [{ name: "Down\u001b Feed", since: 0 }],
+    itemsToday: 5,
+    lastRun: { jstDate: "2026-12-11", state: "ranked" },
+    nextCutoff: { jst: "12/12 04:00 JST", creatorLocal: "12/11 13:00 CST" },
+    telegramFailing: [{ kind: "top3", jstDate: "2026-12-11", lastError: "network error" }],
+    lastTick: null,
+    configError: null,
+  }).join("\n");
+  assert.match(text, /ニュースデスク: オン/);
+  assert.match(text, /News desk: on/);
+  assert.match(text, /Down Feed/);
+  assert.doesNotMatch(text, /\u001b/);
+  assert.match(text, /12\/12 04:00 JST/);
+  assert.match(text, /12\/11 13:00 CST/);
+  assert.match(text, /network error/);
+  const off = formatStatus({ enabled: false, paired: false, sourcesTotal: 0, sourcesFailing: [],
+    itemsToday: 0, lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [] }).join("\n");
+  assert.match(off, /オフ/);
+  assert.match(off, /enabled: true/);
+});
+
+test("preview lists the stories that would be sent", () => {
+  const text = formatPreview({
+    topN: 3,
+    stories: [
+      { position: 1, tier: "A", headline: "Introducing GPT-6", primary: { publisher: "openai.com" }, usPublishers: 2 },
+      { position: 2, tier: "C", headline: "Leak\u0007", primary: null, usPublishers: 1, unconfirmed: true },
+    ],
+    problems: [{ name: "Down Feed", since: 0 }],
+  }).join("\n");
+  assert.match(text, /1\. \[A\] Introducing GPT-6/);
+  assert.match(text, /openai\.com/);
+  assert.match(text, /【未確認】Leak/);
+  assert.match(text, /なし/);
+  assert.match(text, /Down Feed/);
+  assert.doesNotMatch(text, /\u0007/);
+  assert.match(formatPreview({ topN: 3, stories: [], problems: [] }).join("\n"), /No stories/);
+});
+
+test("an unknown command prints usage", async () => {
+  const { calls, fetch } = recorder([]);
+  const err = capture();
+  assert.equal(await run(["publish"], { env: {}, fetch, out: () => {}, err: err.out }), 2);
+  assert.equal(calls.length, 0);
+  assert.match(err.text(), /pnpm news pair\|status\|preview/);
+});
+
+test("an unreachable server is a clear failure", async () => {
+  const fetch = async () => {
+    throw new TypeError("fetch failed");
+  };
+  const err = capture();
+  assert.equal(await run(["status"], { env: {}, fetch, out: () => {}, err: err.out }), 1);
+  assert.match(err.text(), /サーバー/);
+  assert.match(err.text(), /server/);
+});
