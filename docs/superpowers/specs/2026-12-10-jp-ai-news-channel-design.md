@@ -62,9 +62,9 @@ The timer is set in **Asia/Tokyo** time, which has no daylight saving, so US clo
 | **Pick deadline** for the deep dive (no pick → story #1, still only a draft) | 06:00 | 15:00 | 16:00 |
 | **Note deadline** (reminder sent one hour before) | 08:00 | 17:00 | 18:00 |
 | Make the deep dive | 08:00–11:00 | 17:00–20:00 | 18:00–21:00 |
-| Telegram sends 3 title + thumbnail choices | ~11:00 | ~20:00 | ~21:00 |
-| Upload private with the chosen one (no answer → #1) | by 12:00 | by 21:00 | by 22:00 |
-| Creator watches it and schedules it in the YouTube Studio app | before bed | | |
+| Upload private with version 1 of the title and thumbnail | by 12:00 | by 21:00 | by 22:00 |
+| Telegram sends the link and all 3 title + thumbnail versions | ~12:00 | ~21:00 | ~22:00 |
+| Creator watches it, schedules it and starts YouTube's A/B test in Studio on a computer | before bed | | |
 | Deep dive goes public | 21:00 | 06:00 next day | 07:00 next day |
 
 Stories first seen after the cutoff go to the next day. Script and render times are estimates: measure them on the 24 GB Mac in the first project and adjust the schedule. The short show and deep dive never render at the same time.
@@ -109,7 +109,7 @@ On demo days a トレたま-style tool corner goes between しくみ and アメ�
 - **Two voices.** A 解説役 explains; a 聞き役 asks what the viewer would ask. The 聞き役 must ask about every US-specific term. Banter is at most two exchanges in a row.
 - **Length comes from content.** If the stored evidence cannot honestly support 8 minutes, the run says so in Telegram and offers: publish shorter (no mid-roll ads), or add a second related story. It never pads.
 - **Mid-roll ads** go only at chapter boundaries. No hype line before a boundary and no replay after it.
-- **Packaging:** three genuinely different title + thumbnail hypotheses (doc 15 §3) that share one central question and its answer, so the one voiced opening pays off all three. They differ in title wording and thumbnail composition. The creator picks one in Telegram after the render and before the upload; with no answer by 21:00 CST the upload uses hypothesis 1. The upload sets that title, then the thumbnail with `thumbnails.set`. This extends the publish core; check that the `youtube.upload` scope covers it and that the channel is verified for custom thumbnails.
+- **Packaging:** three title + thumbnail versions, tested with YouTube's own A/B test (§5.5).
 - **Financial topics** (earnings, IPOs, stock moves): explain what happened and why; never recommend buying or selling. The voices never present themselves as human experts.
 
 ### 5.3 Viewpoints and insight (creator request, 2026-12-10)
@@ -156,6 +156,60 @@ The insight check rejects a brief whose analysis items only restate the announce
 - **Quoted foreign speech** gets a Japanese caption. A real person's words are never re-voiced in a voice that sounds like them.
 - **Disclosure.** Every description contains 「ナレーションはAI音声です」.
 
+### 5.5 Packaging and metadata (creator request, 2026-12-10)
+
+The creator asked the system to "automatically create youtube video titles, thumbnails with 3 versions to test, description, tags, etc all necessary metadata as well as tiktok metadata".
+- Every episode gets an `episode-package/v1` document built from the script, the stored evidence and the render.
+- It never invents numbers, search volumes or predicted performance (doc 15).
+- The publish core already validates the YouTube fields and the TikTok caption (`publish-plan.mjs`). The package fills them.
+
+**Deep dive (YouTube).**
+- **Three title + thumbnail versions** (doc 15 §3).
+  - They are genuinely different in wording and composition, and all ask the central question that the voiced opening answers.
+  - A title claims nothing the script and evidence do not support.
+  - An unconfirmed story keeps its hedge in the title (「〜か」, 「〜と報道」).
+- **Tested with YouTube's own A/B test (chosen by the creator).**
+  - YouTube's title and thumbnail test runs up to three versions and picks the winner by watch time.
+  - It can be started only in YouTube Studio on a computer. The Data API cannot start it (checked 2026-12-10).
+  - The run uploads the video private with version 1 set and gives the creator all three versions. There is no pick step.
+  - The creator starts the test on a computer when scheduling the video.
+- **Description.**
+  - The first two lines answer the title's question, because only they show before 「もっと見る」.
+  - Then come chapters with timestamps taken from the render, sources with URLs and capture dates, 引用 credits (§9), 「ナレーションはAI音声です」, and up to three hashtags.
+- **Tags.**
+  - They stay within YouTube's 500-character count (`youtubeTagLength`).
+  - They hold the Japanese and English names of the companies, products and terms that the script actually covers. No unrelated popular tags.
+- **Settings.**
+  - Category 28 (Science & Technology).
+  - `defaultLanguage` and `defaultAudioLanguage` set to `ja`; `madeForKids` false.
+  - `containsSyntheticMedia` true, because the narration is AI.
+  - Playlist 「深掘り」.
+  - A Japanese captions file built from the aligned narration (`captions.insert`).
+
+**Short show (YouTube Shorts).**
+- YouTube does not A/B test Shorts. Instead the run writes three title hypotheses and uses one style per day in rotation.
+- It records which style ran, so days can be compared once analytics import exists (doc 15 OutcomeObservation).
+- Metadata:
+  - title;
+  - description (summary, sources, the AI-voice line, hashtags);
+  - tags, category, language and the AI flag;
+  - playlist 「毎朝のAIニュース」;
+  - a 9:16 custom thumbnail, set with `thumbnails.set` after processing has finished.
+
+**TikTok.**
+- **Caption:** up to 2,200 UTF-16 units. It holds a hook line, the three headlines, short source names, 「AI音声」 and 3–5 hashtags.
+- **Cover:** a suggested frame (timestamp and still).
+- **Delivery:** TikTok drops captions sent with an inbox draft. The short-show-ready message therefore carries the caption as a copy-ready block, next to the AI-label reminder.
+
+**Thumbnails.**
+- Kumiki renders them from the brand kit: 1280×720 for the deep dive and 1080×1920 for Shorts.
+- Text must be readable at 168×94 and is checked at that size.
+- No real person's face. Logos appear only with the per-video OK (§9).
+- No promise the video does not pay off.
+- Each version is stored with its hypothesis ID.
+
+**Delivery.** The files and metadata go to the publish ledger and to the synced fallback folder. The deep-dive-ready message shows the three versions as images with their titles.
+
 ## 6. The creator's note
 
 - The creator sends text or a voice message to the Telegram bot any time before the note deadline. A voice message is transcribed locally with Whisper, and the transcript is sent back so the creator can correct it by replying.
@@ -171,9 +225,9 @@ The insight check rejects a brief whose analysis items only restate the announce
 - Button presses are idempotent: each carries the run ID and choice, and a second press of the same choice changes nothing.
 - Messages:
   1. **Top 3** at the cutoff: for each story the headline, one line on why it matters, number of independent US sources, whether Japanese media covered it, availability in Japan (or "unknown"), and a button 「深掘りにする」.
-  2. **Short show ready:** a still frame, a link to the private YouTube video, and a reminder to post the TikTok inbox draft with the AI-content label on.
+  2. **Short show ready:** a still frame, a link to the private YouTube video, the TikTok caption as a copy-ready block, and a reminder to post the TikTok inbox draft with the AI-content label on.
   3. **Note reminder** one hour before the deadline, only when no note has arrived.
-  4. **Deep dive ready:** three title + thumbnail choices with buttons; after the pick or the deadline, a link to the private video.
+  4. **Deep dive ready:** a link to the private video and the three title + thumbnail versions as images, with a reminder to start the A/B test in Studio on a computer.
   5. **Problems:** any failure or blocked step, in plain words, with what happens next.
 - Every ready message has two more buttons:
   - 「出さない」 marks the video as not to publish.
@@ -258,8 +312,9 @@ Each project is a separate plan, branch and pull request, and stops at its exit 
 | K1 | **Reusable news-show visuals in kumiki-ui** (in parallel with N1): headline board with めくり, telop system, viewpoint comparison board, quote card, source card, timeline, chapter card, 今日の3行 card, 引用 frame; 16:9 and 9:16 | Gallery renders at both sizes, `pnpm kumiki:verify`, contact sheet reviewed for clipping and overlap |
 | N2 | **Voice and look:** channel BrandKit from rendered stills; Fish voices for anchor, 解説役 and 聞き役 on a paid plan; the AI-term lexicon; particle and read-back checks for long narration | Approved stills; a 60 s two-voice sample in which read-back finds no misreading |
 | N3 | **Short show:** Claude provider, `short-show/v1`, the claim-support check, news items in kumiki-ui, portrait render, QA (length, safe areas, still stretches) | Five consecutive daily short shows from real news, watched and judged by the creator; a seeded unsupported claim is caught |
-| N4 | **Deep dive:** `deep-dive/v1`, research depth, notes over Telegram with first-person check, three packaging hypotheses, chapters | Three deep dives of 8–12 min, watched by the creator |
-| N5 | **Phone publishing:** standing private-upload policy, per-channel credentials and identity check, live connect (after the creator's go-ahead), YouTube audit check, title and thumbnail on upload, ready messages with 「出さない」, 「直す」 and `/yomi`, fallback folder | One real private upload per platform, published by the creator from the phone; one 「直す」 round trip |
+| N4 | **Deep dive:** `deep-dive/v1`, research depth, notes over Telegram with first-person check, chapters | Three deep dives of 8–12 min, watched by the creator |
+| N4b | **Packaging and metadata (§5.5):** `episode-package/v1` for both shows; three deep-dive title + thumbnail versions; the Shorts title rotation; the TikTok caption and cover frame; Kumiki thumbnails at 16:9 and 9:16; description, tags, chapters and captions file; delivery to Telegram and the fallback folder | Packages for three real episodes; a seeded title claim that the script does not support is rejected; every thumbnail is readable at 168×94 |
+| N5 | **Phone publishing:** standing private-upload policy, per-channel credentials and identity check, live connect (after the creator's go-ahead), YouTube audit check, title, thumbnail (`thumbnails.set`), captions file, playlist and AI flag on upload, ready messages with 「出さない」, 「直す」 and `/yomi`, fallback folder | One real private upload per platform, published by the creator from the phone; one 「直す」 round trip |
 | N6 | **Demo corner and clips:** creator files through the synced folder, screen recordings with step detection, zooms and callouts, narration, the トレたま corner; licensed clip import with provenance and the §9 checks | One demo corner from a real recording; a clip without provenance is refused |
 
 N1 is useful on its own: a daily briefing on the phone.
@@ -270,6 +325,7 @@ N1 is useful on its own: a daily briefing on the phone.
 - **Render time:** an 8–12 min deep dive may not fit three hours on the 24 GB Mac. Measure in N3/N4; if it doesn't fit, start the deep dive earlier or move its release to the next morning.
 - **Japanese quality:** pronunciation of new product names will keep failing until the lexicon grows; the run reports unknown Latin-script names so they can be added.
 - **Platform audits** (YouTube API, TikTok review) may force the fallback folder for a while.
+- **A/B test timing:** check in N5 whether YouTube's test can start on a private or scheduled video. If it can start only once the video is public, the creator starts it after the 06:00 CST release.
 - **Legal:** the clip rules are house limits, not legal safe harbours. Japanese law may apply to a channel aimed at Japan. A lawyer should review before any fair-use-only clip is used.
 - **Costs:** Fish paid plan and Claude API use. The creator sets the monthly Claude cap; the first week measures the real cost.
 
@@ -285,7 +341,10 @@ Table and column names; whether a step runs in Rust or Node where §11 does not 
 - The deep dive is YouTube only; TikTok gets the short show.
 - Monday JST is a weekly round-up and an evergreen or biggest-story deep dive.
 - One anchor voice for the short show, two voices for the deep dive, voice-only at first.
-- The title + thumbnail choice happens in Telegram after the render, before the upload; the three choices share one opening.
+- The three deep-dive title + thumbnail versions share one opening. Version 1 is set at upload. (The creator chose YouTube's own A/B test, started on a computer.)
+- Shorts rotate title styles day by day, because YouTube cannot A/B test Shorts.
+- Category 28, `containsSyntheticMedia` true, playlists 「深掘り」 and 「毎朝のAIニュース」.
+- The TikTok caption arrives as a copy-ready block, because inbox drafts drop it.
 - The short show makes no promise about the deep dive.
 - An automatic claim-support check runs before voicing, and the creator watches each video before publishing it.
 - The news channel has its own credentials, checked before every upload.
