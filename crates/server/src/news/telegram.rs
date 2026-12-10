@@ -32,7 +32,15 @@ const TEXT_CAP: usize = 120;
 const ERROR_CAP: usize = 200;
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_MAX_BYTES: usize = 64 * 1024;
-const POLL_MAX_BYTES: usize = 1024 * 1024;
+/// The cap on one `getUpdates` reply. An over-cap reply fails the poll and
+/// leaves the offset, so `POLL_LIMIT` must keep every batch well under it.
+const POLL_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Updates asked for per poll. Telegram publishes no maximum update size, so
+/// the batch is sized from its documented limits: 4,096-unit text, a
+/// 1,024-unit quote and one level of `reply_to_message`. Written with every
+/// unit escaped as `\uXXXX` and one entity per unit, such an update is about
+/// 626 KB; five are about 3.1 MB, under half of `POLL_MAX_BYTES`.
+const POLL_LIMIT: usize = 5;
 /// Added to the long-poll timeout so the HTTP request outlives it.
 const POLL_GRACE_SECONDS: u64 = 10;
 /// After a week with no updates Telegram picks the next `update_id` at
@@ -781,6 +789,7 @@ pub async fn poll_updates(
     let desk = load_desk(&conn_factory()?)?;
     let url = bot_url(&deps.telegram_base, token, "getUpdates")?;
     let mut body = json!({
+        "limit": POLL_LIMIT,
         "timeout": timeout_secs,
         "allowed_updates": ["message", "callback_query"],
     });
@@ -833,6 +842,7 @@ mod tests {
     use super::*;
     use crate::db;
     use crate::news::rank::{ItemRef, RankedStory, SourceProblem, Tier};
+    use crate::news::safe_http::FetchError;
     use crate::news::schedule::cutoff_at;
     use chrono::NaiveTime;
     use rusqlite::types::ValueRef;
@@ -1637,6 +1647,91 @@ mod tests {
         assert_eq!(calls(&seen, "answerCallbackQuery").len(), 1);
     }
 
+    /// A stranger's update at the limits `POLL_LIMIT` is sized for, written
+    /// as Telegram writes JSON: each non-ASCII UTF-16 unit as `\uXXXX`.
+    fn largest_update(update_id: usize) -> String {
+        // `n` UTF-16 units of emoji, two per surrogate pair.
+        let wide = |n: usize| r"\ud83d\ude00".repeat(n / 2);
+        let entities = |n: usize| {
+            vec![r#"{"offset":4095,"length":4096,"type":"expandable_blockquote"}"#; n].join(",")
+        };
+        let person = format!(
+            r#""first_name":"{0}","last_name":"{0}","username":"{1}""#,
+            wide(64),
+            "a".repeat(32)
+        );
+        let from = format!(
+            r#"{{"id":9007199254740991,"is_bot":false,{person},"language_code":"ja","is_premium":true}}"#
+        );
+        let chat = format!(r#"{{"id":9007199254740991,"type":"private",{person}}}"#);
+        let message = |extra: &str| {
+            format!(
+                r#"{{"message_id":2147483647,"date":1800000000,"from":{from},"chat":{chat},"text":"{}","entities":[{}],"link_preview_options":{{"url":"https:\/\/{}"}}{extra}}}"#,
+                wide(4096),
+                entities(4096),
+                "a".repeat(2048)
+            )
+        };
+        let reply = format!(
+            r#","reply_to_message":{},"quote":{{"text":"{}","entities":[{}],"position":4095,"is_manual":true}}"#,
+            message(""),
+            wide(1024),
+            entities(1024)
+        );
+        format!(
+            r#"{{"update_id":{update_id},"message":{}}}"#,
+            message(&reply)
+        )
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_does_not_stall_polling() {
+        let flood: Vec<String> = (800..800 + POLL_LIMIT).map(largest_update).collect();
+        let flood = format!(r#"{{"ok":true,"result":[{}]}}"#, flood.join(","));
+        let single = largest_update(0).len();
+        assert!(
+            flood.len() < POLL_MAX_BYTES,
+            "{POLL_LIMIT} updates of {single} bytes make {} bytes, over the {POLL_MAX_BYTES} cap",
+            flood.len()
+        );
+        let oversized = format!(
+            r#"{{"ok":true,"result":[],"pad":"{}"}}"#,
+            "x".repeat(POLL_MAX_BYTES)
+        );
+        let db = TempDb::new(date());
+        db.open()
+            .execute("UPDATE news_telegram SET chat_id = ?1", [OWNER])
+            .unwrap();
+        let polls = AtomicUsize::new(0);
+        let (base, seen) = stub(move |_, _| match polls.fetch_add(1, Ordering::SeqCst) {
+            0 => (200, oversized.clone()),
+            _ => (200, flood.clone()),
+        })
+        .await;
+        let deps = deps(&base);
+        let err = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NewsError::Fetch(FetchError::TooLarge)),
+            "{err:?}"
+        );
+        assert_eq!(desk(&db.open()).2, 0, "an over-cap reply keeps the offset");
+        let applied = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap();
+        assert_eq!(applied, POLL_LIMIT, "every stranger update is counted");
+        assert_eq!(
+            desk(&db.open()),
+            (Some(OWNER), None, (800 + POLL_LIMIT) as i64)
+        );
+        let polled = calls(&seen, "getUpdates");
+        assert_eq!(polled.len(), 2);
+        for body in polled {
+            assert_eq!(body["limit"], POLL_LIMIT, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn poll_updates_pairs_then_takes_picks() {
         // Far in the future so the real clock is before the pick deadline.
@@ -1675,7 +1770,8 @@ mod tests {
         let polled = calls(&seen, "getUpdates");
         assert_eq!(
             polled[0],
-            json!({"offset": 0, "timeout": 0, "allowed_updates": ["message", "callback_query"]})
+            json!({"offset": 0, "limit": POLL_LIMIT, "timeout": 0,
+                "allowed_updates": ["message", "callback_query"]})
         );
         assert_eq!(polled[1]["offset"], 503);
         let answers = calls(&seen, "answerCallbackQuery");
