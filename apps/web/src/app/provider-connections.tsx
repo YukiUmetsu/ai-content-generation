@@ -15,6 +15,20 @@ const providers: {id: ProviderConnection["id"]; name: string; purpose: string; e
   {id: "telegram", name: "Telegram bot", purpose: "Daily news top 3 and pick buttons", environment: "CONTENTGEN_TELEGRAM_BOT_TOKEN"},
 ];
 
+/** Telegram issues a bot token, not an API key; the other providers keep their wording. */
+function secretWording(provider: (typeof providers)[number], ja: boolean) {
+  if (provider.id === "telegram") return {
+    label: ja ? "Telegram ボットトークン" : "Telegram bot token",
+    placeholder: ja ? "ボットトークンを貼り付け" : "Paste a bot token",
+    removeConfirm: ja ? "保存されたボットトークンをキーチェーンから削除しますか？" : "Remove the saved Telegram bot token from macOS Keychain?",
+  };
+  return {
+    label: `${provider.id === "youtube" ? "YouTube Data API" : `${provider.name} API`} ${ja ? "キー" : "key"}`,
+    placeholder: ja ? "キーを貼り付け" : "Paste an API key",
+    removeConfirm: ja ? "保存された API キーをキーチェーンから削除しますか？" : `Remove the saved ${provider.name} API key from macOS Keychain?`,
+  };
+}
+
 function labelForSource(source: ProviderConnection["source"] | null, ja: boolean) {
   switch (source) {
     case "keychain": return ja ? "macOS キーチェーンに保存済み" : "Saved in macOS Keychain";
@@ -64,9 +78,8 @@ export function ProviderConnections({ locale }: { locale: Locale }) {
   }
 
   async function remove(provider: ProviderConnection["id"]) {
-    if (busy || !window.confirm(ja
-      ? "保存された API キーをキーチェーンから削除しますか？"
-      : `Remove the saved ${providers.find(item => item.id === provider)?.name} API key from macOS Keychain?`)) return;
+    const entry = providers.find(item => item.id === provider);
+    if (busy || !entry || !window.confirm(secretWording(entry, ja).removeConfirm)) return;
     setBusy(provider);
     setMessage("");
     try {
@@ -104,10 +117,10 @@ export function ProviderConnections({ locale }: { locale: Locale }) {
           : "Enter a new key to save or replace it. The saved key is never displayed again."}</p>
         <form className="mt-3 flex flex-col gap-2" onSubmit={event => { event.preventDefault(); void save(provider.id); }}>
           <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
-            {provider.id==="youtube"?"YouTube Data API":provider.name+" API"} {ja?"キー":"key"}
+            {secretWording(provider, ja).label}
             <input className={fieldClass} type="password" autoComplete="off" spellCheck={false}
               value={keys[provider.id]} onChange={event => setKeys(current=>({...current,[provider.id]:event.target.value}))} maxLength={512}
-              placeholder={ja ? "キーを貼り付け" : "Paste an API key"} />
+              placeholder={secretWording(provider, ja).placeholder} />
           </label>
           <div className="flex flex-wrap gap-2">
             <Button type="submit" size="sm" disabled={!!busy || loading || unavailable || !keys[provider.id].trim()} icon={<LockKeyhole aria-hidden className="size-4" />}>
