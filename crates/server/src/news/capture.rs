@@ -11,43 +11,28 @@ use contentgen_core::{
     EVIDENCE_SCHEMA_VERSION, EvidenceBundle, PassageLocator, RightsStatus, SourceKind,
     SourcePassage, SourceRecord, SourceVersion, sha256_hex,
 };
-use markup5ever_rcdom::{Handle, NodeData};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use rusqlite::{Connection, params};
 use url::Url;
 
 use super::NewsError;
-use super::html_text::{children, parse_document};
+use super::html_text::{children, parse_document, parse_document_guarded};
+use super::robots::RobotsCache;
 use super::safe_http::{FetchError, FetchRequest, Fetched, SafeHttp, is_blocked_host};
 use super::urls::canonical_url;
 use crate::research::evidence_store::insert_bundle;
 
 const PAGE_MAX_BYTES: usize = 1_000_000;
 const PAGE_ACCEPT: &str = "text/html";
-const ROBOTS_MAX_BYTES: usize = 500_000;
-const ROBOTS_ACCEPT: &str = "text/plain";
-const ROBOTS_TTL_SECS: i64 = 86_400;
-const ROBOTS_RETRY_SECS: i64 = 900;
-const ROBOTS_MAX_RULES: usize = 1_000;
-const AGENT_TOKEN: &str = "contentgennews";
+const MAX_DEPTH: u32 = 1_000;
+const PARSE_BUDGET: Duration = Duration::from_secs(2);
 const HOST_SPACING: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: i64 = 3;
-const MAX_NESTING: usize = 1_000;
 const PASSAGE_MAX_CHARS: usize = 600;
 const MAX_LINKS: usize = 200;
 const TITLE_MAX_CHARS: usize = 300;
 const PARSER_VERSION: &str = "news-capture/1";
 
-const VOID_TAGS: [&str; 14] = [
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
-];
-/// Elements whose end tag may be omitted: they close themselves instead of
-/// nesting, so they never deepen the tree.
-const OPTIONAL_END_TAGS: [&str; 17] = [
-    "p", "li", "dt", "dd", "tr", "td", "th", "thead", "tbody", "tfoot", "option", "optgroup",
-    "colgroup", "caption", "rb", "rt", "rp",
-];
-const RAW_TEXT_TAGS: [&str; 4] = ["script", "style", "textarea", "title"];
 const DROPPED_TAGS: [&str; 10] = [
     "script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg", "iframe",
 ];
@@ -96,121 +81,8 @@ pub struct CaptureOutcome {
     pub reason: Option<String>,
 }
 
-/// Linear scan of start and end tags: true when real element nesting passes
-/// `MAX_NESTING`. html5ever's tree builder is roughly quadratic in depth, so this
-/// runs before any tree is built. End tags that may be omitted (`p`, `li`, ...) and
-/// void elements do not deepen the tree. A self-closing slash is only honoured
-/// inside `svg` or `math`, because HTML ignores it on HTML elements.
-pub fn nesting_too_deep(html: &str) -> bool {
-    let b = html.as_bytes();
-    let mut depth = 0usize;
-    // Depth at which the outermost svg/math opened, while inside one.
-    let mut foreign: Option<usize> = None;
-    let mut i = 0;
-    while i < b.len() {
-        let Some(offset) = b[i..].iter().position(|&c| c == b'<') else {
-            break;
-        };
-        i += offset;
-        let rest = &b[i..];
-        if rest.starts_with(b"<!--") {
-            match find(&b[i + 4..], b"-->") {
-                Some(p) => i += 4 + p + 3,
-                None => break,
-            }
-            continue;
-        }
-        match rest.get(1).copied() {
-            Some(b'!' | b'?') => match b[i..].iter().position(|&c| c == b'>') {
-                Some(p) => i += p + 1,
-                None => break,
-            },
-            Some(b'/') => {
-                let (name, end) = tag_name(b, i + 2);
-                let Some(close) = tag_end(b, end) else { break };
-                i = close + 1;
-                if !name.is_empty()
-                    && !VOID_TAGS.contains(&name.as_str())
-                    && !OPTIONAL_END_TAGS.contains(&name.as_str())
-                {
-                    depth = depth.saturating_sub(1);
-                    if foreign.is_some_and(|d| depth <= d)
-                        && matches!(name.as_str(), "svg" | "math")
-                    {
-                        foreign = None;
-                    }
-                }
-            }
-            Some(c) if c.is_ascii_alphabetic() => {
-                let (name, end) = tag_name(b, i + 1);
-                let Some(close) = tag_end(b, end) else { break };
-                let self_closing = close > end && b[close - 1] == b'/';
-                i = close + 1;
-                if RAW_TEXT_TAGS.contains(&name.as_str()) {
-                    i = skip_raw_text(b, i, &name);
-                }
-                let counts = !VOID_TAGS.contains(&name.as_str())
-                    && !OPTIONAL_END_TAGS.contains(&name.as_str())
-                    && !(self_closing && foreign.is_some());
-                if counts {
-                    if matches!(name.as_str(), "svg" | "math") && foreign.is_none() {
-                        foreign = Some(depth);
-                    }
-                    depth += 1;
-                    if depth > MAX_NESTING {
-                        return true;
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    false
-}
-
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn tag_name(b: &[u8], from: usize) -> (String, usize) {
-    let mut end = from;
-    while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'-' || b[end] == b':') {
-        end += 1;
-    }
-    (
-        String::from_utf8_lossy(&b[from.min(b.len())..end]).to_ascii_lowercase(),
-        end,
-    )
-}
-
-/// Index of the `>` closing the tag whose attributes start at `from`, skipping
-/// quoted attribute values.
-fn tag_end(b: &[u8], from: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (offset, &c) in b.get(from..)?.iter().enumerate() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'') => quote = Some(c),
-            (None, b'>') => return Some(from + offset),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Index just past the end tag of a raw-text element (`script`, `style`, ...).
-fn skip_raw_text(b: &[u8], from: usize, name: &str) -> usize {
-    let needle = format!("</{name}");
-    let needle = needle.as_bytes();
-    let mut i = from;
-    while i + needle.len() <= b.len() {
-        if b[i] == b'<' && b[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return i;
-        }
-        i += 1;
-    }
-    b.len()
 }
 
 fn attr(node: &Handle, wanted: &str) -> Option<String> {
@@ -271,7 +143,11 @@ fn element_text(root: &Handle) -> String {
 /// Walk the parsed page by tag name. There is no selector engine: the content
 /// root is the first `article`, else `main`, else any `role=main`, else `body`.
 pub fn extract(html: &str, base: &Url) -> Extracted {
-    let dom = parse_document(html);
+    extract_dom(&parse_document(html), base)
+}
+
+/// `extract` over an already parsed document.
+pub fn extract_dom(dom: &RcDom, base: &Url) -> Extracted {
     let mut page = Extracted::default();
     let (mut article, mut main, mut role_main, mut body) = (None, None, None, None);
     let mut stack = vec![dom.document.clone()];
@@ -415,97 +291,6 @@ pub fn split_passages(paragraphs: &[String]) -> Vec<PlannedPassage> {
             body: joined[start..end].iter().collect(),
         })
         .collect()
-}
-
-/// Disallow prefixes that apply to `User-agent: *` or `ContentGenNews`. Lines
-/// without a colon, comments and unknown directives are ignored.
-pub fn parse_robots(text: &str) -> Vec<String> {
-    let mut rules = Vec::new();
-    let (mut applies, mut after_agent) = (false, false);
-    for raw in text.trim_start_matches('\u{feff}').lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "user-agent" => {
-                if !after_agent {
-                    applies = false;
-                }
-                let token = value.split('/').next().unwrap_or("").trim();
-                applies |= token == "*" || token.eq_ignore_ascii_case(AGENT_TOKEN);
-                after_agent = true;
-            }
-            "disallow" => {
-                after_agent = false;
-                if applies && !value.is_empty() && rules.len() < ROBOTS_MAX_RULES {
-                    rules.push(value.to_string());
-                }
-            }
-            _ => after_agent = false,
-        }
-    }
-    rules
-}
-
-/// Per-origin robots.txt answers, kept for 24 hours. A missing or unreadable
-/// robots.txt means allowed; a failure other than "not found" is remembered only
-/// briefly so a dead host is not asked again for every item.
-#[derive(Debug, Default)]
-pub struct RobotsCache {
-    entries: HashMap<String, (i64, Vec<String>)>,
-}
-
-impl RobotsCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub async fn allowed(&mut self, http: &SafeHttp, url: &Url, now: i64) -> bool {
-        let origin = url.origin().ascii_serialization();
-        let fresh = self
-            .entries
-            .get(&origin)
-            .is_some_and(|(expires, _)| now < *expires);
-        if !fresh {
-            let entry = match url.join("/robots.txt") {
-                Ok(robots_url) => fetch_robots(http, &robots_url, now).await,
-                Err(_) => (now + ROBOTS_RETRY_SECS, Vec::new()),
-            };
-            self.entries.insert(origin.clone(), entry);
-        }
-        let Some((_, rules)) = self.entries.get(&origin) else {
-            return true;
-        };
-        let target = match url.query() {
-            Some(query) => format!("{}?{query}", url.path()),
-            None => url.path().to_string(),
-        };
-        !rules.iter().any(|rule| target.starts_with(rule.as_str()))
-    }
-}
-
-async fn fetch_robots(http: &SafeHttp, url: &Url, now: i64) -> (i64, Vec<String>) {
-    let result = http
-        .get(FetchRequest {
-            url,
-            max_bytes: ROBOTS_MAX_BYTES,
-            etag: None,
-            last_modified: None,
-            accept: ROBOTS_ACCEPT,
-        })
-        .await;
-    match result {
-        Ok(Fetched::Body { bytes, .. }) => (
-            now + ROBOTS_TTL_SECS,
-            parse_robots(&String::from_utf8_lossy(&bytes)),
-        ),
-        Err(FetchError::Status(code)) if (400..500).contains(&code) => {
-            (now + ROBOTS_TTL_SECS, Vec::new())
-        }
-        _ => (now + ROBOTS_RETRY_SECS, Vec::new()),
-    }
 }
 
 struct PendingItem {
@@ -847,10 +632,8 @@ async fn capture_body(
     // Parsing can be slow on hostile markup, so it never runs on the async workers.
     let parsed = tokio::task::spawn_blocking(move || {
         let html = decode_page(&bytes, charset_source.as_deref());
-        if nesting_too_deep(&html) {
-            return Err("too-deep");
-        }
-        let page = extract(&html, &final_url);
+        let dom = parse_document_guarded(&html, MAX_DEPTH, PARSE_BUDGET).map_err(|e| e.reason())?;
+        let page = extract_dom(&dom, &final_url);
         if page.paragraphs.is_empty() {
             return Err("no-text");
         }
@@ -879,6 +662,7 @@ async fn capture_body(
 mod tests {
     use super::*;
     use crate::db;
+    use crate::news::html_text::GuardStop;
     use crate::news::safe_http::SafeHttp;
     use rusqlite::Connection;
     use std::sync::{Arc, Mutex};
@@ -1007,40 +791,6 @@ mod tests {
                 .collect();
             assert_eq!(slice, passage.body);
         }
-    }
-
-    #[test]
-    fn nesting_check_counts_real_depth_only() {
-        let flat = "<ul>".to_string() + &"<li>a<p>b".repeat(5_000) + "</ul>";
-        assert!(!nesting_too_deep(&flat), "unclosed p/li are not nesting");
-        assert!(!nesting_too_deep(&"<br><img src=x>".repeat(5_000)));
-        assert!(!nesting_too_deep(&format!(
-            "<svg>{}</svg>",
-            "<path d=\"M0/>\"/>".repeat(5_000)
-        )));
-        assert!(
-            nesting_too_deep(&"<div/>".repeat(1_001)),
-            "HTML ignores the slash"
-        );
-        assert!(!nesting_too_deep(
-            "<script>\"<div>\".repeat</script>".repeat(2_000).as_str()
-        ));
-        assert!(nesting_too_deep(&"<div>".repeat(1_001)));
-        assert!(!nesting_too_deep(&"<div>".repeat(999)));
-        assert!(!nesting_too_deep(&"<div></div>".repeat(5_000)));
-    }
-
-    #[test]
-    fn robots_rules_match_our_agent_and_ignore_junk() {
-        let rules = parse_robots(ROBOTS_DISALLOW);
-        assert_eq!(rules, vec!["/private/".to_string(), "/secret".to_string()]);
-        assert!(
-            parse_robots("\u{feff}User-agent: ContentGenNews\nDisallow: /x")
-                .contains(&"/x".to_string())
-        );
-        assert!(parse_robots("User-agent: other\nDisallow: /").is_empty());
-        assert!(parse_robots("Disallow: /orphan").is_empty());
-        assert!(parse_robots("\0\0not robots at all <html>").is_empty());
     }
 
     // ---- flow tests against a loopback stub ----
@@ -1223,6 +973,73 @@ mod tests {
             "日本語"
         );
         assert!(!decode_page(&[0xff, 0xfe, b'a'], Some("text/html; charset=utf-8")).is_empty());
+    }
+
+    /// Serves `body` for one item and returns (state, reason, elapsed).
+    async fn hostile(body: String) -> (String, Option<String>, Duration) {
+        assert!(body.len() < 1_000_000, "page must fit the size cap");
+        let (origin, _) = stub(move |path| match path {
+            "/h" => html(&body),
+            _ => not_found(),
+        })
+        .await;
+        let fx = Fixture::new();
+        fx.add("h", &format!("{origin}/h"), 1, false);
+        let mut robots = RobotsCache::new();
+        let started = Instant::now();
+        let outcomes = fx.tick(&mut robots, 1_000, NO_WAIT).await;
+        let elapsed = started.elapsed();
+        eprintln!("hostile case took {elapsed:?}");
+        (fx.state("h").0, outcomes[0].reason.clone(), elapsed)
+    }
+
+    async fn assert_refused_quickly(body: String) {
+        let (state, reason, elapsed) = hostile(body).await;
+        assert_eq!(
+            (state.as_str(), reason.as_deref()),
+            ("failed", Some("too-deep"))
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn unmatched_end_tags_do_not_hide_nesting() {
+        assert_refused_quickly("<div></i>".repeat(100_000)).await;
+    }
+
+    #[tokio::test]
+    async fn quote_in_attribute_name_position_does_not_hide_nesting() {
+        assert_refused_quickly(format!("<b \"{}\">", "<div>".repeat(190_000))).await;
+    }
+
+    #[tokio::test]
+    async fn empty_comment_does_not_hide_nesting() {
+        assert_refused_quickly(format!("<!-->{}<!-- x -->", "<div>".repeat(190_000))).await;
+    }
+
+    #[tokio::test]
+    async fn svg_title_is_not_raw_text() {
+        assert_refused_quickly(format!("<svg><title>{}", "<div>".repeat(190_000))).await;
+    }
+
+    #[tokio::test]
+    async fn a_normal_page_passes_the_guard_unchanged() {
+        let dom = parse_document_guarded(OPENAI_PAGE, 1_000, Duration::from_secs(2)).unwrap();
+        assert_eq!(extract_dom(&dom, &base()), extract(OPENAI_PAGE, &base()));
+        let wide = format!(
+            "<body><article>{}</article></body>",
+            "<p>x</p>".repeat(50_000)
+        );
+        assert!(parse_document_guarded(&wide, 1_000, Duration::from_secs(2)).is_ok());
+        let deep = "<div>".repeat(1_001);
+        assert_eq!(
+            parse_document_guarded(&deep, 1_000, Duration::from_secs(2)).err(),
+            Some(GuardStop::TooDeep)
+        );
+        assert_eq!(
+            parse_document_guarded(OPENAI_PAGE, 1_000, Duration::ZERO).err(),
+            Some(GuardStop::TooSlow)
+        );
     }
 
     #[tokio::test]

@@ -1,7 +1,9 @@
 //! Small HTML helpers on html5ever. Page text is untrusted: it is parsed into a
 //! tree and read as text, never executed or interpreted.
 
-use html5ever::tendril::TendrilSink;
+use std::time::{Duration, Instant};
+
+use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{
     ParseOpts, QualName, local_name, ns, parse_document as parse_html_document, parse_fragment,
 };
@@ -9,6 +11,77 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
 pub fn parse_document(html: &str) -> RcDom {
     parse_html_document(RcDom::default(), ParseOpts::default()).one(html)
+}
+
+/// Why a guarded parse stopped before finishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardStop {
+    TooDeep,
+    TooSlow,
+}
+
+impl GuardStop {
+    /// Stable short name for storage and reports.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::TooDeep => "too-deep",
+            Self::TooSlow => "too-slow",
+        }
+    }
+}
+
+const GUARD_CHUNK_BYTES: usize = 8 * 1024;
+
+/// Whether any node of the built tree is deeper than `max_depth`. The walk is
+/// iterative and stops at the first node past the limit.
+fn tree_deeper_than(root: &Handle, max_depth: u32) -> bool {
+    let mut stack = vec![(root.clone(), 0u32)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return true;
+        }
+        stack.extend(children(&node).into_iter().map(|c| (c, depth + 1)));
+    }
+    false
+}
+
+/// Parse a document while measuring the tree html5ever actually builds. html5ever's
+/// tree builder costs roughly quadratic time in nesting depth, and no scan of the
+/// tags can predict its tree (implied end tags, adoption agency, foreign content),
+/// so the page is fed in chunks of at most 8 KB and the real depth is checked after
+/// each. Stops with `TooDeep` past `max_depth` or `TooSlow` past `budget`; a chunk
+/// adds at most a few thousand levels, so the work between checks stays small.
+pub fn parse_document_guarded(
+    html: &str,
+    max_depth: u32,
+    budget: Duration,
+) -> Result<RcDom, GuardStop> {
+    let started = Instant::now();
+    let mut parser = parse_html_document(RcDom::default(), ParseOpts::default());
+    let mut rest = html;
+    while !rest.is_empty() {
+        let mut cut = GUARD_CHUNK_BYTES.min(rest.len());
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (chunk, tail) = rest.split_at(cut);
+        rest = tail;
+        parser.process(StrTendril::from_slice(chunk));
+        if tree_deeper_than(&parser.tokenizer.sink.sink.document, max_depth) {
+            return Err(GuardStop::TooDeep);
+        }
+        if started.elapsed() > budget {
+            return Err(GuardStop::TooSlow);
+        }
+    }
+    let dom = parser.finish();
+    if tree_deeper_than(&dom.document, max_depth) {
+        return Err(GuardStop::TooDeep);
+    }
+    if started.elapsed() > budget {
+        return Err(GuardStop::TooSlow);
+    }
+    Ok(dom)
 }
 
 /// The text of an HTML fragment: tags removed, entities decoded, `script` and
