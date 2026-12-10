@@ -37,9 +37,20 @@ pub struct Story {
 /// Distinctive terms of a title: Latin tokens with a digit or inner mixed case,
 /// or a name followed by a version number (`Gemini 3` -> `gemini 3`).
 ///
-/// `stop` holds lowercase terms. Scanning is by `char`, so Japanese text next
-/// to a Latin token is safe.
+/// `stop` is matched case-insensitively. A version attaches only to a name of
+/// at least two letters that is not a stop term, and only when the integer
+/// part has one or two digits and is not followed by `%` (so `AI in 2026`,
+/// `Top 10` and `up 5%` never become terms). Scanning is by `char`, so
+/// Japanese text next to a Latin token is safe.
 pub fn distinctive_terms(title: &str, stop: &BTreeSet<String>) -> BTreeSet<String> {
+    terms_with_lowercase_stop(title, &lowercase_set(stop))
+}
+
+fn lowercase_set(stop: &BTreeSet<String>) -> BTreeSet<String> {
+    stop.iter().map(|t| t.to_lowercase()).collect()
+}
+
+fn terms_with_lowercase_stop(title: &str, stop: &BTreeSet<String>) -> BTreeSet<String> {
     let chars: Vec<char> = title.chars().collect();
     let mut out = BTreeSet::new();
     let mut i = 0;
@@ -64,13 +75,17 @@ pub fn distinctive_terms(title: &str, stop: &BTreeSet<String>) -> BTreeSet<Strin
         let token: String = chars[start..i].iter().collect();
         let has_digit = token.chars().any(|c| c.is_ascii_digit());
         let mut term = None;
-        if let Some((version, end)) = version_after(&chars, i).filter(|_| !has_digit) {
-            term = Some(format!("{} {}", token.to_lowercase(), version));
+        let lower = token.to_lowercase();
+        let is_name = !has_digit && token.chars().filter(char::is_ascii_alphabetic).count() >= 2;
+        if let Some((version, end)) =
+            version_after(&chars, i).filter(|_| is_name && !stop.contains(&lower))
+        {
+            term = Some(format!("{lower} {version}"));
             i = end;
         }
         let term = match term {
             Some(t) => t,
-            None if has_digit || has_inner_case(&token) => token.to_lowercase(),
+            None if has_digit || has_inner_case(&token) => lower,
             None => continue,
         };
         if !stop.contains(&term) {
@@ -87,8 +102,8 @@ fn skip_alnum(chars: &[char], mut i: usize) -> usize {
     i
 }
 
-/// `\d+(\.\d+)*` plus an optional lowercase letter, after a single space, and
-/// ending at a word boundary. Returns the version text and the end index.
+/// `\d{1,2}(\.\d+)*` plus an optional lowercase letter, after a single space,
+/// ending at a word boundary and not followed by `%`. Returns the version text and the end index.
 fn version_after(chars: &[char], at: usize) -> Option<(String, usize)> {
     if chars.get(at) != Some(&' ') || !chars.get(at + 1)?.is_ascii_digit() {
         return None;
@@ -96,6 +111,9 @@ fn version_after(chars: &[char], at: usize) -> Option<(String, usize)> {
     let mut i = at + 1;
     while i < chars.len() && chars[i].is_ascii_digit() {
         i += 1;
+    }
+    if i - (at + 1) > 2 {
+        return None;
     }
     while i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
         i += 1;
@@ -106,7 +124,7 @@ fn version_after(chars: &[char], at: usize) -> Option<(String, usize)> {
     if i < chars.len() && chars[i].is_ascii_lowercase() {
         i += 1;
     }
-    if i < chars.len() && chars[i].is_ascii_alphanumeric() {
+    if i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '%') {
         return None;
     }
     Some((chars[at + 1..i].iter().collect(), i))
@@ -177,9 +195,10 @@ pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64)
     }
 
     // Rule 3: a shared distinctive term within the window, per term bucket.
+    let stop = lowercase_set(stop);
     let item_terms: Vec<BTreeSet<String>> = items
         .iter()
-        .map(|item| distinctive_terms(&item.title, stop))
+        .map(|item| terms_with_lowercase_stop(&item.title, &stop))
         .collect();
     let mut buckets: BTreeMap<&str, Vec<(i64, usize)>> = BTreeMap::new();
     for (i, found) in item_terms.iter().enumerate() {
@@ -418,8 +437,61 @@ mod tests {
         );
         assert_eq!(terms("新しいモデルを発表"), Vec::<String>::new());
         assert_eq!(terms("o3 beats Claude"), vec!["o3"]);
-        assert_eq!(terms("GPT 4o rocks"), vec!["gpt 4o"]);
+        assert_eq!(terms("Claude 5o rocks"), vec!["claude 5o"]);
         assert_eq!(terms("Google shipped Gemini 3pro"), Vec::<String>::new());
         assert_ne!(terms("GPT-5.5"), terms("GPT-5"));
+    }
+
+    fn raw_stop() -> BTreeSet<String> {
+        sources::defaults()
+            .cluster_stop_terms
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn generic_phrases_with_numbers_do_not_join() {
+        let pairs = [
+            ("AI in 2026: what changes", "Robots in 2026 forecast"),
+            ("Top 10 tools for writers", "Top 10 hiking trails"),
+            ("Startup raises 6 billion", "Chipmaker raises 6 more"),
+            ("Event on December 10", "Report due December 10"),
+            ("Shares up 5% today", "Prices up 5% again"),
+        ];
+        for (n, (a, b)) in pairs.iter().enumerate() {
+            let items = vec![
+                item("a", &format!("https://x.example/{n}a"), a, 100),
+                item("b", &format!("https://y.example/{n}b"), b, 200),
+            ];
+            assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 2, "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn real_versioned_names_still_join() {
+        let pairs = [
+            ("Google unveils Gemini 3", "Hands on with Gemini 3 today"),
+            ("Meta ships Llama 4.1", "Llama 4.1 benchmarks"),
+            ("Anthropic launches Claude 5", "Claude 5 reviewed"),
+        ];
+        for (n, (a, b)) in pairs.iter().enumerate() {
+            let items = vec![
+                item("a", &format!("https://x.example/{n}a"), a, 100),
+                item("b", &format!("https://y.example/{n}b"), b, 200),
+            ];
+            assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 1, "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn stop_terms_match_whatever_the_caller_casing() {
+        let mixed = stop(&["OpenAI"]);
+        assert!(distinctive_terms("OpenAI hires CFO", &mixed).is_empty());
+        let items = vec![
+            item("a", "https://x.example/a", "OpenAI hires CFO", 100),
+            item("b", "https://y.example/b", "OpenAI ships a thing", 200),
+        ];
+        assert_eq!(cluster(&items, &mixed, WINDOW).len(), 2);
     }
 }
