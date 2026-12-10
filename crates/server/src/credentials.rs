@@ -1,7 +1,8 @@
 //! Provider credentials stay in the operating system's secure store.
 //! No readback HTTP endpoint, database column or browser-persistent copy exists.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
@@ -93,6 +94,13 @@ impl ProviderCredentials {
         credentials
     }
 
+    /// Credentials backed by an empty in-memory store with no environment
+    /// fallback. Tests use this so they never reach the OS Keychain or depend
+    /// on the developer's shell variables.
+    pub fn isolated() -> Self {
+        Self::new(Arc::new(MemoryCredentialStore::default()), None)
+    }
+
     fn clean_env(value: Option<String>) -> Option<Arc<str>> {
         value.filter(|key| !key.trim().is_empty()).map(Arc::from)
     }
@@ -178,6 +186,31 @@ impl ProviderCredentials {
 
     pub fn delete_youtube_key(&self) -> Result<(), CredentialError> {
         self.store.delete(ProviderId::Youtube)
+    }
+}
+
+/// In-memory credential store for tests and fixtures.
+#[derive(Debug, Default)]
+pub struct MemoryCredentialStore {
+    keys: Mutex<HashMap<ProviderId, String>>,
+}
+
+impl CredentialStore for MemoryCredentialStore {
+    fn read(&self, provider: ProviderId) -> Result<Option<String>, CredentialError> {
+        let keys = self.keys.lock().map_err(|_| CredentialError::Other)?;
+        Ok(keys.get(&provider).cloned())
+    }
+
+    fn put(&self, provider: ProviderId, key: &str) -> Result<(), CredentialError> {
+        let mut keys = self.keys.lock().map_err(|_| CredentialError::Other)?;
+        keys.insert(provider, key.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, provider: ProviderId) -> Result<(), CredentialError> {
+        let mut keys = self.keys.lock().map_err(|_| CredentialError::Other)?;
+        keys.remove(&provider);
+        Ok(())
     }
 }
 

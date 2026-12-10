@@ -679,7 +679,7 @@ fn schema_rejects_unsourced_metrics_and_mutating_provenance() {
 
 #[tokio::test]
 async fn router_registers_lane_stubs_and_health() {
-    let app = build_router(AppState::new(":memory:"));
+    let app = build_router(AppState::isolated(":memory:"));
 
     for (path, feature) in [("/api/research/evidence", "research.evidence")] {
         let response = app
@@ -712,7 +712,7 @@ async fn router_registers_lane_stubs_and_health() {
         let mut connection = db::open(&db_path).expect("open temp database");
         db::migrate(&mut connection).expect("migrate temp database");
     }
-    let jobs_app = build_router(AppState::new(db_path));
+    let jobs_app = build_router(AppState::isolated(db_path));
     let response = jobs_app
         .oneshot(
             Request::builder()

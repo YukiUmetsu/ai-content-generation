@@ -36,7 +36,7 @@ async fn latest_production_job_route_restores_durable_work_without_listing_unrel
     let path = temp.path().join("data.sqlite");
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(path.clone()));
+    let app = build_router(AppState::isolated(path.clone()));
     let production = format!("production-{}", "a".repeat(24));
     let other = format!("production-{}", "b".repeat(24));
     let build = |id: &str, key: &str| {
@@ -72,7 +72,7 @@ async fn latest_production_job_route_restores_durable_work_without_listing_unrel
     .await;
     assert_eq!(code, StatusCode::CREATED);
     assert_ne!(earlier["job"]["id"], latest["job"]["id"]);
-    let restarted = build_router(AppState::new(path));
+    let restarted = build_router(AppState::isolated(path));
     let (code, restored) = call(
         &restarted,
         Method::GET,
@@ -118,7 +118,7 @@ async fn production_worker_attempts_are_durable_and_authorized() {
     let path = temp.path().join("data.sqlite");
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(path.clone()));
+    let app = build_router(AppState::isolated(path.clone()));
     let spec = json!({"jobKind":"video-production","idempotencyKey":"video-test-1","nodes":[
         {"nodeKey":"plan","nodeKind":"video.plan","maxAttempts":3,"input":{},"dependsOn":[]},
         {"nodeKey":"render","nodeKind":"video.render","maxAttempts":3,"input":{},"dependsOn":["plan"]}
@@ -158,7 +158,7 @@ async fn production_worker_attempts_are_durable_and_authorized() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated:?}");
     assert_eq!(updated["nodes"][1]["state"], "READY");
-    let restart = build_router(AppState::new(path));
+    let restart = build_router(AppState::isolated(path));
     let (status, saved) = call(
         &restart,
         Method::GET,
@@ -259,7 +259,7 @@ async fn crashed_video_worker_is_recovered_only_after_its_lease_expires() {
     let db_path = temp.path().join("jobs.sqlite");
     let mut connection = db::open(&db_path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(db_path));
+    let app = build_router(AppState::isolated(db_path));
     let (status, created) = call(
         &app,
         Method::POST,

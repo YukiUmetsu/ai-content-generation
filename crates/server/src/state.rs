@@ -20,8 +20,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
+    /// Production constructor: credentials come from the OS Keychain.
+    pub fn with_system_keychain(path: impl Into<PathBuf>) -> Self {
         Self::with_credentials(path, ProviderCredentials::system())
+    }
+
+    /// Test constructor: in-memory credentials, no Keychain, no env fallback.
+    pub fn isolated(path: impl Into<PathBuf>) -> Self {
+        Self::with_credentials(path, ProviderCredentials::isolated())
     }
 
     pub fn with_credentials(path: impl Into<PathBuf>, credentials: ProviderCredentials) -> Self {

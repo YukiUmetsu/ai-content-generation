@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("contentgen-server: listening on http://{bind}");
-    let state = AppState::new(db_path);
+    let state = AppState::with_system_keychain(db_path);
     let collector = contentgen_server::research::market_worker::spawn(state.clone());
     let recovery = contentgen_server::jobs::recovery_worker::spawn(state.clone());
     let result = axum::serve(listener, build_router(state)).await;
