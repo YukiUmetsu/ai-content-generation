@@ -99,7 +99,7 @@ pub async fn hn_for_url(
 
 /// Points per hour since the post, with the age floored at one hour.
 pub fn points_per_hour(hit: &HnHit, now: i64) -> f64 {
-    let hours = ((now - hit.created_at) as f64 / 3600.0).max(1.0);
+    let hours = (now.saturating_sub(hit.created_at) as f64 / 3600.0).max(1.0);
     f64::from(hit.points) / hours
 }
 
@@ -240,6 +240,19 @@ mod tests {
         let v = points_per_hour(&hit(40, 2_000_000), 1_000_000);
         assert_eq!(v, 40.0);
         assert!(v.is_finite());
+    }
+
+    #[test]
+    fn hostile_timestamps_do_not_overflow() {
+        for created in [i64::MIN, i64::MAX] {
+            for now in [i64::MIN, 0, i64::MAX] {
+                let v = points_per_hour(&hit(40, created), now);
+                assert!(v.is_finite() && v >= 0.0, "{created} {now} {v}");
+            }
+        }
+        // A far-past post is almost zero velocity, a far-future one floors at one hour.
+        assert!(points_per_hour(&hit(40, i64::MIN), 0) < 1e-9);
+        assert_eq!(points_per_hour(&hit(40, i64::MAX), 0), 40.0);
     }
 
     #[test]
