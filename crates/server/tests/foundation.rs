@@ -388,6 +388,23 @@ fn migrations_apply_in_order_to_fresh_database() {
         );
     }
 
+    for table in [
+        "news_sources",
+        "news_items",
+        "news_item_links",
+        "news_items_fts",
+        "evidence_passages_trigram_fts",
+        "news_daily_runs",
+        "news_run_stories",
+        "news_run_story_items",
+        "news_signals",
+        "news_run_picks",
+        "news_telegram",
+        "news_telegram_messages",
+    ] {
+        assert!(actual_tables.contains(table), "missing news table {table}");
+    }
+
     let expected_source_version_columns: BTreeSet<String> = [
         "id",
         "schema_version",

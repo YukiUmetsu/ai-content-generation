@@ -1,0 +1,114 @@
+use contentgen_server::db;
+
+const NEWS_TABLES: [&str; 12] = [
+    "news_sources",
+    "news_items",
+    "news_item_links",
+    "news_items_fts",
+    "evidence_passages_trigram_fts",
+    "news_daily_runs",
+    "news_run_stories",
+    "news_run_story_items",
+    "news_signals",
+    "news_run_picks",
+    "news_telegram",
+    "news_telegram_messages",
+];
+
+fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
+fn insert_run(conn: &rusqlite::Connection, id: &str, jst_date: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO news_daily_runs(id,jst_date,state,cutoff_at,window_start,ranked_json,created_at)
+         VALUES(?1,?2,'ranked',100,50,'[]',100)",
+        rusqlite::params![id, jst_date],
+    )
+}
+
+#[test]
+fn fresh_database_has_news_tables() {
+    let mut conn = db::open_in_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    for table in NEWS_TABLES {
+        assert!(table_exists(&conn, table), "missing table {table}");
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM news_telegram", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    let id: i64 = conn
+        .query_row("SELECT id FROM news_telegram", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(id, 1);
+}
+
+#[test]
+fn upgrade_from_21_keeps_existing_evidence_searchable() {
+    let mut conn = db::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (
+        version INTEGER NOT NULL PRIMARY KEY,name TEXT NOT NULL UNIQUE,
+        checksum TEXT NOT NULL,applied_at TEXT NOT NULL) STRICT;",
+    )
+    .unwrap();
+    for migration in db::MIGRATIONS.iter().take(21) {
+        conn.execute_batch(migration.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations(version,name,checksum,applied_at) VALUES(?1,?2,?3,'2026-12-10')",
+            rusqlite::params![migration.version, migration.name, migration.checksum()],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", migration.version)
+            .unwrap();
+    }
+    let sha = "a".repeat(64);
+    conn.execute(
+        "INSERT INTO source_records(id,schema_version,source_kind,canonical_uri,title,rights_status,created_at)
+         VALUES('rec-1',1,'web','https://example.org/jp','JP page','unknown','2026-12-10T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO source_versions(id,schema_version,source_id,content_sha256,retrieved_at,media_type,byte_size,parser_version,created_at)
+         VALUES('ver-1',1,'rec-1',?1,'2026-12-10T00:00:00Z','text/html',10,'p1','2026-12-10T00:00:00Z')",
+        [&sha],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO source_passages(id,schema_version,source_version_id,passage_order,locator_kind,locator_json,language,body,body_sha256,created_at)
+         VALUES('pas-1',1,'ver-1',0,'line','{}','ja','日本語の検索テスト',?1,'2026-12-10T00:00:00Z')",
+        [&sha],
+    )
+    .unwrap();
+
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 21);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+
+    let hits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM evidence_passages_trigram_fts
+             WHERE evidence_passages_trigram_fts MATCH '検索テ'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hits, 1);
+}
+
+#[test]
+fn news_run_jst_date_is_unique() {
+    let mut conn = db::open_in_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    insert_run(&conn, "run-1", "2026-12-10").unwrap();
+    assert!(insert_run(&conn, "run-2", "2026-12-10").is_err());
+    insert_run(&conn, "run-3", "2026-12-11").unwrap();
+}
