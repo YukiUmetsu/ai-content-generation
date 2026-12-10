@@ -20,6 +20,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "sync"] }
 tower = { version = "0.5", features = ["util"] }
+url = "2"
 
 # Keep local Rust build artifacts small on developer machines. Enable debug info
 # temporarily via CARGO_PROFILE_DEV_DEBUG=1 when a debugger is needed.
