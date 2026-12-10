@@ -1158,6 +1158,86 @@ mod tests {
     }
 
     #[test]
+    fn source_roles_reach_the_ranking_from_the_database() {
+        let mut conn = db::open_in_memory().unwrap();
+        db::migrate(&mut conn).unwrap();
+        let release = SourceSpec {
+            standalone: false,
+            ..spec("rel", "official")
+        };
+        let leaks = SourceSpec {
+            unconfirmed: true,
+            ..spec("leaks", "other")
+        };
+        sources::seed(
+            &mut conn,
+            &[
+                release,
+                leaks,
+                spec("off", "official"),
+                spec("press1", "us_press"),
+            ],
+            &SourceOverrides::default(),
+        )
+        .unwrap();
+        add(
+            &conn,
+            "r",
+            "rel",
+            "https://rel.example/v1",
+            "v2.1.341",
+            CUTOFF - 3 * H,
+            true,
+        );
+        add(
+            &conn,
+            "l",
+            "leaks",
+            "https://leak.example/a",
+            "OpenAI preps Astra",
+            CUTOFF - 2 * H,
+            false,
+        );
+        add(
+            &conn,
+            "o",
+            "off",
+            "https://off.example/a",
+            "Official post",
+            CUTOFF - 4 * H,
+            true,
+        );
+        add(
+            &conn,
+            "p",
+            "press1",
+            "https://press.example/a",
+            "Press report",
+            CUTOFF - 2 * H,
+            false,
+        );
+        let doc: RankedDoc =
+            serde_json::from_value(preview(&conn, &cfg(), CUTOFF).unwrap()).unwrap();
+        assert_eq!(doc.stories.len(), 3, "the lone release story is excluded");
+        let by_item = |id: &str| doc.stories.iter().find(|s| s.items[0].id == id).unwrap();
+        let leak = by_item("l");
+        assert!(leak.unconfirmed);
+        assert_eq!((leak.tier, leak.us_publishers), (Tier::C, 0));
+        let official = by_item("o");
+        assert!(
+            !official.unconfirmed,
+            "a plain standalone source stays confirmed"
+        );
+        assert_eq!(official.tier, Tier::B);
+        let press = by_item("p");
+        assert!(!press.unconfirmed);
+        assert_eq!(
+            press.us_publishers, 1,
+            "press from a confirmed source counts"
+        );
+    }
+
+    #[test]
     fn missed_run_is_recorded_once() {
         let conn = setup();
         let first = record_missed(&conn, date(), CUTOFF + 9 * H).unwrap();
