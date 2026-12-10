@@ -198,6 +198,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "contentgen-core",
+ "encoding_rs",
  "feed-rs",
  "getrandom 0.2.17",
  "gtrend-rs",

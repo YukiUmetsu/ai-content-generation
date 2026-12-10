@@ -683,6 +683,48 @@ fn store_capture(
     Ok(())
 }
 
+const META_SCAN_BYTES: usize = 1_024;
+
+/// Value of a `charset=` parameter or attribute in `text`, ASCII case-insensitive.
+fn charset_label(text: &[u8]) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let at = find(&lower, b"charset")? + b"charset".len();
+    let rest = lower[at..]
+        .iter()
+        .copied()
+        .skip_while(|c| c.is_ascii_whitespace());
+    let mut rest = rest.peekable();
+    if rest.next()? != b'=' {
+        return None;
+    }
+    let value: Vec<u8> = rest
+        .skip_while(|c| c.is_ascii_whitespace() || matches!(c, b'"' | b'\''))
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.'))
+        .collect();
+    String::from_utf8(value).ok().filter(|v| !v.is_empty())
+}
+
+/// Page text as UTF-8, by declared charset: HTTP `Content-Type`, then a BOM,
+/// then a `<meta>` in the first 1,024 bytes, then UTF-8. An unknown label means
+/// UTF-8, and bad bytes become U+FFFD, so decoding never fails.
+fn decode_page(bytes: &[u8], content_type: Option<&str>) -> String {
+    let from_header = content_type
+        .and_then(|c| charset_label(c.as_bytes()))
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()));
+    if let Some(encoding) = from_header {
+        return encoding.decode_without_bom_handling(bytes).0.into_owned();
+    }
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode(bytes).0.into_owned();
+    }
+    let head = &bytes[..bytes.len().min(META_SCAN_BYTES)];
+    let encoding = find(&head.to_ascii_lowercase(), b"<meta")
+        .and_then(|_| charset_label(head))
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode_without_bom_handling(bytes).0.into_owned()
+}
+
 fn is_html(content_type: Option<&str>) -> bool {
     let Some(content_type) = content_type else {
         return true;
@@ -801,9 +843,10 @@ async fn capture_body(
     bytes: Vec<u8>,
     now: i64,
 ) -> Result<CaptureOutcome, NewsError> {
+    let charset_source = content_type.clone();
     // Parsing can be slow on hostile markup, so it never runs on the async workers.
     let parsed = tokio::task::spawn_blocking(move || {
-        let html = String::from_utf8_lossy(&bytes);
+        let html = decode_page(&bytes, charset_source.as_deref());
         if nesting_too_deep(&html) {
             return Err("too-deep");
         }
@@ -1005,7 +1048,7 @@ mod tests {
     type Hits = Arc<Mutex<Vec<(String, Instant)>>>;
 
     /// Serves `respond(path)` on loopback and records each request path with its time.
-    async fn stub(respond: impl Fn(&str) -> String + Send + Sync + 'static) -> (String, Hits) {
+    async fn stub(respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> (String, Hits) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits: Hits = Arc::default();
@@ -1021,25 +1064,29 @@ mod tests {
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 log.lock().unwrap().push((path.clone(), Instant::now()));
                 let reply = respond(&path);
-                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.write_all(&reply).await;
                 let _ = socket.shutdown().await;
             }
         });
         (format!("http://{addr}"), hits)
     }
 
-    fn reply(status: &str, content_type: &str, extra: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    fn reply(status: &str, content_type: &str, extra: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
+        let body = body.as_ref();
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
     }
 
-    fn html(body: &str) -> String {
+    fn html(body: &str) -> Vec<u8> {
         reply("200 OK", "text/html; charset=utf-8", "", body)
     }
 
-    fn not_found() -> String {
+    fn not_found() -> Vec<u8> {
         reply("404 Not Found", "text/plain", "", "no")
     }
 
@@ -1104,13 +1151,78 @@ mod tests {
 
     const NO_WAIT: Duration = Duration::ZERO;
 
-    fn page_server_routes(path: &str) -> String {
+    fn page_server_routes(path: &str) -> Vec<u8> {
         match path {
             "/robots.txt" => reply("200 OK", "text/plain", "", ROBOTS_DISALLOW),
             "/a" | "/b" => html(OPENAI_PAGE),
             "/private/x" => html(OPENAI_PAGE),
             _ => not_found(),
         }
+    }
+
+    fn japanese_page(meta: &str) -> String {
+        format!(
+            "<!doctype html><html><head>{meta}<title>日本語</title></head><body><article><p>国内企業が新しい生成AIモデルを発表しました。</p></article></body></html>"
+        )
+    }
+
+    async fn captured_first_paragraph(content_type: &'static str, bytes: Vec<u8>) -> String {
+        let (origin, _) = stub(move |path| match path {
+            "/jp" => reply("200 OK", content_type, "", &bytes),
+            _ => not_found(),
+        })
+        .await;
+        let fx = Fixture::new();
+        fx.add("jp", &format!("{origin}/jp"), 1, false);
+        let mut robots = RobotsCache::new();
+        fx.tick(&mut robots, 1_000, NO_WAIT).await;
+        let version = fx.state("jp").2.expect("captured");
+        fx.conn()
+            .query_row(
+                "SELECT body FROM source_passages WHERE source_version_id=?1 AND passage_order=0",
+                [version],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shift_jis_page_is_decoded_by_http_charset() {
+        let page = japanese_page("");
+        let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&page);
+        let body =
+            captured_first_paragraph("text/html; charset=Shift_JIS", bytes.into_owned()).await;
+        assert_eq!(body, "国内企業が新しい生成AIモデルを発表しました。");
+    }
+
+    #[tokio::test]
+    async fn euc_jp_page_is_decoded_by_meta_charset() {
+        let page = japanese_page("<meta charset=\"EUC-JP\">");
+        let (bytes, _, _) = encoding_rs::EUC_JP.encode(&page);
+        let body = captured_first_paragraph("text/html", bytes.into_owned()).await;
+        assert_eq!(body, "国内企業が新しい生成AIモデルを発表しました。");
+    }
+
+    #[test]
+    fn charset_order_is_header_then_bom_then_meta_then_utf8() {
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("日本語");
+        assert_eq!(
+            decode_page(&sjis, Some("text/html; charset=\"shift_jis\"")),
+            "日本語"
+        );
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("日本語".as_bytes());
+        assert_eq!(decode_page(&bom, None), "日本語");
+        let (eucjp, _, _) = encoding_rs::EUC_JP.encode("日本語");
+        let mut page =
+            b"<meta http-equiv=\"Content-Type\" content=\"text/html; CHARSET=euc-jp\">".to_vec();
+        page.extend_from_slice(&eucjp);
+        assert!(decode_page(&page, None).ends_with("日本語"));
+        assert_eq!(
+            decode_page("日本語".as_bytes(), Some("text/html; charset=bogus-label")),
+            "日本語"
+        );
+        assert!(!decode_page(&[0xff, 0xfe, b'a'], Some("text/html; charset=utf-8")).is_empty());
     }
 
     #[tokio::test]
