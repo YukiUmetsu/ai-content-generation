@@ -52,7 +52,13 @@ fn plain_text(raw: &str, max_chars: usize) -> String {
 }
 
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<ParsedEntry>, NewsError> {
-    let feed = feed_rs::parser::parse(bytes).map_err(|_| NewsError::ParseFailed)?;
+    // An empty generated id marks a missing one, so the guid falls back to the
+    // canonical link below instead of feed-rs's content hash.
+    let feed = feed_rs::parser::Builder::new()
+        .id_generator(|_, _, _| String::new())
+        .build()
+        .parse(bytes)
+        .map_err(|_| NewsError::ParseFailed)?;
     let mut entries = Vec::new();
     for entry in feed.entries {
         let Some(link) = entry
@@ -350,6 +356,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(url, "https://openai.com/index/new-reasoning-model");
+    }
+
+    #[test]
+    fn entry_without_guid_uses_canonical_link() {
+        let feed = |title: &str| {
+            format!(
+                "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>t</title>\
+                 <link>https://example.com/</link><description>d</description><item>\
+                 <title>{title}</title><link>https://example.com/a?utm_source=x</link>\
+                 </item></channel></rss>"
+            )
+        };
+        let mut conn = conn_with_source("https://example.com/feed");
+        for (title, now, expected) in [("First title", 10, 1), ("Edited title", 20, 0)] {
+            let entries = parse_feed(feed(title).as_bytes()).unwrap();
+            assert_eq!(entries[0].guid, "https://example.com/a");
+            assert_eq!(
+                store_entries(&mut conn, "s1", "en", true, &entries, &[], now).unwrap(),
+                expected
+            );
+        }
+        let rows: Vec<(String, String, i64)> = conn
+            .prepare("SELECT guid, title, first_seen_at FROM news_items")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![("https://example.com/a".into(), "First title".into(), 10)]
+        );
     }
 
     #[test]
