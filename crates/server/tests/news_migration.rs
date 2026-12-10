@@ -139,3 +139,25 @@ fn upgrade_from_22_keeps_telegram_row() {
         .unwrap();
     assert_eq!(row, (5, None, Some(4242)));
 }
+
+#[test]
+fn upgrade_from_23_defaults_source_roles() {
+    let mut conn = database_at(23);
+    conn.execute(
+        "INSERT INTO news_sources(id,name,url,lens,language,capture_pages,enabled,poll_active_minutes,poll_idle_minutes)
+         VALUES('old','Old','https://old.example/feed','official','en',1,1,10,60)",
+        [],
+    )
+    .unwrap();
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 23);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let roles: (i64, i64) = conn
+        .query_row(
+            "SELECT standalone, unconfirmed FROM news_sources WHERE id = 'old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(roles, (1, 0));
+}

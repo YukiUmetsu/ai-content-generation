@@ -252,6 +252,8 @@ mod tests {
             poll_active_minutes: 10,
             poll_idle_minutes: 60,
             enabled: true,
+            standalone: true,
+            unconfirmed: false,
             note: None,
         }
     }

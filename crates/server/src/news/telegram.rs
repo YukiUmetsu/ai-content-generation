@@ -325,10 +325,22 @@ pub fn compose_top3(run_id: &RunId, doc: &RankedDoc, cfg: &NewsConfig) -> Outgoi
         lines.push(format!("今日は{}本だけです", stories.len()));
     }
     for story in stories {
-        let primary = story
-            .primary
-            .as_ref()
-            .map_or_else(|| "なし（報道のみ）".to_string(), |p| text(&p.publisher));
+        let primary = story.primary.as_ref().map_or_else(
+            || {
+                if story.unconfirmed {
+                    "なし（リーク・未確認）"
+                } else {
+                    "なし（報道のみ）"
+                }
+                .to_string()
+            },
+            |p| text(&p.publisher),
+        );
+        let mark = if story.unconfirmed {
+            "【未確認】"
+        } else {
+            ""
+        };
         let hn = story
             .hn_points_per_hour
             .map(|v| format!(" / HN {v:.0}pt/時"))
@@ -339,7 +351,7 @@ pub fn compose_top3(run_id: &RunId, doc: &RankedDoc, cfg: &NewsConfig) -> Outgoi
         );
         lines.extend([
             String::new(),
-            format!("<b>{}.</b> {}", story.position, text(&story.headline)),
+            format!("<b>{}.</b> {mark}{}", story.position, text(&story.headline)),
             format!(
                 "一次情報: {primary} / 米メディア {}社{hn}",
                 story.us_publishers
@@ -899,6 +911,7 @@ mod tests {
                     hn_points_per_hour: Some(42.4),
                     jp_coverage: vec![],
                     items: vec![item(n, "lab.example")],
+                    unconfirmed: false,
                 })
                 .collect(),
             jp_coverage_gap: None,
@@ -1264,6 +1277,24 @@ mod tests {
             3,
             "a replayed update changes nothing"
         );
+    }
+
+    #[test]
+    fn top3_marks_unconfirmed() {
+        let mut d = doc(date(), 3);
+        d.stories[0].primary = None;
+        d.stories[0].unconfirmed = true;
+        d.stories[0].tier = Tier::C;
+        let m = compose_top3(&RunId(RUN.into()), &d, &cfg());
+        let lines: Vec<&str> = m.text.lines().collect();
+        let first = lines
+            .iter()
+            .position(|l| l.starts_with("<b>1.</b>"))
+            .unwrap();
+        assert_eq!(lines[first], "<b>1.</b> 【未確認】Story 1");
+        assert!(lines[first + 1].starts_with("一次情報: なし（リーク・未確認） /"));
+        assert_eq!(m.text.matches("【未確認】").count(), 1);
+        assert_eq!(m.text.matches("リーク・未確認").count(), 1);
     }
 
     #[test]

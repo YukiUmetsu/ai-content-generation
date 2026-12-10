@@ -72,6 +72,9 @@ pub struct RankedStory {
     pub hn_points_per_hour: Option<f64>,
     pub jp_coverage: Vec<ItemRef>,
     pub items: Vec<ItemRef>,
+    /// A leak with no primary source yet. Scripts must report it as a claim.
+    #[serde(default)]
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +125,11 @@ impl Candidate {
         self.items.iter().find(|i| i.is_primary)
     }
 
+    /// Press repeating a leak does not confirm it; only a primary item does.
+    fn unconfirmed(&self) -> bool {
+        self.primary().is_none() && self.items.iter().any(|i| i.unconfirmed)
+    }
+
     fn newest_primary_seen(&self) -> Option<i64> {
         self.items
             .iter()
@@ -150,7 +158,7 @@ impl Candidate {
 pub fn count_us_publishers(items: &[ClusterItem]) -> u32 {
     let hosts: BTreeSet<&str> = items
         .iter()
-        .filter(|i| i.lens == Lens::UsPress)
+        .filter(|i| i.lens == Lens::UsPress && !i.unconfirmed)
         .map(|i| i.publisher_host.as_str())
         .collect();
     u32::try_from(hosts.len()).unwrap_or(u32::MAX)
@@ -201,7 +209,7 @@ pub fn eligible(
         .items
         .iter()
         .any(|i| i.first_seen_at >= window_start && i.first_seen_at < cutoff);
-    if !in_window {
+    if !in_window || !c.items.iter().any(|i| i.standalone) {
         return false;
     }
     let shown_at = c
@@ -241,6 +249,7 @@ fn ranked_story(c: &Candidate, position: u8) -> RankedStory {
             .map(item_ref)
             .collect(),
         items: c.items.iter().map(item_ref).collect(),
+        unconfirmed: c.unconfirmed(),
     }
 }
 
@@ -303,7 +312,8 @@ fn load_items(
         }
     }
     let mut statement = conn.prepare(
-        "SELECT i.id, i.source_id, s.lens, i.canonical_url, i.title, i.first_seen_at, i.is_primary
+        "SELECT i.id, i.source_id, s.lens, i.canonical_url, i.title, i.first_seen_at, i.is_primary,
+                s.standalone, s.unconfirmed
          FROM news_items i JOIN news_sources s ON s.id = i.source_id
          WHERE i.first_seen_at >= ?1 AND i.first_seen_at < ?2
          ORDER BY i.first_seen_at, i.id",
@@ -317,11 +327,14 @@ fn load_items(
             r.get::<_, String>(4)?,
             r.get::<_, i64>(5)?,
             r.get::<_, bool>(6)?,
+            r.get::<_, bool>(7)?,
+            r.get::<_, bool>(8)?,
         ))
     })?;
     let mut items = HashMap::new();
     for row in rows {
-        let (id, source_id, lens, url, title, first_seen_at, is_primary) = row?;
+        let (id, source_id, lens, url, title, first_seen_at, is_primary, standalone, unconfirmed) =
+            row?;
         // A stored URL that no longer parses cannot be clustered or shown.
         let Ok(canonical_url) = Url::parse(&url) else {
             continue;
@@ -341,6 +354,8 @@ fn load_items(
                 first_seen_at,
                 is_primary,
                 publisher_host,
+                standalone,
+                unconfirmed,
             },
         );
     }
@@ -590,6 +605,8 @@ mod tests {
             first_seen_at: at,
             is_primary: primary,
             links: vec![],
+            standalone: true,
+            unconfirmed: false,
         }
     }
 
@@ -634,6 +651,66 @@ mod tests {
         assert_eq!(tier(&hn), Tier::B);
         hn.hn_points_per_hour = Some(10.0);
         assert_eq!(tier(&hn), Tier::A);
+    }
+
+    fn leak(id: &str, u: &str) -> ClusterItem {
+        ClusterItem {
+            unconfirmed: true,
+            ..item(id, u, Lens::Other, CUTOFF - 4 * H, false)
+        }
+    }
+
+    #[test]
+    fn release_only_story_is_never_eligible() {
+        let u = "https://x.example/a";
+        let release = || ClusterItem {
+            standalone: false,
+            ..item("r", u, Lens::Official, CUTOFF - 3 * H, true)
+        };
+        let lone = cand(vec![release()]);
+        assert!(!eligible(&lone, &shown(), CUTOFF - 24 * H, CUTOFF));
+        let backed = cand(vec![
+            release(),
+            item("a", u, Lens::UsPress, CUTOFF - 2 * H, false),
+        ]);
+        assert!(eligible(&backed, &shown(), CUTOFF - 24 * H, CUTOFF));
+    }
+
+    #[test]
+    fn leak_only_story_is_unconfirmed_tier_c() {
+        let c = cand(vec![leak("l", "https://x.example/a")]);
+        assert_eq!(tier(&c), Tier::C);
+        assert_eq!(c.us_publishers, 0);
+        assert!(ranked_story(&c, 1).unconfirmed);
+        assert!(eligible(&c, &shown(), CUTOFF - 24 * H, CUTOFF));
+    }
+
+    #[test]
+    fn leak_with_primary_is_confirmed() {
+        let u = "https://x.example/a";
+        let c = cand(vec![
+            leak("l", u),
+            item("p", u, Lens::Official, CUTOFF - 3 * H, true),
+        ]);
+        assert!(!ranked_story(&c, 1).unconfirmed);
+        let press_only = cand(vec![
+            leak("l", u),
+            item("a", u, Lens::UsPress, CUTOFF - 3 * H, false),
+        ]);
+        assert!(
+            ranked_story(&press_only, 1).unconfirmed,
+            "press repeating a leak does not confirm it"
+        );
+    }
+
+    #[test]
+    fn leak_items_do_not_count_as_us_publishers() {
+        let u = "https://x.example/a";
+        let items = vec![ClusterItem {
+            lens: Lens::UsPress,
+            ..leak("l", u)
+        }];
+        assert_eq!(count_us_publishers(&items), 0);
     }
 
     #[test]
@@ -765,6 +842,8 @@ mod tests {
             poll_active_minutes: 10,
             poll_idle_minutes: 60,
             enabled: true,
+            standalone: true,
+            unconfirmed: false,
             note: None,
         }
     }

@@ -178,7 +178,21 @@
       "language": "en",
       "capturePages": true,
       "pollActiveMinutes": 10,
-      "pollIdleMinutes": 60
+      "pollIdleMinutes": 60,
+      "standalone": false,
+      "note": "Titles are version numbers. Items back up a story but never make one alone."
+    },
+    {
+      "id": "testingcatalog",
+      "name": "TestingCatalog",
+      "url": "https://www.testingcatalog.com/rss/",
+      "lens": "other",
+      "language": "en",
+      "capturePages": true,
+      "pollActiveMinutes": 10,
+      "pollIdleMinutes": 60,
+      "unconfirmed": true,
+      "note": "Reports leaks found in app code and early tests. Unconfirmed until a primary source appears."
     },
     {
       "id": "anthropic-news-mirror",

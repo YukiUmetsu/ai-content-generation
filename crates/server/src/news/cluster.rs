@@ -23,6 +23,10 @@ pub struct ClusterItem {
     pub is_primary: bool,
     pub links: Vec<Url>,
     pub publisher_host: String,
+    /// False when the item's source backs up stories but never makes one.
+    pub standalone: bool,
+    /// True when the item's source reports leaks.
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +295,8 @@ mod tests {
             is_primary: false,
             links: vec![],
             publisher_host: Url::parse(url).unwrap().host_str().unwrap().into(),
+            standalone: true,
+            unconfirmed: false,
         }
     }
 

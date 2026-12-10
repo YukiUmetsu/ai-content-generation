@@ -22,6 +22,13 @@ pub struct SourceSpec {
     pub poll_idle_minutes: i64,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// False for a feed whose items back up a story but never make one alone.
+    #[serde(default = "default_true")]
+    pub standalone: bool,
+    /// True for a feed that reports leaks. A story it starts stays
+    /// unconfirmed until a primary source appears.
+    #[serde(default)]
+    pub unconfirmed: bool,
     /// Explains an unusual entry. Not stored in SQLite.
     #[serde(default)]
     pub note: Option<String>,
@@ -93,14 +100,16 @@ pub fn seed(
         let mut upsert = tx.prepare(
             "INSERT INTO news_sources
                 (id, name, url, lens, language, capture_pages, enabled,
-                 poll_active_minutes, poll_idle_minutes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 poll_active_minutes, poll_idle_minutes, standalone, unconfirmed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, url = excluded.url, lens = excluded.lens,
                 language = excluded.language, capture_pages = excluded.capture_pages,
                 enabled = excluded.enabled,
                 poll_active_minutes = excluded.poll_active_minutes,
-                poll_idle_minutes = excluded.poll_idle_minutes",
+                poll_idle_minutes = excluded.poll_idle_minutes,
+                standalone = excluded.standalone,
+                unconfirmed = excluded.unconfirmed",
         )?;
         for spec in &merged {
             upsert.execute(params![
@@ -113,6 +122,8 @@ pub fn seed(
                 spec.enabled && !disabled.contains(spec.id.as_str()),
                 spec.poll_active_minutes,
                 spec.poll_idle_minutes,
+                spec.standalone,
+                spec.unconfirmed,
             ])?;
         }
         let stored: Vec<String> = tx
@@ -246,6 +257,8 @@ mod tests {
             poll_active_minutes: 10,
             poll_idle_minutes: 60,
             enabled: true,
+            standalone: true,
+            unconfirmed: false,
             note: None,
         }
     }
@@ -260,7 +273,7 @@ mod tests {
         assert_eq!(ids.len(), total);
         assert!(total >= 45);
         for s in &d.sources {
-            let (active, idle) = if s.lens == "official" {
+            let (active, idle) = if s.lens == "official" || s.unconfirmed {
                 (10, 60)
             } else {
                 (30, 120)
@@ -287,6 +300,48 @@ mod tests {
             .query_row("SELECT count(*) FROM news_sources", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n as usize, total);
+    }
+
+    #[test]
+    fn default_sources_mark_roles() {
+        let find = |id: &str| defaults().sources.iter().find(|s| s.id == id).unwrap();
+        assert!(!find("claude-code-releases").standalone);
+        assert!(find("testingcatalog").unconfirmed);
+        assert!(find("testingcatalog").standalone);
+        assert!(find("openai-news").standalone && !find("openai-news").unconfirmed);
+    }
+
+    #[test]
+    fn source_roles_parse_with_defaults_and_sync() {
+        let json = r#"{"id":"a","name":"A","url":"https://a.example/f","lens":"other",
+            "language":"en","capturePages":false,"pollActiveMinutes":10,"pollIdleMinutes":60}"#;
+        let plain: SourceSpec = serde_json::from_str(json).unwrap();
+        assert!(plain.standalone && !plain.unconfirmed);
+        let roles = json.replace(
+            "\"capturePages\"",
+            "\"standalone\":false,\"unconfirmed\":true,\"capturePages\"",
+        );
+        let roles: SourceSpec = serde_json::from_str(&roles).unwrap();
+        assert!(!roles.standalone && roles.unconfirmed);
+
+        let mut c = conn();
+        seed(
+            &mut c,
+            std::slice::from_ref(&plain),
+            &SourceOverrides::default(),
+        )
+        .unwrap();
+        let read = |c: &Connection| -> (i64, i64) {
+            c.query_row(
+                "SELECT standalone, unconfirmed FROM news_sources WHERE id='a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&c), (1, 0));
+        seed(&mut c, &[roles], &SourceOverrides::default()).unwrap();
+        assert_eq!(read(&c), (0, 1), "a changed feed entry updates the roles");
     }
 
     #[test]
