@@ -45,7 +45,7 @@ fn collect_text(root: &Handle, out: &mut String) {
 }
 
 /// Child handles in document order. Later element walkers build on this.
-fn children(node: &Handle) -> Vec<Handle> {
+pub(crate) fn children(node: &Handle) -> Vec<Handle> {
     node.children.borrow().clone()
 }
 

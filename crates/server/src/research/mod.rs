@@ -15,6 +15,7 @@ pub mod discovery_market_worker;
 pub mod discovery_projects;
 pub mod discovery_store;
 pub mod evidence_api;
+pub mod evidence_store;
 pub mod google_ads;
 pub mod graph_store;
 pub mod idea_market;

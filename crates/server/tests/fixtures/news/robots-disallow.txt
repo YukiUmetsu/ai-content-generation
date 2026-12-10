@@ -1,0 +1,9 @@
+# malformed lines and comments must not break parsing
+this line has no colon
+User-agent: Googlebot
+Disallow: /
+
+User-agent: *
+Disallow: /private/
+Disallow:
+Disallow: /secret # trailing comment

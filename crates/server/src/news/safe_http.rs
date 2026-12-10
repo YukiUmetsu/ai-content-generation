@@ -122,17 +122,29 @@ pub fn redirect_allowed(next: &Url, hops: usize, mode: Mode) -> Result<(), Fetch
     match next.host() {
         None => Err(FetchError::BlockedHost),
         Some(Host::Domain(domain)) => {
-            let d = domain.trim_end_matches('.').to_ascii_lowercase();
-            let blocked = BLOCKED_HOSTS
-                .iter()
-                .any(|b| d == *b || d.ends_with(&format!(".{b}")));
-            if blocked {
+            if domain_is_blocked(domain) {
                 Err(FetchError::BlockedHost)
             } else {
                 Ok(())
             }
         }
         Some(_) => Ok(()),
+    }
+}
+
+fn domain_is_blocked(domain: &str) -> bool {
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    BLOCKED_HOSTS
+        .iter()
+        .any(|b| d == *b || d.ends_with(&format!(".{b}")))
+}
+
+/// Whether `url` names a host that is never fetched (YouTube and its media hosts),
+/// so callers can mark it without a request. Uses the same list as every fetch.
+pub fn is_blocked_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain_is_blocked(domain),
+        _ => false,
     }
 }
 
