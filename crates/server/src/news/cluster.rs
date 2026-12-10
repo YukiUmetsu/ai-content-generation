@@ -1,0 +1,425 @@
+//! Story clustering: group feed items about the same news.
+//!
+//! A pure, deterministic function. Items join when they share a canonical URL,
+//! when one links to another's canonical URL, or when they share a distinctive
+//! term within a time window. Retrieved titles are untrusted data and are only
+//! scanned for tokens, never interpreted.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use super::Lens;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterItem {
+    pub id: String,
+    pub source_id: String,
+    pub lens: Lens,
+    pub canonical_url: Url,
+    pub title: String,
+    pub first_seen_at: i64,
+    pub is_primary: bool,
+    pub links: Vec<Url>,
+    pub publisher_host: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Story {
+    pub key: String,
+    /// Item ids ordered by `(first_seen_at, id)`.
+    pub items: Vec<String>,
+    pub primary_item: Option<String>,
+    pub terms: BTreeSet<String>,
+}
+
+/// Distinctive terms of a title: Latin tokens with a digit or inner mixed case,
+/// or a name followed by a version number (`Gemini 3` -> `gemini 3`).
+///
+/// `stop` holds lowercase terms. Scanning is by `char`, so Japanese text next
+/// to a Latin token is safe.
+pub fn distinctive_terms(title: &str, stop: &BTreeSet<String>) -> BTreeSet<String> {
+    let chars: Vec<char> = title.chars().collect();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        if !chars[i].is_ascii_alphabetic() {
+            // A run that starts with a digit is not a name token; skip it whole.
+            i = skip_alnum(&chars, i);
+            continue;
+        }
+        let start = i;
+        i = skip_alnum(&chars, i);
+        while i + 1 < chars.len()
+            && (chars[i] == '.' || chars[i] == '-')
+            && chars[i + 1].is_ascii_alphanumeric()
+        {
+            i = skip_alnum(&chars, i + 1);
+        }
+        let token: String = chars[start..i].iter().collect();
+        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+        let mut term = None;
+        if let Some((version, end)) = version_after(&chars, i).filter(|_| !has_digit) {
+            term = Some(format!("{} {}", token.to_lowercase(), version));
+            i = end;
+        }
+        let term = match term {
+            Some(t) => t,
+            None if has_digit || has_inner_case(&token) => token.to_lowercase(),
+            None => continue,
+        };
+        if !stop.contains(&term) {
+            out.insert(term);
+        }
+    }
+    out
+}
+
+fn skip_alnum(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    i
+}
+
+/// `\d+(\.\d+)*` plus an optional lowercase letter, after a single space, and
+/// ending at a word boundary. Returns the version text and the end index.
+fn version_after(chars: &[char], at: usize) -> Option<(String, usize)> {
+    if chars.get(at) != Some(&' ') || !chars.get(at + 1)?.is_ascii_digit() {
+        return None;
+    }
+    let mut i = at + 1;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    while i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < chars.len() && chars[i].is_ascii_lowercase() {
+        i += 1;
+    }
+    if i < chars.len() && chars[i].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some((chars[at + 1..i].iter().collect(), i))
+}
+
+/// A lowercase letter directly followed by an uppercase one (`NotebookLM`).
+fn has_inner_case(token: &str) -> bool {
+    let mut prev_lower = false;
+    for c in token.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            return true;
+        }
+        prev_lower = c.is_ascii_lowercase();
+    }
+    false
+}
+
+struct Sets {
+    parent: Vec<usize>,
+}
+
+impl Sets {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.parent[a.max(b)] = a.min(b);
+        }
+    }
+}
+
+/// Group items into stories. The result does not depend on input order:
+/// stories are sorted by key, items by `(first_seen_at, id)`.
+///
+/// Joins are transitive (union-find), so a story can span more than
+/// `window_secs` from end to end.
+pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64) -> Vec<Story> {
+    let mut sets = Sets {
+        parent: (0..items.len()).collect(),
+    };
+
+    // Rules 1 and 2: shared URL, and links to another item's URL.
+    let mut by_url: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        by_url
+            .entry(item.canonical_url.as_str())
+            .or_default()
+            .push(i);
+    }
+    for group in by_url.values() {
+        for &i in &group[1..] {
+            sets.union(group[0], i);
+        }
+    }
+    for (i, item) in items.iter().enumerate() {
+        for link in &item.links {
+            if let Some(group) = by_url.get(link.as_str()) {
+                sets.union(i, group[0]);
+            }
+        }
+    }
+
+    // Rule 3: a shared distinctive term within the window, per term bucket.
+    let item_terms: Vec<BTreeSet<String>> = items
+        .iter()
+        .map(|item| distinctive_terms(&item.title, stop))
+        .collect();
+    let mut buckets: BTreeMap<&str, Vec<(i64, usize)>> = BTreeMap::new();
+    for (i, found) in item_terms.iter().enumerate() {
+        for term in found {
+            buckets
+                .entry(term.as_str())
+                .or_default()
+                .push((items[i].first_seen_at, i));
+        }
+    }
+    for bucket in buckets.values_mut() {
+        bucket.sort_unstable();
+        for (a, &(at, i)) in bucket.iter().enumerate() {
+            for &(other_at, j) in &bucket[a + 1..] {
+                if other_at.saturating_sub(at) > window_secs {
+                    break;
+                }
+                sets.union(i, j);
+            }
+        }
+    }
+
+    let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..items.len() {
+        let root = sets.find(i);
+        members.entry(root).or_default().push(i);
+    }
+
+    let mut stories: Vec<Story> = members
+        .into_values()
+        .map(|mut group| {
+            group.sort_by(|&a, &b| {
+                (items[a].first_seen_at, &items[a].id).cmp(&(items[b].first_seen_at, &items[b].id))
+            });
+            let oldest = group
+                .iter()
+                .min_by(|&&a, &&b| {
+                    (items[a].first_seen_at, items[a].canonical_url.as_str())
+                        .cmp(&(items[b].first_seen_at, items[b].canonical_url.as_str()))
+                })
+                .copied()
+                .expect("a group has members");
+            let digest = Sha256::digest(items[oldest].canonical_url.as_str().as_bytes());
+            let key: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            Story {
+                key,
+                primary_item: group
+                    .iter()
+                    .find(|&&i| items[i].is_primary)
+                    .map(|&i| items[i].id.clone()),
+                terms: group
+                    .iter()
+                    .flat_map(|&i| item_terms[i].iter().cloned())
+                    .collect(),
+                items: group.iter().map(|&i| items[i].id.clone()).collect(),
+            }
+        })
+        .collect();
+    stories.sort_by(|a, b| a.key.cmp(&b.key));
+    stories
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::news::sources;
+
+    const WINDOW: i64 = 72 * 3600;
+
+    fn stop(words: &[&str]) -> BTreeSet<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn real_stop() -> BTreeSet<String> {
+        sources::defaults()
+            .cluster_stop_terms
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect()
+    }
+
+    fn item(id: &str, url: &str, title: &str, at: i64) -> ClusterItem {
+        ClusterItem {
+            id: id.into(),
+            source_id: format!("src-{id}"),
+            lens: Lens::Other,
+            canonical_url: Url::parse(url).unwrap(),
+            title: title.into(),
+            first_seen_at: at,
+            is_primary: false,
+            links: vec![],
+            publisher_host: Url::parse(url).unwrap().host_str().unwrap().into(),
+        }
+    }
+
+    fn ids(stories: &[Story]) -> Vec<Vec<&str>> {
+        stories
+            .iter()
+            .map(|s| s.items.iter().map(String::as_str).collect())
+            .collect()
+    }
+
+    fn terms(title: &str) -> Vec<String> {
+        distinctive_terms(title, &real_stop()).into_iter().collect()
+    }
+
+    #[test]
+    fn same_url_from_two_feeds_is_one_story() {
+        let items = vec![
+            item("a", "https://openai.com/index/x", "Intro", 100),
+            item("b", "https://openai.com/index/x", "Intro again", 200),
+        ];
+        let stories = cluster(&items, &stop(&[]), WINDOW);
+        assert_eq!(ids(&stories), vec![vec!["a", "b"]]);
+    }
+
+    #[test]
+    fn press_linking_to_announcement_joins_it() {
+        let mut press = item("p", "https://news.example/story", "A new model", 500);
+        press.links = vec![Url::parse("https://openai.com/index/x").unwrap()];
+        let items = vec![
+            item("o", "https://openai.com/index/x", "Introducing", 100),
+            press,
+            item("z", "https://other.example/unrelated", "Weather", 100),
+        ];
+        let stories = cluster(&items, &stop(&[]), WINDOW);
+        assert_eq!(stories.len(), 2);
+        assert!(stories.iter().any(|s| s.items == vec!["o", "p"]));
+    }
+
+    #[test]
+    fn japanese_title_joins_by_version_term() {
+        let items = vec![
+            item("jp", "https://jp.example/a", "OpenAI、GPT-5.5を発表", 1000),
+            item("en", "https://openai.com/b", "Introducing GPT-5.5", 2000),
+        ];
+        let stories = cluster(&items, &real_stop(), WINDOW);
+        assert_eq!(stories.len(), 1);
+        assert!(stories[0].terms.contains("gpt-5.5"));
+    }
+
+    #[test]
+    fn company_name_alone_does_not_join() {
+        let items = vec![
+            item("a", "https://x.example/a", "OpenAI hires CFO", 100),
+            item("b", "https://y.example/b", "OpenAI ships GPT-5.5", 200),
+        ];
+        assert_eq!(cluster(&items, &stop(&["openai"]), WINDOW).len(), 2);
+        // The shipped data must hold the same line.
+        assert_eq!(cluster(&items, &real_stop(), WINDOW).len(), 2);
+    }
+
+    #[test]
+    fn terms_older_than_window_do_not_join() {
+        let a = item("a", "https://x.example/a", "GPT-5.5 lands", 0);
+        let b = item("b", "https://y.example/b", "GPT-5.5 review", WINDOW + 1);
+        let c = item("c", "https://z.example/c", "GPT-5.5 review", WINDOW);
+        assert_eq!(cluster(&[a.clone(), b], &stop(&[]), WINDOW).len(), 2);
+        assert_eq!(cluster(&[a, c], &stop(&[]), WINDOW).len(), 1);
+    }
+
+    #[test]
+    fn cluster_is_order_independent() {
+        let mut items = vec![
+            item("a", "https://x.example/a", "GPT-5.5 lands", 100),
+            item("b", "https://y.example/b", "Notes on GPT-5.5", 200),
+            item("c", "https://z.example/c", "DeepSeek V4 out", 300),
+            item("d", "https://w.example/d", "DeepSeek V4 tested", 400),
+            item("e", "https://v.example/e", "nothing here", 500),
+        ];
+        let expected = cluster(&items, &stop(&[]), WINDOW);
+        for rotate in 0..items.len() {
+            items.rotate_left(1);
+            assert_eq!(cluster(&items, &stop(&[]), WINDOW), expected, "{rotate}");
+        }
+        items.reverse();
+        assert_eq!(cluster(&items, &stop(&[]), WINDOW), expected);
+    }
+
+    #[test]
+    fn story_without_primary_has_none() {
+        let mut p = item("p", "https://openai.com/a", "x", 200);
+        p.is_primary = true;
+        let mut q = item("q", "https://openai.com/a", "x", 100);
+        q.is_primary = true;
+        let plain = item("n", "https://news.example/a", "x", 50);
+        let none = cluster(std::slice::from_ref(&plain), &stop(&[]), WINDOW);
+        assert_eq!(none[0].primary_item, None);
+        let mut linked = plain;
+        linked.links = vec![p.canonical_url.clone()];
+        let s = cluster(&[linked, p, q], &stop(&[]), WINDOW);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].primary_item.as_deref(), Some("q"));
+    }
+
+    #[test]
+    fn key_is_stable_when_a_later_item_joins() {
+        let first = item("a", "https://m.example/m", "GPT-5.5 lands", 100);
+        let before = cluster(std::slice::from_ref(&first), &stop(&[]), WINDOW);
+        let later = item("b", "https://a.example/a", "GPT-5.5 again", 200);
+        let after = cluster(&[first, later], &stop(&[]), WINDOW);
+        assert_eq!(after.len(), 1);
+        assert_eq!(before[0].key, after[0].key);
+        assert_eq!(before[0].key.len(), 16);
+    }
+
+    #[test]
+    fn output_is_sorted_and_edge_inputs_are_safe() {
+        assert!(cluster(&[], &stop(&[]), WINDOW).is_empty());
+        let items = vec![
+            item("b", "https://x.example/1", "same", 100),
+            item("a", "https://x.example/1", "same", 100),
+        ];
+        let s = cluster(&items, &stop(&[]), WINDOW);
+        assert_eq!(ids(&s), vec![vec!["a", "b"]]);
+        let many = vec![
+            item("1", "https://x.example/1", "plain words", 1),
+            item("2", "https://x.example/2", "more words", 2),
+        ];
+        let s = cluster(&many, &stop(&[]), WINDOW);
+        assert_eq!(s.len(), 2);
+        assert!(s[0].key < s[1].key);
+        assert!(s[0].terms.is_empty());
+    }
+
+    #[test]
+    fn term_scanning_rules() {
+        assert_eq!(terms("OpenAI、GPT-5.5を発表"), vec!["gpt-5.5"]);
+        assert_eq!(terms("OpenAI released GPT-5."), vec!["gpt-5"]);
+        assert_eq!(terms("Llama 4.1 is out"), vec!["llama 4.1"]);
+        assert_eq!(terms("Llama 4 is out"), vec!["llama 4"]);
+        assert_eq!(terms("Llama 4.1."), vec!["llama 4.1"]);
+        assert_eq!(
+            terms("Gemini 3 and NotebookLM and DeepSeek"),
+            vec!["deepseek", "gemini 3", "notebooklm"]
+        );
+        assert_eq!(terms("新しいモデルを発表"), Vec::<String>::new());
+        assert_eq!(terms("o3 beats Claude"), vec!["o3"]);
+        assert_eq!(terms("GPT 4o rocks"), vec!["gpt 4o"]);
+        assert_eq!(terms("Google shipped Gemini 3pro"), Vec::<String>::new());
+        assert_ne!(terms("GPT-5.5"), terms("GPT-5"));
+    }
+}
