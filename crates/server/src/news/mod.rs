@@ -3,8 +3,10 @@ pub mod cluster;
 pub mod config;
 pub mod feeds;
 pub mod html_text;
+pub mod rank;
 pub mod robots;
 pub mod safe_http;
+pub mod schedule;
 pub mod signals;
 pub mod sources;
 pub mod urls;
@@ -67,6 +69,41 @@ impl Lens {
             "jp_context" => Lens::JpContext,
             "other" => Lens::Other,
             _ => return None,
+        })
+    }
+}
+
+/// Network handles shared by the cutoff run, the Telegram client and the
+/// worker. Bases are overridable so tests reach loopback stubs only.
+#[derive(Clone)]
+pub struct NewsDeps {
+    pub http: safe_http::SafeHttp,
+    pub hn_base: url::Url,
+    pub telegram_base: url::Url,
+}
+
+const DEFAULT_TELEGRAM_BASE: &str = "https://api.telegram.org";
+
+impl NewsDeps {
+    pub fn public() -> Result<Self, safe_http::FetchError> {
+        Ok(Self {
+            http: safe_http::SafeHttp::public()?,
+            hn_base: url::Url::parse(signals::DEFAULT_HN_BASE)
+                .map_err(|_| safe_http::FetchError::Network)?,
+            telegram_base: url::Url::parse(DEFAULT_TELEGRAM_BASE)
+                .map_err(|_| safe_http::FetchError::Network)?,
+        })
+    }
+
+    /// Allows `http` and loopback addresses; for stub servers in tests.
+    pub fn for_testing(
+        hn_base: url::Url,
+        telegram_base: url::Url,
+    ) -> Result<Self, safe_http::FetchError> {
+        Ok(Self {
+            http: safe_http::SafeHttp::for_testing()?,
+            hn_base,
+            telegram_base,
         })
     }
 }
