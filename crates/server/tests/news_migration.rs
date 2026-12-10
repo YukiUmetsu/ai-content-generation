@@ -50,16 +50,16 @@ fn fresh_database_has_news_tables() {
     assert_eq!(id, 1);
 }
 
-#[test]
-fn upgrade_from_21_keeps_existing_evidence_searchable() {
-    let mut conn = db::open_in_memory().unwrap();
+/// A database left at schema `version`, as an older build would leave it.
+fn database_at(version: usize) -> rusqlite::Connection {
+    let conn = db::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE schema_migrations (
         version INTEGER NOT NULL PRIMARY KEY,name TEXT NOT NULL UNIQUE,
         checksum TEXT NOT NULL,applied_at TEXT NOT NULL) STRICT;",
     )
     .unwrap();
-    for migration in db::MIGRATIONS.iter().take(21) {
+    for migration in db::MIGRATIONS.iter().take(version) {
         conn.execute_batch(migration.sql).unwrap();
         conn.execute(
             "INSERT INTO schema_migrations(version,name,checksum,applied_at) VALUES(?1,?2,?3,'2026-12-10')",
@@ -69,6 +69,12 @@ fn upgrade_from_21_keeps_existing_evidence_searchable() {
         conn.pragma_update(None, "user_version", migration.version)
             .unwrap();
     }
+    conn
+}
+
+#[test]
+fn upgrade_from_21_keeps_existing_evidence_searchable() {
+    let mut conn = database_at(21);
     let sha = "a".repeat(64);
     conn.execute(
         "INSERT INTO source_records(id,schema_version,source_kind,canonical_uri,title,rights_status,created_at)
@@ -111,4 +117,25 @@ fn news_run_jst_date_is_unique() {
     insert_run(&conn, "run-1", "2026-12-10").unwrap();
     assert!(insert_run(&conn, "run-2", "2026-12-10").is_err());
     insert_run(&conn, "run-3", "2026-12-11").unwrap();
+}
+
+#[test]
+fn upgrade_from_22_keeps_telegram_row() {
+    let mut conn = database_at(22);
+    conn.execute(
+        "UPDATE news_telegram SET update_offset = 5, chat_id = 4242 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 22);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let row: (i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT update_offset, offset_advanced_at, chat_id FROM news_telegram WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (5, None, Some(4242)));
 }

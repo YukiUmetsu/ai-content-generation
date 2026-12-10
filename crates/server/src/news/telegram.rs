@@ -35,6 +35,9 @@ const SEND_MAX_BYTES: usize = 64 * 1024;
 const POLL_MAX_BYTES: usize = 1024 * 1024;
 /// Added to the long-poll timeout so the HTTP request outlives it.
 const POLL_GRACE_SECONDS: u64 = 10;
+/// After a week with no updates Telegram picks the next `update_id` at
+/// random, possibly below our offset. An offset this old is not sent.
+const STALE_OFFSET_SECONDS: i64 = 6 * 86_400;
 const NOT_FOUND: &str = "この候補は見つかりません。";
 const WEEKDAYS: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
 
@@ -135,11 +138,26 @@ struct Desk {
     code_sha256: Option<String>,
     code_expires_at: Option<i64>,
     offset: i64,
+    offset_advanced_at: Option<i64>,
+}
+
+impl Desk {
+    /// An offset that may sit above a restarted id sequence. Telegram keeps
+    /// an unconfirmed update for at most 24 hours, so after six quiet days
+    /// polling without an offset cannot replay one we applied, and an id
+    /// below the offset is new and must be applied.
+    fn offset_is_stale(&self, now: i64) -> bool {
+        self.offset > 0
+            && self
+                .offset_advanced_at
+                .is_none_or(|at| now.saturating_sub(at) > STALE_OFFSET_SECONDS)
+    }
 }
 
 fn load_desk(conn: &Connection) -> Result<Desk, NewsError> {
     Ok(conn.query_row(
-        "SELECT chat_id, pairing_code_sha256, pairing_expires_at, update_offset
+        "SELECT chat_id, pairing_code_sha256, pairing_expires_at, update_offset,
+                offset_advanced_at
          FROM news_telegram WHERE id = 1",
         [],
         |r| {
@@ -148,6 +166,7 @@ fn load_desk(conn: &Connection) -> Result<Desk, NewsError> {
                 code_sha256: r.get(1)?,
                 code_expires_at: r.get(2)?,
                 offset: r.get(3)?,
+                offset_advanced_at: r.get(4)?,
             })
         },
     )?)
@@ -453,7 +472,8 @@ pub fn queue_problem(conn: &Connection, run_id: &str, text: &str) -> Result<(), 
 
 // ---- applying updates ----
 
-/// Applies one update and advances `update_offset` in the same transaction.
+/// Applies one update and sets `update_offset` and `offset_advanced_at` in
+/// the same transaction. An id below a fresh offset was already applied.
 pub fn apply_update(
     conn: &mut Connection,
     cfg: &NewsConfig,
@@ -462,7 +482,7 @@ pub fn apply_update(
 ) -> Result<UpdateEffect, NewsError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let desk = load_desk(&tx)?;
-    if update.update_id < desk.offset {
+    if update.update_id < desk.offset && !desk.offset_is_stale(now) {
         return Ok(UpdateEffect::Stale);
     }
     let effect = if let Some(message) = &update.message {
@@ -473,8 +493,8 @@ pub fn apply_update(
         UpdateEffect::Ignored
     };
     tx.execute(
-        "UPDATE news_telegram SET update_offset = ?1 WHERE id = 1",
-        [update.update_id.saturating_add(1)],
+        "UPDATE news_telegram SET update_offset = ?1, offset_advanced_at = ?2 WHERE id = 1",
+        [update.update_id.saturating_add(1), now],
     )?;
     tx.commit()?;
     Ok(effect)
@@ -747,9 +767,10 @@ pub async fn send_pending(
     Ok(sent)
 }
 
-/// One long poll: fetches updates from the stored offset and applies each
-/// in its own transaction. Button presses are answered afterwards; a failed
-/// answer leaves the pick in place. Returns how many updates were applied.
+/// One long poll: fetches updates from the stored offset (none when it is
+/// stale) and applies each in its own transaction. Button presses are
+/// answered afterwards; a failed answer leaves the pick in place. Returns how
+/// many updates were applied.
 pub async fn poll_updates(
     deps: &NewsDeps,
     token: &str,
@@ -757,13 +778,15 @@ pub async fn poll_updates(
     cfg: &NewsConfig,
     timeout_secs: u64,
 ) -> Result<usize, NewsError> {
-    let offset = load_desk(&conn_factory()?)?.offset;
+    let desk = load_desk(&conn_factory()?)?;
     let url = bot_url(&deps.telegram_base, token, "getUpdates")?;
-    let body = json!({
-        "offset": offset,
+    let mut body = json!({
         "timeout": timeout_secs,
         "allowed_updates": ["message", "callback_query"],
     });
+    if !desk.offset_is_stale(chrono::Utc::now().timestamp()) {
+        body["offset"] = json!(desk.offset);
+    }
     let timeout = Duration::from_secs(timeout_secs.saturating_add(POLL_GRACE_SECONDS));
     let result = call(deps, &url, token, &body, POLL_MAX_BYTES, timeout).await?;
     let Value::Array(updates) = result else {
@@ -1535,6 +1558,83 @@ mod tests {
             assert!(!text.contains(TOKEN) && !text.contains("SECRET"), "{text}");
         }
         assert_eq!(desk(&db.open()).2, 0, "the offset does not move");
+    }
+
+    const DAY: i64 = 86_400;
+
+    /// The `getUpdates` body sent with offset 1000 last advanced `ago` seconds back.
+    async fn poll_body(ago: i64) -> Value {
+        let db = TempDb::new(date());
+        let advanced = chrono::Utc::now().timestamp() - ago;
+        db.open()
+            .execute(
+                "UPDATE news_telegram SET update_offset = 1000, offset_advanced_at = ?1",
+                [advanced],
+            )
+            .unwrap();
+        let (base, seen) = stub(|_, _| (200, r#"{"ok":true,"result":[]}"#.into())).await;
+        poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap();
+        calls(&seen, "getUpdates").remove(0)
+    }
+
+    #[tokio::test]
+    async fn stale_offset_polls_without_offset() {
+        let body = poll_body(6 * DAY + 60).await;
+        assert!(body.get("offset").is_none(), "{body}");
+        assert_eq!(
+            body["allowed_updates"],
+            json!(["message", "callback_query"])
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_offset_polls_with_offset() {
+        let body = poll_body(DAY).await;
+        assert_eq!(body["offset"], 1000, "{body}");
+    }
+
+    #[tokio::test]
+    async fn lower_update_id_after_stale_poll_is_applied() {
+        // Far in the future so the real clock is before the pick deadline.
+        let db = TempDb::new(NaiveDate::from_ymd_opt(2099, 1, 1).unwrap());
+        let now = chrono::Utc::now().timestamp();
+        db.open()
+            .execute(
+                "UPDATE news_telegram SET chat_id = ?1, update_offset = 1000,
+                    offset_advanced_at = ?2",
+                [OWNER, now - 8 * DAY],
+            )
+            .unwrap();
+        let reply = json!({"ok": true, "result": [{"update_id": 37, "callback_query": {
+            "id": "cb-37", "data": format!("p:{RUN}:2"),
+            "message": {"message_id": 1, "chat": {"id": OWNER, "type": "private"}}}}]})
+        .to_string();
+        let (base, seen) = stub(move |path, _| {
+            if path.ends_with("/getUpdates") {
+                (200, reply.clone())
+            } else {
+                (200, r#"{"ok":true,"result":true}"#.into())
+            }
+        })
+        .await;
+        let applied = poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0)
+            .await
+            .unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(pick(&db.open()), Some((2, "creator".into())));
+        let (offset, advanced): (i64, i64) = db
+            .open()
+            .query_row(
+                "SELECT update_offset, offset_advanced_at FROM news_telegram",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(offset, 38);
+        assert!(advanced >= now, "advanced with the effect");
+        assert_eq!(calls(&seen, "answerCallbackQuery").len(), 1);
     }
 
     #[tokio::test]
