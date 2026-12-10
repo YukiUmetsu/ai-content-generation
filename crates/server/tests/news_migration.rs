@@ -161,3 +161,39 @@ fn upgrade_from_23_defaults_source_roles() {
         .unwrap();
     assert_eq!(roles, (1, 0));
 }
+
+#[test]
+fn upgrade_from_24_keeps_queued_messages_due_now() {
+    let mut conn = database_at(24);
+    insert_run(&conn, "run-1", "2026-12-10").unwrap();
+    conn.execute(
+        "INSERT INTO news_telegram_messages(run_id, kind, body, attempts, last_error)
+         VALUES ('run-1', 'top3', '{}', 1, 'network')",
+        [],
+    )
+    .unwrap();
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 24);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let row: (String, i64, Option<i64>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT state, attempts, next_attempt_at, last_error_kind, last_error
+             FROM news_telegram_messages WHERE run_id = 'run-1'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        ("pending".into(), 1, None, None, Some("network".into())),
+        "a queued message stays due at once"
+    );
+}
