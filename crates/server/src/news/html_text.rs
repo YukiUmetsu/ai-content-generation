@@ -28,18 +28,18 @@ pub fn parse_fragment_text(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn collect_text(node: &Handle, out: &mut String) {
-    match &node.data {
-        NodeData::Text { contents } => {
-            out.push_str(&contents.borrow());
-            // Adjacent blocks must not run their words together.
-            out.push(' ');
-        }
-        NodeData::Element { name, .. } if matches!(&*name.local, "script" | "style") => {}
-        _ => {
-            for child in children(node) {
-                collect_text(&child, out);
+fn collect_text(root: &Handle, out: &mut String) {
+    // An explicit stack: hostile input can nest thousands of elements deep.
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        match &node.data {
+            NodeData::Text { contents } => {
+                out.push_str(&contents.borrow());
+                // Adjacent blocks must not run their words together.
+                out.push(' ');
             }
+            NodeData::Element { name, .. } if matches!(&*name.local, "script" | "style") => {}
+            _ => stack.extend(children(&node).into_iter().rev()),
         }
     }
 }
@@ -70,6 +70,17 @@ mod tests {
             parse_fragment_text("<p>生成AIの\n新モデル&nbsp;&nbsp;が\r\n発表</p>\n\n<p>続報</p>"),
             "生成AIの 新モデル が 発表 続報"
         );
+    }
+
+    #[test]
+    fn deeply_nested_input_is_walked_and_dropped_without_overflowing_the_stack() {
+        // Deep enough to overflow a recursive walk on a 2 MB test thread, yet
+        // small enough that html5ever (quadratic in depth) stays fast.
+        let html = format!("{}deep", "<div>".repeat(8_000));
+        let started = std::time::Instant::now();
+        assert_eq!(parse_fragment_text(&html), "deep");
+        drop(parse_document(&html));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

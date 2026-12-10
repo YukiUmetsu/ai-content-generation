@@ -33,7 +33,13 @@ pub struct PollOutcome {
 /// Feed text is untrusted: drop markup, keep the visible text verbatim, collapse
 /// whitespace and cap the length. Nothing in it is ever interpreted.
 fn plain_text(raw: &str, max_chars: usize) -> String {
-    parse_fragment_text(raw).chars().take(max_chars).collect()
+    // Parsing cost grows with nesting depth, so bound the input first. Tags
+    // use up part of it, hence a few times the output cap.
+    let bounded: String = raw.chars().take(max_chars * 4).collect();
+    parse_fragment_text(&bounded)
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<ParsedEntry>, NewsError> {
@@ -373,6 +379,22 @@ mod tests {
             rows,
             vec![("https://example.com/a".into(), "First title".into(), 10)]
         );
+    }
+
+    #[test]
+    fn hostile_nesting_in_a_summary_is_bounded_before_parsing() {
+        let started = std::time::Instant::now();
+        let hostile = format!("{}tail", "<div>".repeat(400_000));
+        let entry = ParsedEntry {
+            guid: "g".into(),
+            link: "https://example.com/a".into(),
+            title: hostile.clone(),
+            summary: hostile,
+            published_at: None,
+        };
+        let mut conn = conn_with_source("https://example.com/feed");
+        store_entries(&mut conn, "s1", "en", true, &[entry], &[], 1).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
