@@ -1,5 +1,6 @@
 pub mod config;
 pub mod feeds;
+pub mod html_text;
 pub mod safe_http;
 pub mod sources;
 pub mod urls;

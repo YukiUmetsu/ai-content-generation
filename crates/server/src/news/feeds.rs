@@ -1,10 +1,10 @@
 //! Feed polling and the item store.
 
 use rusqlite::{Connection, params};
-use scraper::{Html, Node};
 use url::Url;
 
 use super::NewsError;
+use super::html_text::parse_fragment_text;
 use super::safe_http::{FetchRequest, Fetched, SafeHttp};
 use super::sources::{self, DueSource};
 use super::urls::{canonical_url, is_primary_domain};
@@ -33,22 +33,7 @@ pub struct PollOutcome {
 /// Feed text is untrusted: drop markup, keep the visible text verbatim, collapse
 /// whitespace and cap the length. Nothing in it is ever interpreted.
 fn plain_text(raw: &str, max_chars: usize) -> String {
-    let fragment = Html::parse_fragment(raw);
-    let mut text = String::new();
-    for node in fragment.tree.nodes() {
-        let Node::Text(t) = node.value() else {
-            continue;
-        };
-        let hidden = node.ancestors().any(
-            |a| matches!(a.value(), Node::Element(e) if matches!(e.name(), "script" | "style")),
-        );
-        if !hidden {
-            text.push_str(t);
-            text.push(' ');
-        }
-    }
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(max_chars).collect()
+    parse_fragment_text(raw).chars().take(max_chars).collect()
 }
 
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<ParsedEntry>, NewsError> {

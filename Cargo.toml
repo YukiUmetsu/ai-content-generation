@@ -24,7 +24,8 @@ url = "2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 chrono-tz = "0.10"
 feed-rs = "2"
-scraper = "0.29"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
 
 # Keep local Rust build artifacts small on developer machines. Enable debug info
 # temporarily via CARGO_PROFILE_DEV_DEBUG=1 when a debugger is needed.

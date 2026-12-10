@@ -18,7 +18,8 @@ url.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 feed-rs.workspace = true
-scraper.workspace = true
+html5ever.workspace = true
+markup5ever_rcdom.workspace = true
 getrandom = "0.2"
 gtrend-rs = "2.0.1"
 
