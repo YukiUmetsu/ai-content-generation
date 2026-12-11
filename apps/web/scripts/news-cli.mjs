@@ -44,6 +44,40 @@ function jstTime(epoch) {
   return new Date(epoch * 1000).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) + " JST";
 }
 
+// Why the desk cannot read the bot's updates, by the server's fixed outcome.
+const POLL_OUTCOMES = {
+  ok: ["正常", "ok"],
+  off: ["オフ", "off"],
+  "no-token": ["ボットトークンがありません（設定で保存してください）", "no bot token (save it in Settings)"],
+  "bad-token": ["ボットトークンの形式が違います（設定で保存し直してください）", "the bot token is malformed (save it again in Settings)"],
+  "token-unreadable": ["キーチェーンからボットトークンを読めません", "cannot read the bot token from Keychain"],
+  unauthorized: ["Telegram がボットトークンを受け付けません（401）。BotFather で確認してください", "Telegram rejects the bot token (401); check it with BotFather"],
+  conflict: ["別のプログラムがこのボットを読んでいます（409）", "another program is reading this bot's updates (409)"],
+};
+
+function pollLine(poll) {
+  const outcome = clean(poll.outcome);
+  const [ja, en] = POLL_OUTCOMES[outcome] ?? ["エラー", `error: ${outcome}`];
+  const at = jstTime(poll.at);
+  return `Telegram 受信 / Telegram polling: ${at} ${ja} / ${en}`;
+}
+
+function tickLines(tick) {
+  if (!tick) return ["前回の処理: まだなし / Last tick: none yet"];
+  const at = jstTime(tick.at);
+  const n = (value) => (Number.isFinite(value) ? value : 0);
+  const lines = [
+    `前回の処理 / Last tick: ${at} 取得 ${n(tick.polled)}件（失敗 ${n(tick.pollFailures)}件） 新着 ${n(tick.newItems)}件 保存 ${n(tick.captured)}件 送信 ${n(tick.sent)}件`
+      + ` / polled ${n(tick.polled)} (${n(tick.pollFailures)} failed), new ${n(tick.newItems)}, saved ${n(tick.captured)}, sent ${n(tick.sent)}`,
+  ];
+  if (tick.cutoff) lines.push(`  締め: ${clean(tick.cutoff)} / Cutoff: ${clean(tick.cutoff)}`);
+  if (n(tick.deadlinePicks) > 0) lines.push("  締め切りで #1 を選びました / Picked #1 at the deadline");
+  if (tick.telegram) lines.push(`  Telegram 未送信の理由 / Not sent because: ${clean(tick.telegram)}`);
+  const failed = Array.isArray(tick.failedSteps) ? tick.failedSteps.map(clean) : [];
+  if (failed.length > 0) lines.push(`  失敗した処理 / Failed steps: ${failed.join(", ")}`);
+  return lines;
+}
+
 export function formatStatus(status) {
   const lines = [];
   if (status.enabled) {
@@ -73,6 +107,8 @@ export function formatStatus(status) {
   for (const message of Array.isArray(status.telegramFailing) ? status.telegramFailing : []) {
     lines.push(`Telegram 送信失敗: ${clean(message.jstDate)} ${clean(message.kind)} — ${clean(message.lastError)} / Telegram send failed: ${clean(message.jstDate)} ${clean(message.kind)} — ${clean(message.lastError)}`);
   }
+  if (status.telegramPoll) lines.push(pollLine(status.telegramPoll));
+  lines.push(...tickLines(status.lastTick));
   return lines;
 }
 

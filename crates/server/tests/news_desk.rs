@@ -654,6 +654,7 @@ async fn status_and_preview_endpoints() {
     assert_eq!(body["sourcesFailing"], json!([]));
     assert_eq!(body["lastRun"], Value::Null);
     assert_eq!(body["lastTick"], Value::Null);
+    assert_eq!(body["telegramPoll"], Value::Null);
     assert_eq!(body["telegramFailing"], json!([]));
     assert_eq!(body["configError"], Value::Null);
     let next = &body["nextCutoff"];
@@ -677,8 +678,15 @@ async fn status_and_preview_endpoints() {
     let report = desk.tick(at).await;
     assert_eq!((report.polled, report.cutoff), (3, None), "{report:?}");
 
+    let poll_at = || at;
+    let step = worker::poll_telegram_once(&desk.state, &desk.deps, 0, &poll_at)
+        .await
+        .unwrap();
+    assert_eq!(step, PollStep::Polled(0));
+
     let (status, body) = call(&app, Method::GET, "/api/news/status", false).await;
     let after = chrono::Utc::now().timestamp();
+    assert_eq!(body["telegramPoll"], json!({"at": at, "outcome": "ok"}));
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["sourcesTotal"], 3);
     let today = if jst_date(at) == jst_date(after) {

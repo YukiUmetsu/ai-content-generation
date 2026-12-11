@@ -69,9 +69,16 @@ export async function loadProviderConnections(): Promise<ProviderConnection[]> {
   return providers;
 }
 
+/** The shape of a Telegram Bot API token, as the server checks it. */
+const TELEGRAM_TOKEN = /^[0-9]+:[A-Za-z0-9_-]{30,}$/;
+
 export async function saveProviderKey(provider: ProviderConnection["id"], key: string): Promise<ProviderConnection> {
   if (key.trim() !== key || key.length < 8 || key.length > 512 || /[\r\n\0]/.test(key)) {
     throw Error("Enter a valid API key (8–512 characters, no surrounding spaces).");
+  }
+  // The server refuses any other shape too; checking here gives a clear message.
+  if (provider === "telegram" && !TELEGRAM_TOKEN.test(key)) {
+    throw Error("Enter the Telegram bot token as BotFather gives it: digits, a colon, then at least 30 letters, digits, _ or -.");
   }
   const token = await sessionToken();
   const result = parseConnection(await request(`/providers/${provider}/key`, "PUT", key, token));

@@ -116,6 +116,42 @@ test("status prints Japanese and English lines", () => {
   assert.match(off, /enabled: true/);
 });
 
+test("status prints the last tick and why Telegram cannot be read", () => {
+  const base = { enabled: true, paired: false, sourcesTotal: 3, sourcesFailing: [], itemsToday: 0,
+    lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [] };
+  const text = formatStatus({
+    ...base,
+    lastTick: { at: 1_796_929_500, enabled: true, busy: false, polled: 8, pollFailures: 2, newItems: 5,
+      captured: 3, cutoff: "ranked", deadlinePicks: 0, sent: 1, telegram: "unpaired",
+      failedSteps: ["capture:database\u001b[2J"] },
+    telegramPoll: { at: 1_796_929_560, outcome: "bad-token" },
+  }).join("\n");
+  assert.match(text, /前回の処理 \/ Last tick: 12\/11 04:05 JST/);
+  assert.match(text, /取得 8件（失敗 2件）/);
+  assert.match(text, /polled 8 \(2 failed\)/);
+  assert.match(text, /新着 5件/);
+  assert.match(text, /締め: ranked/);
+  assert.match(text, /失敗した処理 \/ Failed steps: capture:database \[2J/);
+  assert.doesNotMatch(text, /\u001b/);
+  assert.match(text, /Telegram 受信 \/ Telegram polling: 12\/11 04:06 JST/);
+  assert.match(text, /ボットトークンの形式が違います/);
+  assert.match(text, /the bot token is malformed/);
+  for (const [outcome, ja, en] of [
+    ["ok", "正常", "ok"],
+    ["no-token", "ボットトークンがありません", "no bot token"],
+    ["unauthorized", "受け付けません", "rejects the bot token"],
+    ["conflict", "別のプログラム", "another program"],
+    ["network", "エラー", "error: network"],
+  ]) {
+    const line = formatStatus({ ...base, lastTick: null, telegramPoll: { at: 1_796_929_560, outcome } })
+      .find(l => l.startsWith("Telegram 受信"));
+    assert.ok(line?.includes(ja) && line.includes(en), `${outcome}: ${line}`);
+  }
+  const none = formatStatus({ ...base, lastTick: null, telegramPoll: null }).join("\n");
+  assert.match(none, /前回の処理: まだなし \/ Last tick: none yet/);
+  assert.doesNotMatch(none, /Telegram 受信/);
+});
+
 test("preview lists the stories that would be sent", () => {
   const text = formatPreview({
     topN: 3,

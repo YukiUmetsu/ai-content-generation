@@ -84,7 +84,7 @@ An `add` entry with the id of a default **replaces that whole source**. It does 
 2. Give the bot a name. Then give it a username that ends in `bot`.
 3. BotFather replies with a **token** like `123456789:AA...`. Anyone who has it can control the bot, so keep it secret.
 
-The desk accepts only a token shaped like that: digits, a colon, then at least 30 letters, digits, `_` or `-`. A token of another shape is not used, and the status shows `bad-token`.
+The desk accepts only a token shaped like that: digits, a colon, then at least 30 letters, digits, `_` or `-`. Settings refuses to save a token of another shape. A token of another shape in `CONTENTGEN_TELEGRAM_BOT_TOKEN` is not used: `pnpm news status` shows `bad-token` on its **Telegram polling** line, even before you pair.
 
 ## 3. Save the token
 
@@ -118,7 +118,9 @@ Two more commands:
   - today's item count;
   - the last run;
   - the next cutoff;
-  - any message that could not be sent.
+  - any message that could not be sent;
+  - the last Telegram poll: ok, or why the bot cannot be read (`no-token`, `bad-token`, `token-unreadable`, `unauthorized` for a token Telegram rejects, `conflict` when another program reads the bot, or a network error);
+  - what the last minute's tick did, and any step that failed.
 - `pnpm news preview` shows what a cutoff now would rank. It uses only stored data: it sends nothing and asks nothing of Hacker News.
 
 The commands call `http://127.0.0.1:8787`. You can set `CONTENTGEN_API` to another loopback address, but the commands refuse any address that is not loopback.

@@ -54,6 +54,7 @@ pub struct NewsRuntime {
     tick_gate: Semaphore,
     robots: tokio::sync::Mutex<RobotsCache>,
     last_tick: Mutex<Option<TickReport>>,
+    telegram_poll: Mutex<Option<TelegramPoll>>,
     token: tokio::sync::Mutex<Option<CachedToken>>,
     token_forgotten: AtomicBool,
 }
@@ -73,6 +74,7 @@ impl NewsRuntime {
             tick_gate: Semaphore::new(1),
             robots: tokio::sync::Mutex::new(RobotsCache::new()),
             last_tick: Mutex::new(None),
+            telegram_poll: Mutex::new(None),
             token: tokio::sync::Mutex::new(None),
             token_forgotten: AtomicBool::new(false),
         }
@@ -120,6 +122,17 @@ impl NewsRuntime {
         value
     }
 
+    /// The last Telegram long-poll step, for the status API.
+    pub fn telegram_poll(&self) -> Option<TelegramPoll> {
+        self.telegram_poll.lock().ok().and_then(|p| *p)
+    }
+
+    fn record_poll(&self, poll: TelegramPoll) {
+        if let Ok(mut last) = self.telegram_poll.lock() {
+            *last = Some(poll);
+        }
+    }
+
     /// Makes the next `telegram_token` read the credential store again: the
     /// token was saved or deleted in Settings, or Telegram refused it.
     pub fn forget_token(&self) {
@@ -143,6 +156,17 @@ impl CachedToken {
         };
         now.saturating_sub(self.read_at) < keep
     }
+}
+
+/// The last Telegram long-poll step. Shown by `GET /api/news/status` as
+/// `telegramPoll`, so a setup problem shows before any message is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramPoll {
+    pub at: i64,
+    /// `ok`, `off`, `no-token`, `bad-token`, `token-unreadable`,
+    /// `unauthorized`, `conflict` or another failure kind such as `network`.
+    pub outcome: &'static str,
 }
 
 /// What one tick did. Shown by `GET /api/news/status` as `lastTick`.
@@ -422,13 +446,38 @@ pub enum PollStep {
     Disabled,
     NoToken,
     BadToken,
+    /// The credential store refused or failed the read.
+    TokenUnreadable,
     /// Polled; this many updates were applied.
     Polled(usize),
 }
 
 /// One Telegram long poll, unless the desk is off or has no usable token.
 /// Updates are applied at `clock()`.
+/// The outcome is kept for `GET /api/news/status` as `telegramPoll`.
 pub async fn poll_telegram_once(
+    state: &AppState,
+    deps: &NewsDeps,
+    timeout_secs: u64,
+    clock: &impl Fn() -> i64,
+) -> Result<PollStep, NewsError> {
+    let result = poll_step(state, deps, timeout_secs, clock).await;
+    let outcome = match &result {
+        Ok(PollStep::Polled(_)) => "ok",
+        Ok(PollStep::Disabled) => "off",
+        Ok(PollStep::NoToken) => "no-token",
+        Ok(PollStep::BadToken) => "bad-token",
+        Ok(PollStep::TokenUnreadable) => "token-unreadable",
+        Err(err) => err.kind(),
+    };
+    state.news().record_poll(TelegramPoll {
+        at: clock(),
+        outcome,
+    });
+    result
+}
+
+async fn poll_step(
     state: &AppState,
     deps: &NewsDeps,
     timeout_secs: u64,
@@ -444,7 +493,8 @@ pub async fn poll_telegram_once(
         .await;
     match token_problem(&token) {
         Some("bad-token") => return Ok(PollStep::BadToken),
-        Some(_) => return Ok(PollStep::NoToken),
+        Some("no-token") => return Ok(PollStep::NoToken),
+        Some(_) => return Ok(PollStep::TokenUnreadable),
         None => {}
     }
     let token = token.unwrap_or_default();
@@ -539,6 +589,9 @@ async fn poll_loop(state: &AppState, deps: &NewsDeps) {
                 log.note(match idle {
                     PollStep::NoToken => Some("news_telegram_idle reason=no-token".to_string()),
                     PollStep::BadToken => Some("news_telegram_idle reason=bad-token".to_string()),
+                    PollStep::TokenUnreadable => {
+                        Some("news_telegram_idle reason=token-unreadable".to_string())
+                    }
                     _ => None,
                 });
                 tokio::time::sleep(IDLE_SLEEP).await;
@@ -786,6 +839,53 @@ mod tests {
         assert_eq!(reads(&store), 1);
         let _ = poll_telegram_once(&state, &deps, 0, &clock).await;
         assert_eq!(reads(&store), 2, "a 401 forgets the cached token");
+    }
+
+    #[tokio::test]
+    async fn each_poll_outcome_is_recorded_for_the_status() {
+        let clock = || 1_000;
+        let outcome = |state: &AppState| state.news().telegram_poll().map(|p| (p.at, p.outcome));
+        // Unpaired with no token, then with a malformed one: no request, but
+        // the reason is kept.
+        let dir = tempfile::tempdir().unwrap();
+        let (_, credentials) = counting(None);
+        let state = enabled_state(dir.path(), credentials.clone());
+        let dead = url::Url::parse("http://127.0.0.1:1/").unwrap();
+        let deps = NewsDeps::for_testing(dead.clone(), dead).unwrap();
+        assert_eq!(outcome(&state), None);
+        poll_telegram_once(&state, &deps, 0, &clock).await.unwrap();
+        assert_eq!(outcome(&state), Some((1_000, "no-token")));
+        credentials
+            .put_key(ProviderId::Telegram, "123456:short")
+            .unwrap();
+        state.news().forget_token();
+        poll_telegram_once(&state, &deps, 0, &clock).await.unwrap();
+        assert_eq!(outcome(&state), Some((1_000, "bad-token")));
+        credentials
+            .put_key(ProviderId::Telegram, GOOD_TOKEN)
+            .unwrap();
+        state.news().forget_token();
+        assert!(poll_telegram_once(&state, &deps, 0, &clock).await.is_err());
+        assert_eq!(outcome(&state), Some((1_000, "network")));
+
+        for (status, body, expected) in [
+            (
+                401,
+                r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
+                "unauthorized",
+            ),
+            (
+                409,
+                r#"{"ok":false,"error_code":409,"description":"Conflict"}"#,
+                "conflict",
+            ),
+            (200, r#"{"ok":true,"result":[]}"#, "ok"),
+        ] {
+            let base = bot_stub(status, body).await;
+            let deps = NewsDeps::for_testing(base.clone(), base).unwrap();
+            let _ = poll_telegram_once(&state, &deps, 0, &|| 2_000).await;
+            assert_eq!(outcome(&state), Some((2_000, expected)));
+        }
     }
 
     #[test]

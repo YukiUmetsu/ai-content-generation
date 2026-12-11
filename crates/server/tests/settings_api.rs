@@ -186,7 +186,7 @@ async fn settings_lists_three_providers() {
         .collect();
     assert_eq!(ids, ["youtube", "fish", "telegram"]);
     assert_eq!(listed["providers"][2]["source"], "missing");
-    let token_value = "123456:telegram-bot-secret";
+    let token_value = "123456:telegram-bot-secret-ABCDEFGHIJKLMNOP";
     let token = session(&router).await;
     let (code, saved, _) = request(
         &router,
@@ -421,4 +421,30 @@ async fn saving_or_deleting_the_telegram_token_makes_the_desk_read_it_again() {
         Err(CredentialError::Missing),
         "read again at once after a delete"
     );
+}
+
+#[tokio::test]
+async fn a_malformed_telegram_token_is_refused_with_a_clear_message() {
+    let (router, store) = setup();
+    for bad in [
+        "123456:too-short",
+        "https://api.telegram.org/bot123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd",
+        "abc:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd_-",
+        "123456 ABCDEFGHIJKLMNOPQRSTUVWXYZabcd_-",
+    ] {
+        let (code, body, _) = request(
+            &router,
+            Method::PUT,
+            "/api/settings/providers/telegram/key",
+            Some(json!({"key": bad})),
+            Some("http://127.0.0.1:5173"),
+            Some(&session(&router).await),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("Telegram bot token"), "{body}");
+        assert!(!body.to_string().contains("ABCDEFGHIJ"), "{body}");
+    }
+    assert!(!store.0.lock().unwrap().contains_key(&ProviderId::Telegram));
 }

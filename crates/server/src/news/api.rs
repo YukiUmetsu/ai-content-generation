@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::config::NewsConfig;
 use super::schedule::{creator_local, cutoff_at, jst_date};
-use super::worker::TickReport;
+use super::worker::{TelegramPoll, TickReport};
 use super::{NewsError, rank, sources, telegram};
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -119,6 +119,8 @@ struct Status {
     /// Messages that used up their attempts, newest first.
     telegram_failing: Vec<FailingMessage>,
     last_tick: Option<TickReport>,
+    /// The last Telegram long poll: `ok`, or why it could not read updates.
+    telegram_poll: Option<TelegramPoll>,
 }
 
 /// Fixed text for a stored failure kind. Telegram's own description stays in
@@ -235,6 +237,7 @@ async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError>
         Err(err) => (NewsConfig::disabled_default(), Some(err.to_string())),
     };
     let last_tick = state.news().last_tick();
+    let telegram_poll = state.news().telegram_poll();
     let stored = with_db(state, move |conn| {
         read_status(conn, at).map_err(|_| unavailable())
     })
@@ -250,6 +253,7 @@ async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError>
         next_cutoff: next_cutoff(&cfg, at),
         telegram_failing: stored.telegram_failing,
         last_tick,
+        telegram_poll,
     }))
 }
 

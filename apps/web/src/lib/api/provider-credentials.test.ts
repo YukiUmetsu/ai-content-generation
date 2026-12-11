@@ -92,6 +92,20 @@ describe("local provider credentials API", () => {
     expect(localStorage.length).toBe(0);
   });
 
+  it("refuses a malformed Telegram bot token before any request, with a clear message", async () => {
+    const call = vi.fn(async () => jsonResponse({ token: "test-token" }));
+    globalThis.fetch = call;
+    for (const bad of ["123456:too-short-secret", "bot123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd", "123456 ABCDEFGHIJKLMNOPQRSTUVWXYZabcd"]) {
+      await expect(saveProviderKey("telegram", bad)).rejects.toThrow("Telegram bot token");
+    }
+    expect(call).not.toHaveBeenCalled();
+    globalThis.fetch = vi.fn(async (path: RequestInfo | URL) => String(path).endsWith("/session")
+      ? jsonResponse({ token: "test-token" })
+      : jsonResponse({ id: "telegram", configured: true, source: "keychain" }));
+    await expect(saveProviderKey("telegram", "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd_-"))
+      .resolves.toEqual({ id: "telegram", configured: true, source: "keychain" });
+  });
+
   it("rejects unexpected status, missing session and secret-shaped provider errors", async () => {
     globalThis.fetch = vi.fn(async () => jsonResponse({ providers: [{ id: "youtube", configured: true, source: "insecure-local-storage" }] }));
     await expect(loadProviderConnections()).rejects.toThrow("Invalid provider connection");

@@ -278,6 +278,15 @@ async fn save_key(
             message: "Invalid provider API key format".into(),
         });
     }
+    // The desk never uses a token of another shape, so refuse it here
+    // instead of failing silently later.
+    if provider == ProviderId::Telegram && !crate::news::telegram::token_is_valid(key) {
+        return Err(ApiError::InvalidDocument {
+            message: "Invalid Telegram bot token: expected the token BotFather gives, \
+                      digits, a colon, then at least 30 letters, digits, _ or -"
+                .into(),
+        });
+    }
     state
         .credentials()
         .put_key(provider, key)
