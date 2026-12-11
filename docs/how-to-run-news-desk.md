@@ -12,7 +12,7 @@ It runs inside the ContentGen server (`cargo run -p contentgen-server`). It does
    - **A:** an official source and either 2 US outlets or 10 Hacker News points an hour.
    - **B:** an official source.
    - **C:** press only.
-4. Picks #1 at 06:00 JST if you have not picked.
+4. Picks #1 at 06:00 JST if you have not picked. A run made at 06:00 JST or later (a late start) gives you 2 hours from the run instead; the message shows that deadline.
 5. Sends queued Telegram messages.
 
 If the server starts more than 15 minutes after the cutoff but within 8 hours, the run is late: it polls the due feeds first and ranks everything seen up to its start, and the message says so (「サーバー停止のため 14:10 CST に遅れて集計」). If it starts more than 8 hours after the cutoff (after 12:00 JST), the day is recorded as missed. You get a message saying so.

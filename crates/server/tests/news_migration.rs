@@ -197,3 +197,28 @@ fn upgrade_from_24_keeps_queued_messages_due_now() {
         "a queued message stays due at once"
     );
 }
+
+#[test]
+fn upgrade_from_25_reads_old_runs_with_the_configured_deadline() {
+    let mut conn = database_at(25);
+    insert_run(&conn, "run-1", "2026-12-10").unwrap();
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 25);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let deadline: Option<i64> = conn
+        .query_row(
+            "SELECT pick_deadline_at FROM news_daily_runs WHERE id = 'run-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        deadline, None,
+        "NULL: the configured deadline on the run's date"
+    );
+    conn.execute(
+        "UPDATE news_daily_runs SET pick_deadline_at = 7200 WHERE id = 'run-1'",
+        [],
+    )
+    .unwrap();
+}

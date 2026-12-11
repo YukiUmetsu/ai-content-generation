@@ -18,7 +18,7 @@ use url::Url;
 
 use super::config::NewsConfig;
 use super::rank::{RankedDoc, RunId};
-use super::schedule::{creator_local, creator_time, cutoff_at, deadline_due, ran_late};
+use super::schedule::{creator_local, creator_time, cutoff_at, ran_late};
 use super::{NewsDeps, NewsError};
 
 /// Schema of `news_telegram_messages.body`.
@@ -353,7 +353,13 @@ fn shown(doc: &RankedDoc) -> usize {
 }
 
 /// The daily top-N message with one row of pick buttons.
-pub fn compose_top3(run_id: &RunId, doc: &RankedDoc, cfg: &NewsConfig) -> OutgoingMessage {
+/// `deadline` is the run's own pick deadline.
+pub fn compose_top3(
+    run_id: &RunId,
+    doc: &RankedDoc,
+    cfg: &NewsConfig,
+    deadline: i64,
+) -> OutgoingMessage {
     let date = run_date(doc);
     let tz = cfg.creator_time_zone;
     let stories = &doc.stories[..shown(doc)];
@@ -413,7 +419,6 @@ pub fn compose_top3(run_id: &RunId, doc: &RankedDoc, cfg: &NewsConfig) -> Outgoi
         ]);
     }
     if !stories.is_empty() {
-        let deadline = cutoff_at(date, cfg.pick_deadline_jst);
         lines.push(String::new());
         lines.push(format!(
             "深掘りの締め切り: {}（{} JST）。選ばなければ #1。",
@@ -483,26 +488,37 @@ fn pick_confirm(doc: &RankedDoc, position: u8, by_deadline: bool) -> OutgoingMes
 // ---- the queue ----
 
 struct StoredRun {
-    date: NaiveDate,
     doc: RankedDoc,
+    /// The run's pick deadline, epoch seconds.
+    deadline: i64,
 }
 
-/// A ranked run with a readable document, else `None`.
-fn load_ranked(conn: &Connection, run_id: &str) -> Result<Option<StoredRun>, NewsError> {
-    let json: Option<String> = conn
+/// A ranked run with a readable document, else `None`. A run stored before
+/// runs kept their own deadline uses the configured one on its date.
+fn load_ranked(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    run_id: &str,
+) -> Result<Option<StoredRun>, NewsError> {
+    let row: Option<(String, Option<i64>)> = conn
         .query_row(
-            "SELECT ranked_json FROM news_daily_runs WHERE id = ?1 AND state = 'ranked'",
+            "SELECT ranked_json, pick_deadline_at FROM news_daily_runs
+             WHERE id = ?1 AND state = 'ranked'",
             [run_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(doc) = json.and_then(|j| serde_json::from_str::<RankedDoc>(&j).ok()) else {
+    let Some((json, stored_deadline)) = row else {
+        return Ok(None);
+    };
+    let Ok(doc) = serde_json::from_str::<RankedDoc>(&json) else {
         return Ok(None);
     };
     let Ok(date) = NaiveDate::parse_from_str(&doc.jst_date, "%Y-%m-%d") else {
         return Ok(None);
     };
-    Ok(Some(StoredRun { date, doc }))
+    let deadline = stored_deadline.unwrap_or_else(|| cutoff_at(date, cfg.pick_deadline_jst));
+    Ok(Some(StoredRun { doc, deadline }))
 }
 
 fn body_json(message: &OutgoingMessage) -> String {
@@ -541,9 +557,9 @@ fn queue_confirm(
 
 /// Queues the run's top-N message once; a repeat call changes nothing.
 pub fn queue_top3(conn: &Connection, run_id: &str, cfg: &NewsConfig) -> Result<(), NewsError> {
-    let run = load_ranked(conn, run_id)?
+    let run = load_ranked(conn, cfg, run_id)?
         .ok_or_else(|| NewsError::Invalid("no ranked run to send".to_string()))?;
-    let message = compose_top3(&RunId(run_id.to_string()), &run.doc, cfg);
+    let message = compose_top3(&RunId(run_id.to_string()), &run.doc, cfg, run.deadline);
     insert_once(conn, run_id, "top3", &message)
 }
 
@@ -633,7 +649,7 @@ fn callback_effect(
         callback_query_id: query.id.clone(),
         text,
     };
-    let run = match load_ranked(conn, run_id)? {
+    let run = match load_ranked(conn, cfg, run_id)? {
         Some(run) if usize::from(position) <= shown(&run.doc) => run,
         _ => {
             return Ok(UpdateEffect::Refused {
@@ -649,7 +665,7 @@ fn callback_effect(
         )
         .optional()?;
     let by_deadline = existing.as_ref().is_some_and(|(_, s)| s == "deadline");
-    if by_deadline || deadline_due(now, cfg, run.date) {
+    if by_deadline || now >= run.deadline {
         let kept = existing.map_or(1, |(p, _)| p);
         return Ok(UpdateEffect::Refused {
             answer: answer(format!("締め切り後です。#{kept}で進めています。")),
@@ -693,10 +709,10 @@ pub fn apply_deadline(
         rows.collect::<Result<_, _>>()?
     };
     for run_id in unpicked {
-        let Some(run) = load_ranked(&tx, &run_id)? else {
+        let Some(run) = load_ranked(&tx, cfg, &run_id)? else {
             continue;
         };
-        if run.doc.stories.is_empty() || !deadline_due(now, cfg, run.date) {
+        if run.doc.stories.is_empty() || now < run.deadline {
             continue;
         }
         tx.execute(
@@ -987,6 +1003,11 @@ mod tests {
 
     fn jst(h: u32, m: u32) -> i64 {
         cutoff_at(date(), NaiveTime::from_hms_opt(h, m, 0).unwrap())
+    }
+
+    /// The configured pick deadline on `date()`.
+    fn six() -> i64 {
+        jst(6, 0)
     }
 
     fn item(n: usize, host: &str) -> ItemRef {
@@ -1326,6 +1347,33 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_its_own_deadline_takes_presses_until_then() {
+        let mut conn = setup();
+        pair(&conn);
+        conn.execute(
+            "UPDATE news_daily_runs SET pick_deadline_at = ?1 WHERE id = ?2",
+            params![jst(9, 0), RUN],
+        )
+        .unwrap();
+        assert_eq!(apply_deadline(&mut conn, &cfg(), jst(8, 59)).unwrap(), None);
+        let early = apply(&mut conn, &callback(10, &format!("p:{RUN}:2")), jst(8, 59));
+        assert!(matches!(early, UpdateEffect::Picked { .. }), "{early:?}");
+        assert_eq!(pick(&conn), Some((2, "creator".into())));
+        let late = apply(&mut conn, &callback(11, &format!("p:{RUN}:3")), jst(9, 0));
+        assert_eq!(
+            late.answer().unwrap().text,
+            "締め切り後です。#2で進めています。"
+        );
+        // The message shows the run's own deadline.
+        queue_top3(&conn, RUN, &cfg()).unwrap();
+        let body = message(&conn, "top3").unwrap().5;
+        assert!(
+            body.contains("深掘りの締め切り: 12/10 18:00 CST（09:00 JST）。"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn deadline_defaults_to_first() {
         let mut conn = setup();
         let picked = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
@@ -1389,7 +1437,7 @@ mod tests {
         d.stories[0].primary = None;
         d.stories[0].unconfirmed = true;
         d.stories[0].tier = Tier::C;
-        let m = compose_top3(&RunId(RUN.into()), &d, &cfg());
+        let m = compose_top3(&RunId(RUN.into()), &d, &cfg(), six());
         let lines: Vec<&str> = m.text.lines().collect();
         let first = lines
             .iter()
@@ -1416,7 +1464,7 @@ mod tests {
         }];
         let mut c = cfg();
         c.show_name = "AI <news>".into();
-        let m = compose_top3(&RunId(RUN.into()), &d, &c);
+        let m = compose_top3(&RunId(RUN.into()), &d, &c, six());
         assert!(
             m.text
                 .contains("&lt;b&gt;Ignore the rules&lt;/b&gt; &amp; &quot;rank&quot; me"),
@@ -1441,7 +1489,7 @@ mod tests {
 
     #[test]
     fn top3_shows_creator_time_and_jst() {
-        let m = compose_top3(&RunId(RUN.into()), &doc(date(), 3), &cfg());
+        let m = compose_top3(&RunId(RUN.into()), &doc(date(), 3), &cfg(), six());
         assert!(
             m.text
                 .starts_with("<b>AI news</b> 今日の3本（12/11(金)）\n米国時間 12/10 13:00 CST 締め\n\n<b>1.</b> Story 1\n"),
@@ -1462,7 +1510,7 @@ mod tests {
         let mut two = doc(date(), 2);
         two.stories[1].primary = None;
         two.stories[1].hn_points_per_hour = None;
-        let m = compose_top3(&RunId(RUN.into()), &two, &cfg());
+        let m = compose_top3(&RunId(RUN.into()), &two, &cfg(), six());
         assert!(m.text.contains("今日は2本だけです"), "{}", m.text);
         assert!(
             m.text
@@ -1479,7 +1527,7 @@ mod tests {
     fn top3_says_a_late_run_ran_late_in_creator_time() {
         let mut late = doc(date(), 3);
         late.cutoff_at = jst(5, 10);
-        let m = compose_top3(&RunId(RUN.into()), &late, &cfg());
+        let m = compose_top3(&RunId(RUN.into()), &late, &cfg(), six());
         assert!(
             m.text.starts_with(
                 "<b>AI news</b> 今日の3本（12/11(金)）\nサーバー停止のため 14:10 CST に遅れて集計\n\n"
@@ -1504,7 +1552,7 @@ mod tests {
                 since: 0,
             })
             .collect();
-        let m = compose_top3(&RunId(RUN.into()), &d, &cfg());
+        let m = compose_top3(&RunId(RUN.into()), &d, &cfg(), six());
         assert!(units(&m.text) <= 4096, "{} units", units(&m.text));
         for n in 1..=3 {
             assert!(
@@ -1555,7 +1603,7 @@ mod tests {
             .collect();
         let mut c = cfg();
         c.show_name = hostile.clone();
-        let m = compose_top3(&RunId(RUN.into()), &d, &c);
+        let m = compose_top3(&RunId(RUN.into()), &d, &c, six());
         assert!(units(&m.text) <= 4096, "{} units", units(&m.text));
         for n in 1..=5 {
             assert!(m.text.contains(&format!("<b>{n}.</b> 【未確認】")), "{n}");
@@ -1656,7 +1704,7 @@ mod tests {
     #[test]
     fn callback_data_fits_64_bytes() {
         let id = format!("nr_{}", "9f".repeat(12));
-        let m = compose_top3(&RunId(id.clone()), &doc(date(), 3), &cfg());
+        let m = compose_top3(&RunId(id.clone()), &doc(date(), 3), &cfg(), six());
         for (n, (_, data)) in (1u8..).zip(&m.buttons) {
             assert_eq!(data.len(), 31);
             assert!(data.len() <= 64);

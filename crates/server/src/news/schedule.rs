@@ -13,6 +13,8 @@ const LATE_START_SECONDS: i64 = 8 * 3600;
 /// A run this long after the cutoff or less is on time: a tick that ran long
 /// (slow feeds and pages) is not a stopped server.
 pub const LATE_GRACE_SECONDS: i64 = 15 * 60;
+/// Time to pick for a run made after the configured pick deadline.
+const LATE_PICK_SECONDS: i64 = 2 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoffAction {
@@ -73,9 +75,17 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
     }
 }
 
-/// True from the pick deadline on the run's JST date.
-pub fn deadline_due(now: i64, cfg: &NewsConfig, run_date: NaiveDate) -> bool {
-    now >= cutoff_at(run_date, cfg.pick_deadline_jst)
+/// The pick deadline of a run for `run_date` created at `created_at`: the
+/// configured deadline, or for a run made at or after it (a late start),
+/// `LATE_PICK_SECONDS` after the run, so the buttons work and the message
+/// tells the truth.
+pub fn pick_deadline(created_at: i64, cfg: &NewsConfig, run_date: NaiveDate) -> i64 {
+    let configured = cutoff_at(run_date, cfg.pick_deadline_jst);
+    if created_at < configured {
+        configured
+    } else {
+        created_at.saturating_add(LATE_PICK_SECONDS)
+    }
 }
 
 /// Whether a run's window end is later than the configured cutoff, which
@@ -194,11 +204,14 @@ mod tests {
     }
 
     #[test]
-    fn deadline_is_due_at_the_pick_deadline() {
+    fn a_run_after_the_pick_deadline_gets_two_hours() {
         let cfg = NewsConfig::disabled_default();
         let date = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
-        assert!(!deadline_due(jst("2026-12-11", "05:59"), &cfg, date));
-        assert!(deadline_due(jst("2026-12-11", "06:00"), &cfg, date));
+        let at = |hm| jst("2026-12-11", hm);
+        assert_eq!(pick_deadline(at("04:00"), &cfg, date), at("06:00"));
+        assert_eq!(pick_deadline(at("05:59"), &cfg, date), at("06:00"));
+        assert_eq!(pick_deadline(at("06:00"), &cfg, date), at("08:00"));
+        assert_eq!(pick_deadline(at("07:00"), &cfg, date), at("09:00"));
     }
 
     #[test]

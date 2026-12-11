@@ -16,7 +16,7 @@ use url::Url;
 use super::cluster::{ClusterItem, Story, cluster};
 use super::config::NewsConfig;
 use super::feeds::BACKLOG_SECONDS;
-use super::schedule::jst_date as jst_date_of;
+use super::schedule::{jst_date as jst_date_of, pick_deadline};
 use super::signals::{self, HnHit};
 use super::sources;
 use super::{Lens, NewsDeps, NewsError};
@@ -508,8 +508,9 @@ pub async fn run_cutoff(
     let run_id = new_run_id()?;
     tx.execute(
         "INSERT INTO news_daily_runs
-            (id, jst_date, state, cutoff_at, window_start, ranked_json, problems_json, created_at)
-         VALUES (?1, ?2, 'ranked', ?3, ?4, ?5, ?6, ?7)",
+            (id, jst_date, state, cutoff_at, window_start, ranked_json, problems_json, created_at,
+             pick_deadline_at)
+         VALUES (?1, ?2, 'ranked', ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             run_id,
             date_text,
@@ -517,7 +518,8 @@ pub async fn run_cutoff(
             prepared.window_start,
             ranked_json,
             problems_json,
-            now
+            now,
+            pick_deadline(now, cfg, jst_date),
         ],
     )?;
     for (item_id, hit) in &hits {

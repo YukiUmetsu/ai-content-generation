@@ -553,6 +553,28 @@ async fn a_late_start_ranks_what_it_polls_in_that_tick() {
 }
 
 #[tokio::test]
+async fn a_run_after_the_pick_deadline_gets_its_own() {
+    let desk = Desk::new().await;
+    let sources = desk.stock_news();
+    desk.write_config(true, &sources);
+    desk.pair();
+    let seven = desk.tick(jst(7, 0)).await;
+    assert_eq!(seven.cutoff, Some("ranked"), "{seven:?}");
+    assert_eq!(seven.deadline_picks, 0, "not picked in the same tick");
+    assert_eq!(pick(&desk), None);
+    let sent = desk.sent();
+    assert!(
+        sent[0].contains("深掘りの締め切り: 12/10 18:00 CST（09:00 JST）。選ばなければ #1。"),
+        "{}",
+        sent[0]
+    );
+    assert_eq!(desk.tick(jst(8, 59)).await.deadline_picks, 0);
+    assert_eq!(pick(&desk), None);
+    assert_eq!(desk.tick(jst(9, 0)).await.deadline_picks, 1);
+    assert_eq!(pick(&desk), Some((1, "deadline".into())));
+}
+
+#[tokio::test]
 async fn disabled_config_makes_no_requests() {
     let desk = Desk::new().await;
     let add = desk.stock_news();
