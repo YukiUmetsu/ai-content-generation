@@ -88,12 +88,19 @@ impl NewsRuntime {
         }
     }
 
+    /// The late start, even after a panic poisoned the lock: the value is a
+    /// plain pair, so it is never half-written, and losing it would let a
+    /// wait run past its 15 minutes.
+    fn late_start(&self) -> std::sync::MutexGuard<'_, Option<(NaiveDate, i64)>> {
+        self.late_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// When the late run for `date` began waiting, recording `now` if it
     /// begins now.
     fn begin_late_run(&self, date: NaiveDate, now: i64) -> i64 {
-        let Ok(mut late) = self.late_start.lock() else {
-            return now;
-        };
+        let mut late = self.late_start();
         match *late {
             Some((d, started)) if d == date => started,
             _ => {
@@ -103,17 +110,14 @@ impl NewsRuntime {
         }
     }
 
-    /// Whether a late run for `date` is waiting for due feeds.
-    fn late_run_waiting(&self, date: NaiveDate) -> bool {
-        self.late_start
-            .lock()
-            .is_ok_and(|late| late.is_some_and(|(d, _)| d == date))
+    /// Whether a late run for `date` is still within its wait at `now`.
+    fn late_run_waiting(&self, date: NaiveDate, now: i64) -> bool {
+        self.late_start()
+            .is_some_and(|(d, started)| d == date && schedule::late_wait_open(started, now))
     }
 
     fn end_late_run(&self) {
-        if let Ok(mut late) = self.late_start.lock() {
-            *late = None;
-        }
+        *self.late_start() = None;
     }
 
     pub fn config_path(&self) -> &Path {
@@ -283,6 +287,9 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     let cfg = runtime.config()?;
     let mut report = TickReport::off(now);
     if !cfg.enabled {
+        // A late run waiting when the desk was turned off does not resume
+        // when it is turned on again: that start begins its own wait.
+        runtime.end_late_run();
         runtime.record(&report);
         return Ok(report);
     }
@@ -388,9 +395,10 @@ async fn cutoff_step(
         )
         .optional()?;
     let mut action = schedule::cutoff_action(now, cfg, existing.as_ref().map(|(_, s)| s.as_str()));
-    // A late run that began waiting before the missed line still runs.
+    // A late run that began waiting before the missed line still runs, but
+    // only within its wait (see `schedule::late_wait_open`).
     if let CutoffAction::Missed { jst_date } = action
-        && runtime.late_run_waiting(jst_date)
+        && runtime.late_run_waiting(jst_date, now)
     {
         action = CutoffAction::Run {
             jst_date,
@@ -889,6 +897,70 @@ mod tests {
             assert_eq!(report.cutoff, expected, "at {now}");
         }
         assert_eq!(run_row(&path), Some((jst(12, 10) + 1, jst(12, 10))));
+    }
+
+    #[tokio::test]
+    async fn a_late_start_does_not_outlive_its_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &["a"]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let cfg = NewsConfig::disabled_default();
+        // The wait begins at 11:55; the next tick comes at 12:30 (the machine
+        // slept). The wait is long over, so 12:30 is past the missed line.
+        for (now, expected) in [
+            (jst(11, 55), Some("draining")),
+            (jst(12, 30), Some("missed")),
+        ] {
+            let mut report = TickReport::off(now);
+            cutoff_step(&runtime, &factory, &deps, &cfg, now, &mut report)
+                .await
+                .unwrap();
+            assert_eq!(report.cutoff, expected, "at {now}");
+        }
+        assert_eq!(run_row(&path), None, "nothing ranked");
+    }
+
+    #[tokio::test]
+    async fn a_desk_turned_off_mid_wait_and_on_after_noon_records_a_missed_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, credentials) = counting(None);
+        let state = enabled_state(dir.path(), credentials);
+        let path = dir.path().join("contentgen.sqlite3");
+        sources::seed(
+            &mut crate::db::open(&path).unwrap(),
+            &[dead_source("a")],
+            &sources::SourceOverrides::default(),
+        )
+        .unwrap();
+        let dead = url::Url::parse("http://127.0.0.1:1/").unwrap();
+        let deps = NewsDeps::for_testing(dead.clone(), dead).unwrap();
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let cfg = NewsConfig::disabled_default();
+        let step = |now: i64| {
+            let (state, factory, deps, cfg) = (&state, &factory, &deps, &cfg);
+            async move {
+                let mut report = TickReport::off(now);
+                cutoff_step(state.news(), factory, deps, cfg, now, &mut report)
+                    .await
+                    .unwrap();
+                report.cutoff
+            }
+        };
+        assert_eq!(step(jst(11, 55)).await, Some("draining"));
+        // The creator turns the desk off at 11:57: that tick does nothing.
+        let config_path = dir.path().join("news-desk/config.json");
+        let on = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            on.replace("\"enabled\":true", "\"enabled\":false"),
+        )
+        .unwrap();
+        assert!(!tick(&state, &deps, jst(11, 57)).await.unwrap().enabled);
+        // Back on at 12:05, after the missed line: the day is missed.
+        std::fs::write(&config_path, &on).unwrap();
+        assert_eq!(step(jst(12, 5)).await, Some("missed"));
+        assert_eq!(run_row(&path), None, "nothing ranked");
     }
 
     /// An in-memory store that counts reads and can refuse them.

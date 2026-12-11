@@ -88,6 +88,20 @@ pub fn late_wait_over(started: i64, now: i64, feeds_due: bool) -> bool {
     !feeds_due || now >= started.saturating_add(LATE_DRAIN_SECONDS)
 }
 
+/// How long after the wait ends the tick that ends it may come: ticks run
+/// about a minute apart, so the first tick at or after the end can land a
+/// little past it.
+const LATE_RANK_SLACK_SECONDS: i64 = 2 * 60;
+
+/// Whether a late run that began waiting at `started` may still run at `now`
+/// although `now` is past the missed line: only within its wait, plus a
+/// tick's slack.
+pub fn late_wait_open(started: i64, now: i64) -> bool {
+    now < started
+        .saturating_add(LATE_DRAIN_SECONDS)
+        .saturating_add(LATE_RANK_SLACK_SECONDS)
+}
+
 /// The pick deadline of a run for `run_date` created at `created_at`: the
 /// later of the configured deadline and `MIN_PICK_SECONDS` after the run, or
 /// for a run made at or after the configured deadline (a late start),
@@ -172,6 +186,16 @@ mod tests {
                 cutoff_at: late + 1,
             }
         );
+    }
+
+    #[test]
+    fn a_late_wait_stays_open_for_its_fifteen_minutes_and_a_tick() {
+        let started = jst("2026-12-11", "11:55");
+        assert!(late_wait_open(started, started + LATE_DRAIN_SECONDS));
+        // The tick that ends the wait may land a minute late.
+        assert!(late_wait_open(started, started + LATE_DRAIN_SECONDS + 61));
+        assert!(!late_wait_open(started, started + LATE_DRAIN_SECONDS + 120));
+        assert!(!late_wait_open(started, jst("2026-12-11", "12:30")));
     }
 
     #[test]
