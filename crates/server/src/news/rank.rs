@@ -1001,7 +1001,7 @@ mod tests {
             true,
         );
         for _ in 0..3 {
-            sources::record_failure(&conn, "jp", CUTOFF - H, "timeout").unwrap();
+            sources::record_failure(&conn, "jp", CUTOFF - H, "timeout", false).unwrap();
         }
         drop(conn);
         let hn_now = CUTOFF + H;

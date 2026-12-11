@@ -28,6 +28,8 @@ use crate::state::AppState;
 const TICK_EVERY: Duration = Duration::from_secs(60);
 /// Feeds polled per tick at most.
 const MAX_POLLS: usize = 8;
+/// `network` failures in a row that end a tick's feed polls.
+const NETWORK_FAILURES_TO_STOP: usize = 3;
 /// Pages captured per tick at most.
 const MAX_CAPTURES: usize = 10;
 /// Telegram's long-poll wait. The HTTP request allows 10 s more.
@@ -207,13 +209,30 @@ async fn poll_feeds(
     };
     let active = sources::in_active_window(now, cfg.active_window_jst);
     let primary = &sources::defaults().primary_domains;
+    let mut network_streak = 0;
     for source in due {
+        // The machine is likely offline (a Wi-Fi drop, a wake from sleep):
+        // leave the remaining feeds due for the next tick instead of
+        // recording a failure against each of them.
+        if network_streak >= NETWORK_FAILURES_TO_STOP {
+            break;
+        }
         report.polled += 1;
         match feeds::poll_source(factory, &deps.http, &source, primary, now, active).await {
-            Ok(outcome) => report.new_items += outcome.new_items,
+            Ok(outcome) => {
+                network_streak = 0;
+                report.new_items += outcome.new_items;
+            }
             // The source's own row records the failure and its backoff.
             Err(err @ NewsError::Db(_)) => report.failed("poll", &err),
-            Err(_) => report.poll_failures += 1,
+            Err(err) => {
+                report.poll_failures += 1;
+                if matches!(&err, NewsError::Fetch(fetch) if fetch.kind() == "network") {
+                    network_streak += 1;
+                } else {
+                    network_streak = 0;
+                }
+            }
         }
     }
 }
@@ -489,6 +508,57 @@ mod tests {
             token_problem(&Err(CredentialError::Denied)),
             Some("token-unreadable")
         );
+    }
+
+    fn dead_source(id: &str) -> sources::SourceSpec {
+        sources::SourceSpec {
+            id: id.into(),
+            name: format!("Source {id}"),
+            // Port 1 on loopback refuses the connection: a `network` failure.
+            url: format!("http://127.0.0.1:1/{id}"),
+            lens: "official".into(),
+            language: "en".into(),
+            capture_pages: false,
+            poll_active_minutes: 10,
+            poll_idle_minutes: 60,
+            enabled: true,
+            standalone: true,
+            unconfirmed: false,
+            note: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn three_network_failures_in_a_row_end_the_ticks_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("news.db");
+        let mut conn = crate::db::open(&path).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let specs: Vec<_> = ["a", "b", "c", "d", "e"].map(dead_source).to_vec();
+        sources::seed(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
+        drop(conn);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let deps = NewsDeps::for_testing(
+            url::Url::parse("http://127.0.0.1:1/").unwrap(),
+            url::Url::parse("http://127.0.0.1:1/").unwrap(),
+        )
+        .unwrap();
+        let cfg = NewsConfig::disabled_default();
+        let mut report = TickReport::off(1_000);
+        poll_feeds(&factory, &deps, &cfg, 1_000, &mut report).await;
+        assert_eq!((report.polled, report.poll_failures), (3, 3));
+        let failures: Vec<i64> = factory()
+            .unwrap()
+            .prepare("SELECT consecutive_failures FROM news_sources ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // The two sources not asked keep their state and stay due.
+        assert_eq!(failures, [1, 1, 1, 0, 0]);
+        let due = sources::due(&factory().unwrap(), 1_000, 10).unwrap();
+        assert_eq!(due.len(), 2);
     }
 
     #[test]

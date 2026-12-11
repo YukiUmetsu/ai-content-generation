@@ -188,17 +188,27 @@ pub fn record_ok(
     unknown_source(changed, id)
 }
 
-pub fn record_failure(conn: &Connection, id: &str, now: i64, kind: &str) -> Result<(), NewsError> {
-    // Backoff is the idle interval times 2^failures, counting this failure.
+pub fn record_failure(
+    conn: &Connection,
+    id: &str,
+    now: i64,
+    kind: &str,
+    active: bool,
+) -> Result<(), NewsError> {
+    // The first failure retries at the current window's normal interval, so
+    // one network blip does not silence a feed for the night. From the second
+    // failure in a row the wait doubles: interval x 2^(failures - 1), at most
+    // 12 h. The right-hand side reads the count before this failure.
     let changed = conn.execute(
         "UPDATE news_sources SET
             consecutive_failures = consecutive_failures + 1,
             last_error_kind = ?3,
             last_checked_at = ?2,
             next_poll_at = ?2 + min(?4,
-                60 * poll_idle_minutes * (1 << min(consecutive_failures + 1, 20)))
+                60 * CASE WHEN ?5 THEN poll_active_minutes ELSE poll_idle_minutes END
+                   * (1 << min(consecutive_failures, 20)))
          WHERE id = ?1",
-        params![id, now, kind, MAX_BACKOFF_SECONDS],
+        params![id, now, kind, MAX_BACKOFF_SECONDS, active],
     )?;
     unknown_source(changed, id)
 }
@@ -429,10 +439,14 @@ mod tests {
             )
             .unwrap()
         };
-        record_failure(&c, "a", 0, "timeout").unwrap();
-        assert_eq!(next(&c), 60 * 60 * 2, "idle 60 min x 2^1");
+        record_failure(&c, "a", 0, "timeout", false).unwrap();
+        assert_eq!(
+            next(&c),
+            60 * 60,
+            "the first failure waits one idle interval"
+        );
         for _ in 0..30 {
-            record_failure(&c, "a", 0, "timeout").unwrap();
+            record_failure(&c, "a", 0, "timeout", false).unwrap();
         }
         assert_eq!(next(&c), 12 * 3600);
         assert_eq!(failing(&c, 3).unwrap(), vec![("Source a".to_string(), 0)]);
@@ -440,6 +454,34 @@ mod tests {
         record_ok(&c, "a", 100, None, None, false).unwrap();
         assert!(failing(&c, 1).unwrap().is_empty());
         assert_eq!(next(&c), 100 + 3600);
+    }
+
+    #[test]
+    fn first_failure_retries_at_the_window_interval_then_doubles() {
+        let mut c = conn();
+        seed(&mut c, &[spec("a")], &SourceOverrides::default()).unwrap();
+        let next = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT next_poll_at FROM news_sources WHERE id='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Active window: 10 minutes, then 20, then 40.
+        let waits: Vec<i64> = (0..3)
+            .map(|_| {
+                record_failure(&c, "a", 1_000, "network", true).unwrap();
+                next(&c) - 1_000
+            })
+            .collect();
+        assert_eq!(waits, [600, 1_200, 2_400]);
+        // A success starts again; outside the window the idle interval is the base.
+        record_ok(&c, "a", 2_000, None, None, false).unwrap();
+        record_failure(&c, "a", 3_000, "network", false).unwrap();
+        assert_eq!(next(&c) - 3_000, 3_600);
+        record_failure(&c, "a", 3_000, "network", false).unwrap();
+        assert_eq!(next(&c) - 3_000, 7_200);
     }
 
     #[test]

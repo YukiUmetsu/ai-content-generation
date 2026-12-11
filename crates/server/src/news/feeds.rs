@@ -170,7 +170,7 @@ pub async fn poll_source(
 ) -> Result<PollOutcome, NewsError> {
     let fail = |kind: &str| -> Result<(), NewsError> {
         let conn = conn_factory()?;
-        sources::record_failure(&conn, &src.id, now, kind)
+        sources::record_failure(&conn, &src.id, now, kind, active)
     };
     let Ok(url) = Url::parse(&src.url) else {
         fail("invalid-url")?;
