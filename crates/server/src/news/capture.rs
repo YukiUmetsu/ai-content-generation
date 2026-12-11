@@ -1023,16 +1023,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_normal_page_passes_the_guard_unchanged() {
-        let dom = parse_document_guarded(OPENAI_PAGE, 1_000, Duration::from_secs(2)).unwrap();
+        // The pass cases get a budget no machine load can reach, so they test
+        // the depth guard only; `TooSlow` is tested with a zero budget below.
+        let roomy = Duration::from_secs(600);
+        let dom = parse_document_guarded(OPENAI_PAGE, 1_000, roomy).unwrap();
         assert_eq!(extract_dom(&dom, &base()), extract(OPENAI_PAGE, &base()));
         let wide = format!(
             "<body><article>{}</article></body>",
             "<p>x</p>".repeat(50_000)
         );
-        assert!(parse_document_guarded(&wide, 1_000, Duration::from_secs(2)).is_ok());
+        assert!(parse_document_guarded(&wide, 1_000, roomy).is_ok());
         let deep = "<div>".repeat(1_001);
         assert_eq!(
-            parse_document_guarded(&deep, 1_000, Duration::from_secs(2)).err(),
+            parse_document_guarded(&deep, 1_000, roomy).err(),
             Some(GuardStop::TooDeep)
         );
         assert_eq!(
