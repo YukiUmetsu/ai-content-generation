@@ -169,7 +169,11 @@ pub enum Robots {
     Disallowed,
     /// The server answered robots.txt with a 5xx. RFC 9309 says to assume a
     /// complete disallow; it is asked again after `ROBOTS_RETRY_SECS`.
-    Unavailable,
+    /// `requested` is true when this check asked for robots.txt, and false
+    /// when the answer came from the cache.
+    Unavailable {
+        requested: bool,
+    },
 }
 
 /// Per-origin robots.txt answers, kept for 24 hours. A missing robots.txt
@@ -204,7 +208,7 @@ impl RobotsCache {
             return Robots::Allowed;
         };
         let Some(rules) = rules else {
-            return Robots::Unavailable;
+            return Robots::Unavailable { requested: !fresh };
         };
         let target = match url.query() {
             Some(query) => format!("{}?{query}", url.path()),

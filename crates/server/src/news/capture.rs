@@ -28,6 +28,9 @@ const MAX_DEPTH: u32 = 1_000;
 const PARSE_BUDGET: Duration = Duration::from_secs(2);
 const HOST_SPACING: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: i64 = 3;
+/// Pending items read per pass, as a multiple of the limit: items that wait
+/// on a cached robots.txt server error do not count toward the limit.
+const PENDING_SCAN_FACTOR: usize = 5;
 const PASSAGE_MAX_CHARS: usize = 600;
 const MAX_LINKS: usize = 200;
 const TITLE_MAX_CHARS: usize = 300;
@@ -547,11 +550,15 @@ pub async fn capture_pending_spaced(
     limit: usize,
     spacing: Duration,
 ) -> Result<Vec<CaptureOutcome>, NewsError> {
-    let items = load_pending(&conn_factory()?, limit)?;
+    let items = load_pending(&conn_factory()?, limit.saturating_mul(PENDING_SCAN_FACTOR))?;
     let mut last_fetch: HashMap<String, Instant> = HashMap::new();
-    let mut outcomes = Vec::with_capacity(items.len());
+    let mut outcomes = Vec::with_capacity(limit);
+    let mut waiting = 0;
     // No connection is held across an await: each step opens its own.
     for item in items {
+        if outcomes.len().saturating_sub(waiting) >= limit {
+            break;
+        }
         let Ok(url) = Url::parse(&item.url) else {
             outcomes.push(finish(
                 &conn_factory()?,
@@ -578,12 +585,20 @@ pub async fn capture_pending_spaced(
                 outcomes.push(finish(&conn_factory()?, &item, "blocked", "robots", false)?);
                 continue;
             }
-            Robots::Unavailable => {
+            // An attempt is used only when robots.txt was asked in this
+            // check. While the 5xx answer is cached the item stays pending as
+            // it is, and does not count toward the limit.
+            Robots::Unavailable { requested: true } => {
                 outcomes.push(retry_or_fail(
                     &conn_factory()?,
                     &item,
                     "robots-unavailable",
                 )?);
+                continue;
+            }
+            Robots::Unavailable { requested: false } => {
+                waiting += 1;
+                outcomes.push(outcome(&item, "pending", Some("robots-unavailable")));
                 continue;
             }
         }
@@ -1095,6 +1110,66 @@ mod tests {
             vec!["/robots.txt".to_string()],
             "the page is not fetched"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cached_robots_server_error_uses_no_attempt() {
+        let (origin, hits) = stub(|path| match path {
+            "/robots.txt" => reply("503 Service Unavailable", "text/plain", "", "busy"),
+            "/a" | "/b" => html(OPENAI_PAGE),
+            _ => not_found(),
+        })
+        .await;
+        let fx = Fixture::new();
+        fx.add("a", &format!("{origin}/a"), 2, false);
+        fx.add("b", &format!("{origin}/b"), 1, false);
+        let robots_hits = || {
+            hits.lock()
+                .unwrap()
+                .iter()
+                .filter(|h| h.0 == "/robots.txt")
+                .count()
+        };
+        let mut robots = RobotsCache::new();
+        // Only the item whose check asked robots.txt uses an attempt.
+        fx.tick(&mut robots, 1_000, NO_WAIT).await;
+        assert_eq!((fx.state("a").1, fx.state("b").1), (1, 0));
+        // While the 5xx answer is cached, no item uses an attempt.
+        for now in [1_001, 1_500, 1_899] {
+            fx.tick(&mut robots, now, NO_WAIT).await;
+        }
+        assert_eq!(robots_hits(), 1);
+        assert_eq!(fx.state("a"), ("pending".to_string(), 1, None));
+        assert_eq!(fx.state("b"), ("pending".to_string(), 0, None));
+        // After 15 minutes robots.txt is asked again: one more attempt.
+        fx.tick(&mut robots, 1_900, NO_WAIT).await;
+        assert_eq!(robots_hits(), 2);
+        assert_eq!((fx.state("a").1, fx.state("b").1), (2, 0));
+        assert_eq!(hits.lock().unwrap().len(), 2, "no page is fetched");
+    }
+
+    #[tokio::test]
+    async fn items_waiting_on_a_cached_robots_error_do_not_fill_the_limit() {
+        let (down, _) = stub(|path| match path {
+            "/robots.txt" => reply("503 Service Unavailable", "text/plain", "", "busy"),
+            _ => not_found(),
+        })
+        .await;
+        let (up, _) = stub(|path| match path {
+            "/robots.txt" => reply("200 OK", "text/plain", "", "User-agent: *\nAllow: /\n"),
+            "/ok" => html(OPENAI_PAGE),
+            _ => not_found(),
+        })
+        .await;
+        let fx = Fixture::new();
+        // Ten newer items from the failing site come first in the order.
+        for n in 0..10 {
+            fx.add(&format!("down{n}"), &format!("{down}/p{n}"), 100 + n, false);
+        }
+        fx.add("ok", &format!("{up}/ok"), 1, false);
+        let mut robots = RobotsCache::new();
+        fx.tick(&mut robots, 1_000, NO_WAIT).await;
+        assert_eq!(fx.state("ok").0, "captured");
     }
 
     #[tokio::test]
