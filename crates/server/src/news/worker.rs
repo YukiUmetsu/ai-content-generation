@@ -58,6 +58,8 @@ pub struct NewsRuntime {
     telegram_poll: Mutex<Option<TelegramPoll>>,
     token: tokio::sync::Mutex<Option<CachedToken>>,
     token_forgotten: AtomicBool,
+    /// Telegram refused the token (401) and has not accepted it since.
+    unauthorized_run: AtomicBool,
     /// The JST date of a late run that is waiting for due feeds, and when it
     /// began waiting. Kept in memory: a restart starts the wait again.
     late_start: Mutex<Option<(NaiveDate, i64)>>,
@@ -81,6 +83,7 @@ impl NewsRuntime {
             telegram_poll: Mutex::new(None),
             token: tokio::sync::Mutex::new(None),
             token_forgotten: AtomicBool::new(false),
+            unauthorized_run: AtomicBool::new(false),
             late_start: Mutex::new(None),
         }
     }
@@ -170,6 +173,21 @@ impl NewsRuntime {
     /// token was saved or deleted in Settings, or Telegram refused it.
     pub fn forget_token(&self) {
         self.token_forgotten.store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// Telegram refused the token (401). It may have been replaced outside
+    /// Settings, so the first 401 of a run makes the next request read the
+    /// store again; the rest of the run waits for the usual re-read, so a
+    /// revoked token does not bring a Keychain read with every retry.
+    fn token_refused(&self) {
+        if !self.unauthorized_run.swap(true, AtomicOrdering::SeqCst) {
+            self.forget_token();
+        }
+    }
+
+    /// Telegram accepted the token, which ends a run of 401s.
+    fn token_accepted(&self) {
+        self.unauthorized_run.store(false, AtomicOrdering::SeqCst);
     }
 }
 
@@ -485,15 +503,16 @@ async fn send(
     let token = token.unwrap_or_default();
     report.sent = telegram::send_pending(deps, &token, factory, clock)
         .await
-        .inspect_err(|err| forget_refused_token(state, err))?;
+        .inspect_err(|err| note_refused_token(state, err))?;
+    if report.sent > 0 {
+        state.news().token_accepted();
+    }
     Ok(())
 }
 
-/// A token Telegram refused (401) may have been replaced outside Settings,
-/// so the next request reads it again.
-fn forget_refused_token(state: &AppState, err: &NewsError) {
+fn note_refused_token(state: &AppState, err: &NewsError) {
     if matches!(err, NewsError::TelegramUnauthorized) {
-        state.news().forget_token();
+        state.news().token_refused();
     }
 }
 
@@ -559,7 +578,8 @@ async fn poll_step(
     let factory = || open(state);
     let applied = telegram::poll_updates(deps, &token, &factory, &cfg, timeout_secs, clock)
         .await
-        .inspect_err(|err| forget_refused_token(state, err))?;
+        .inspect_err(|err| note_refused_token(state, err))?;
+    state.news().token_accepted();
     Ok(PollStep::Polled(applied))
 }
 
@@ -1020,6 +1040,65 @@ mod tests {
         assert_eq!(reads(&store), 1);
         let _ = poll_telegram_once(&state, &deps, 0, &clock).await;
         assert_eq!(reads(&store), 2, "a 401 forgets the cached token");
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_unauthorized_replies_reads_the_store_at_most_twice_in_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, credentials) = counting(Some(GOOD_TOKEN));
+        let state = enabled_state(dir.path(), credentials);
+        let base = bot_stub(
+            401,
+            r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
+        )
+        .await;
+        let deps = NewsDeps::for_testing(base.clone(), base).unwrap();
+        // The poll loop's schedule: each failed poll waits `backoff(n)`.
+        let mut now = 1_000;
+        let mut failures = 0;
+        while now < 1_600 {
+            let err = poll_telegram_once(&state, &deps, 0, &|| now)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), "unauthorized");
+            failures += 1;
+            now += i64::try_from(backoff(failures).as_secs()).unwrap();
+        }
+        assert_eq!(failures, 7, "1000, 1005, 1015, 1035, 1075, 1155, 1315");
+        assert_eq!(
+            reads(&store),
+            2,
+            "the first read and one more after the first 401"
+        );
+        // The ten-minute cache still applies: the token is read again then.
+        let _ = poll_telegram_once(&state, &deps, 0, &|| now).await;
+        assert_eq!(reads(&store), 3);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_poll_ends_a_run_of_unauthorized_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, credentials) = counting(Some(GOOD_TOKEN));
+        let state = enabled_state(dir.path(), credentials);
+        let refused = bot_stub(
+            401,
+            r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
+        )
+        .await;
+        let refused = NewsDeps::for_testing(refused.clone(), refused).unwrap();
+        let accepted = bot_stub(200, r#"{"ok":true,"result":[]}"#).await;
+        let accepted = NewsDeps::for_testing(accepted.clone(), accepted).unwrap();
+        for (now, deps) in [
+            (0, &refused),
+            (5, &refused),
+            (15, &accepted),
+            (20, &refused),
+        ] {
+            let _ = poll_telegram_once(&state, deps, 0, &|| now).await;
+        }
+        assert_eq!(reads(&store), 2, "the 401 at 5 s is the same run");
+        let _ = poll_telegram_once(&state, &refused, 0, &|| 25).await;
+        assert_eq!(reads(&store), 3, "the 401 at 20 s began a new run");
     }
 
     #[tokio::test]
