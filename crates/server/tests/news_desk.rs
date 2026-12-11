@@ -449,13 +449,17 @@ async fn feed_down_appears_in_problems_after_three_failures() {
 
     let failing = |desk: &Desk| sources::failing(&desk.conn(), 3).unwrap();
     assert_eq!(desk.tick(jst(3, 40)).await.poll_failures, 1);
-    assert_eq!(desk.tick(jst(3, 41)).await.poll_failures, 0, "backing off");
-    assert_eq!(desk.tick(jst(3, 43)).await.poll_failures, 1);
+    assert_eq!(
+        desk.tick(jst(3, 41)).await.poll_failures,
+        1,
+        "the first failure retries at the normal interval"
+    );
+    assert_eq!(desk.tick(jst(3, 42)).await.poll_failures, 0, "backing off");
     assert!(
         failing(&desk).is_empty(),
         "two failures are not a problem yet"
     );
-    assert_eq!(desk.tick(jst(3, 48)).await.poll_failures, 1);
+    assert_eq!(desk.tick(jst(3, 43)).await.poll_failures, 1);
     assert_eq!(desk.hits("/feeds/down.xml"), 3);
     assert_eq!(failing(&desk).len(), 1);
 
