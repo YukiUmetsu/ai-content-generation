@@ -132,6 +132,7 @@ fn failure_text(kind: Option<&str>) -> &'static str {
         Some("too-many-redirects") => "too many redirects",
         Some("blocked-address" | "blocked-scheme" | "blocked-host") => "address blocked",
         Some("telegram-refused") => "Telegram refused the message",
+        Some("unauthorized") => "Telegram does not accept the bot token",
         Some("unreadable-body") => "stored message unreadable",
         _ => "unknown error",
     }

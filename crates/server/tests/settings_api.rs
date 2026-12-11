@@ -381,3 +381,44 @@ async fn session_token_is_not_issued_to_a_dns_rebinding_host_or_foreign_origin()
         assert!(!String::from_utf8_lossy(&response_body).contains("token"));
     }
 }
+
+#[tokio::test]
+async fn saving_or_deleting_the_telegram_token_makes_the_desk_read_it_again() {
+    let store = Arc::new(KeychainFixture::default());
+    let credentials = ProviderCredentials::new(store.clone(), None);
+    let state = AppState::with_credentials(":memory:", credentials.clone());
+    let router = build_router(state.clone());
+    let news = state.news();
+    assert!(news.telegram_token(&credentials, 0).await.is_err());
+    let token_value = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd_-";
+    let (code, _, _) = request(
+        &router,
+        Method::PUT,
+        "/api/settings/providers/telegram/key",
+        Some(json!({"key": token_value})),
+        Some("http://127.0.0.1:5173"),
+        Some(&session(&router).await),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        news.telegram_token(&credentials, 1).await.as_deref(),
+        Ok(token_value),
+        "read again at once after a save"
+    );
+    let (code, _, _) = request(
+        &router,
+        Method::DELETE,
+        "/api/settings/providers/telegram/key",
+        None,
+        Some("http://127.0.0.1:5173"),
+        Some(&session(&router).await),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    assert_eq!(
+        news.telegram_token(&credentials, 2).await,
+        Err(CredentialError::Missing),
+        "read again at once after a delete"
+    );
+}

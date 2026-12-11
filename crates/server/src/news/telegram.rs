@@ -793,7 +793,11 @@ async fn call(
         .post_json(url, body, max_bytes, timeout)
         .await
         .map_err(NewsError::Fetch)?;
-    bot_result(status, &bytes, token).map_err(NewsError::Telegram)
+    bot_result(status, &bytes, token).map_err(|text| match status {
+        401 => NewsError::TelegramUnauthorized,
+        409 => NewsError::TelegramConflict,
+        _ => NewsError::Telegram(text),
+    })
 }
 
 fn send_payload(chat_id: i64, message: &StoredBody) -> Value {
@@ -868,6 +872,9 @@ pub async fn send_pending(
                     .map_err(|err| match err {
                         NewsError::Fetch(fetch) => (fetch.kind(), fetch.to_string()),
                         NewsError::Telegram(text) => ("telegram-refused", text),
+                        other @ (NewsError::TelegramUnauthorized | NewsError::TelegramConflict) => {
+                            (other.kind(), other.to_string())
+                        }
                         other => ("invalid", other.to_string()),
                     })
             }
@@ -900,6 +907,10 @@ pub async fn send_pending(
                         AND body = ?6 AND attempts = ?7",
                     params![run_id, kind, error, error_kind, next, body, attempts],
                 )?;
+                // Every other message would fail the same way with this token.
+                if error_kind == "unauthorized" {
+                    return Err(NewsError::TelegramUnauthorized);
+                }
             }
         }
     }
@@ -1918,6 +1929,38 @@ mod tests {
         assert!(error.starts_with("Bad Request: xxx"), "{error}");
         assert_eq!(error.chars().count(), 200);
         assert_eq!(retry_state(&conn), (None, Some("telegram-refused".into())));
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_send_stops_the_queue_and_names_the_kind() {
+        let db = TempDb::new(date());
+        let conn = db.open();
+        pair(&conn);
+        queue_top3(&conn, RUN, &cfg()).unwrap();
+        queue_problem(&conn, RUN, "problem").unwrap();
+        let (base, seen) = stub(|_, _| {
+            (
+                401,
+                r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#.into(),
+            )
+        })
+        .await;
+        let err = send_pending(&deps(&base), TOKEN, &db.factory(), &|| 100)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NewsError::TelegramUnauthorized), "{err:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the second is not tried");
+        let first = message(&conn, "top3").unwrap();
+        assert_eq!((first.0.as_str(), first.1), ("pending", 1));
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT last_error_kind FROM news_telegram_messages WHERE kind = 'top3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind.as_deref(), Some("unauthorized"));
+        assert_eq!(message(&conn, "problem").unwrap().1, 0);
     }
 
     #[tokio::test]

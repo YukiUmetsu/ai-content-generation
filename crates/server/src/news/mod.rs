@@ -39,6 +39,14 @@ pub enum NewsError {
     #[error("Telegram refused the request: {0}")]
     Telegram(String),
 
+    /// HTTP 401: Telegram does not accept the bot token.
+    #[error("Telegram does not accept the bot token")]
+    TelegramUnauthorized,
+
+    /// HTTP 409: another client is long-polling this bot, or it has a webhook.
+    #[error("another client is reading this bot's updates")]
+    TelegramConflict,
+
     /// The config file exists but cannot be read or is not valid.
     #[error("news desk config: {0}")]
     Config(String),
@@ -54,6 +62,8 @@ impl NewsError {
             NewsError::ParseFailed => "parse-failed",
             NewsError::Invalid(_) => "invalid",
             NewsError::Telegram(_) => "telegram-refused",
+            NewsError::TelegramUnauthorized => "unauthorized",
+            NewsError::TelegramConflict => "conflict",
             NewsError::Config(_) => "config",
         }
     }

@@ -282,6 +282,9 @@ async fn save_key(
         .credentials()
         .put_key(provider, key)
         .map_err(|error| credential_error(error, "save_provider_key"))?;
+    if provider == ProviderId::Telegram {
+        state.news().forget_token();
+    }
     Ok(Json(state.credentials().status(provider)))
 }
 
@@ -296,6 +299,9 @@ async fn delete_key(
         .credentials()
         .delete_key(provider)
         .map_err(|error| credential_error(error, "delete_provider_key"))?;
+    if provider == ProviderId::Telegram {
+        state.news().forget_token();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

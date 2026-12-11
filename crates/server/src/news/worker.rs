@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -21,7 +22,7 @@ use super::config::{self, NewsConfig};
 use super::robots::RobotsCache;
 use super::schedule::{self, CutoffAction};
 use super::{NewsDeps, NewsError, capture, feeds, rank, sources, telegram};
-use crate::credentials::{CredentialError, ProviderId};
+use crate::credentials::{CredentialError, ProviderCredentials, ProviderId};
 use crate::db::DbError;
 use crate::state::AppState;
 
@@ -41,6 +42,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A long poll that returns empty sooner than this is followed by a pause,
 /// so a server that ignores the timeout is not asked in a tight loop.
 const MIN_EMPTY_POLL: Duration = Duration::from_secs(1);
+/// The bot token is read from the credential store at most this often.
+const TOKEN_REREAD_SECONDS: i64 = 10 * 60;
+/// After a refused or failed read, the store is not asked again for this long.
+const TOKEN_REFUSED_WAIT_SECONDS: i64 = 30 * 60;
 
 /// Worker state shared through `AppState`.
 pub struct NewsRuntime {
@@ -49,6 +54,8 @@ pub struct NewsRuntime {
     tick_gate: Semaphore,
     robots: tokio::sync::Mutex<RobotsCache>,
     last_tick: Mutex<Option<TickReport>>,
+    token: tokio::sync::Mutex<Option<CachedToken>>,
+    token_forgotten: AtomicBool,
 }
 
 impl std::fmt::Debug for NewsRuntime {
@@ -66,6 +73,8 @@ impl NewsRuntime {
             tick_gate: Semaphore::new(1),
             robots: tokio::sync::Mutex::new(RobotsCache::new()),
             last_tick: Mutex::new(None),
+            token: tokio::sync::Mutex::new(None),
+            token_forgotten: AtomicBool::new(false),
         }
     }
 
@@ -87,6 +96,52 @@ impl NewsRuntime {
         if let Ok(mut last) = self.last_tick.lock() {
             *last = Some(report.clone());
         }
+    }
+
+    /// The bot token for a request at `now`. The credential store (the
+    /// Keychain, which may prompt) is read at most every 10 minutes, and at
+    /// most every 30 after a refused read. `forget_token` makes the next call
+    /// read it at once.
+    pub async fn telegram_token(
+        &self,
+        credentials: &ProviderCredentials,
+        now: i64,
+    ) -> Result<String, CredentialError> {
+        let mut cached = self.token.lock().await;
+        let forgotten = self.token_forgotten.swap(false, AtomicOrdering::SeqCst);
+        if let Some(token) = cached.as_ref().filter(|t| !forgotten && t.fresh_at(now)) {
+            return token.value.clone();
+        }
+        let value = read_token(credentials).await;
+        *cached = Some(CachedToken {
+            read_at: now,
+            value: value.clone(),
+        });
+        value
+    }
+
+    /// Makes the next `telegram_token` read the credential store again: the
+    /// token was saved or deleted in Settings, or Telegram refused it.
+    pub fn forget_token(&self) {
+        self.token_forgotten.store(true, AtomicOrdering::SeqCst);
+    }
+}
+
+/// The last read of the bot token. Never logged or shown.
+struct CachedToken {
+    read_at: i64,
+    value: Result<String, CredentialError>,
+}
+
+impl CachedToken {
+    fn fresh_at(&self, now: i64) -> bool {
+        let keep = match self.value {
+            Ok(_) | Err(CredentialError::Missing) => TOKEN_REREAD_SECONDS,
+            // Denied, unavailable or failed: asking again soon would only
+            // bring back the Keychain prompt.
+            Err(_) => TOKEN_REFUSED_WAIT_SECONDS,
+        };
+        now.saturating_sub(self.read_at) < keep
     }
 }
 
@@ -295,8 +350,8 @@ async fn cutoff_step(
     }
 }
 
-async fn read_token(state: &AppState) -> Result<String, CredentialError> {
-    let credentials = state.credentials().clone();
+async fn read_token(credentials: &ProviderCredentials) -> Result<String, CredentialError> {
+    let credentials = credentials.clone();
     // The Keychain may block, so it is never read on an async worker.
     tokio::task::spawn_blocking(move || credentials.key(ProviderId::Telegram))
         .await
@@ -337,14 +392,27 @@ async fn send(
     if !due {
         return Ok(());
     }
-    let token = read_token(state).await;
+    let token = state
+        .news()
+        .telegram_token(state.credentials(), clock())
+        .await;
     if let Some(problem) = token_problem(&token) {
         report.telegram = Some(problem);
         return Ok(());
     }
     let token = token.unwrap_or_default();
-    report.sent = telegram::send_pending(deps, &token, factory, clock).await?;
+    report.sent = telegram::send_pending(deps, &token, factory, clock)
+        .await
+        .inspect_err(|err| forget_refused_token(state, err))?;
     Ok(())
+}
+
+/// A token Telegram refused (401) may have been replaced outside Settings,
+/// so the next request reads it again.
+fn forget_refused_token(state: &AppState, err: &NewsError) {
+    if matches!(err, NewsError::TelegramUnauthorized) {
+        state.news().forget_token();
+    }
 }
 
 /// What one long-poll step did.
@@ -370,7 +438,10 @@ pub async fn poll_telegram_once(
     if !cfg.enabled {
         return Ok(PollStep::Disabled);
     }
-    let token = read_token(state).await;
+    let token = state
+        .news()
+        .telegram_token(state.credentials(), clock())
+        .await;
     match token_problem(&token) {
         Some("bad-token") => return Ok(PollStep::BadToken),
         Some(_) => return Ok(PollStep::NoToken),
@@ -378,7 +449,9 @@ pub async fn poll_telegram_once(
     }
     let token = token.unwrap_or_default();
     let factory = || open(state);
-    let applied = telegram::poll_updates(deps, &token, &factory, &cfg, timeout_secs, clock).await?;
+    let applied = telegram::poll_updates(deps, &token, &factory, &cfg, timeout_secs, clock)
+        .await
+        .inspect_err(|err| forget_refused_token(state, err))?;
     Ok(PollStep::Polled(applied))
 }
 
@@ -486,6 +559,9 @@ async fn poll_loop(state: &AppState, deps: &NewsDeps) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::CredentialStore;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn backoff_doubles_from_five_seconds_to_five_minutes() {
@@ -559,6 +635,157 @@ mod tests {
         assert_eq!(failures, [1, 1, 1, 0, 0]);
         let due = sources::due(&factory().unwrap(), 1_000, 10).unwrap();
         assert_eq!(due.len(), 2);
+    }
+
+    /// An in-memory store that counts reads and can refuse them.
+    #[derive(Default)]
+    struct CountingStore {
+        reads: AtomicUsize,
+        token: Mutex<Option<String>>,
+        denied: AtomicBool,
+    }
+
+    impl CredentialStore for CountingStore {
+        fn read(&self, _: ProviderId) -> Result<Option<String>, CredentialError> {
+            self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.denied.load(AtomicOrdering::SeqCst) {
+                return Err(CredentialError::Denied);
+            }
+            Ok(self.token.lock().unwrap().clone())
+        }
+        fn put(&self, _: ProviderId, key: &str) -> Result<(), CredentialError> {
+            *self.token.lock().unwrap() = Some(key.to_string());
+            Ok(())
+        }
+        fn delete(&self, _: ProviderId) -> Result<(), CredentialError> {
+            *self.token.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    const GOOD_TOKEN: &str = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcd_-";
+
+    fn counting(token: Option<&str>) -> (Arc<CountingStore>, ProviderCredentials) {
+        let store = Arc::new(CountingStore::default());
+        *store.token.lock().unwrap() = token.map(str::to_string);
+        let credentials = ProviderCredentials::new(store.clone(), None);
+        (store, credentials)
+    }
+
+    fn reads(store: &CountingStore) -> usize {
+        store.reads.load(AtomicOrdering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn the_token_is_read_at_most_every_ten_minutes() {
+        let (store, credentials) = counting(Some(GOOD_TOKEN));
+        let runtime = NewsRuntime::new(PathBuf::from("unused.json"));
+        for now in [1_000, 1_060, 1_599] {
+            assert_eq!(
+                runtime.telegram_token(&credentials, now).await.unwrap(),
+                GOOD_TOKEN
+            );
+        }
+        assert_eq!(reads(&store), 1);
+        runtime.telegram_token(&credentials, 1_600).await.unwrap();
+        assert_eq!(reads(&store), 2, "re-read after 10 minutes");
+        // A missing token is cached the same way.
+        let (store, credentials) = counting(None);
+        let runtime = NewsRuntime::new(PathBuf::from("unused.json"));
+        for now in [0, 300, 599] {
+            let token = runtime.telegram_token(&credentials, now).await;
+            assert_eq!(token, Err(CredentialError::Missing));
+        }
+        assert_eq!(reads(&store), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_token_is_read_again_at_once() {
+        let (store, credentials) = counting(Some(GOOD_TOKEN));
+        let runtime = NewsRuntime::new(PathBuf::from("unused.json"));
+        runtime.telegram_token(&credentials, 0).await.unwrap();
+        credentials.delete_key(ProviderId::Telegram).unwrap();
+        runtime.forget_token();
+        assert_eq!(
+            runtime.telegram_token(&credentials, 1).await,
+            Err(CredentialError::Missing)
+        );
+        assert_eq!(reads(&store), 2);
+    }
+
+    #[tokio::test]
+    async fn a_denied_read_waits_thirty_minutes() {
+        let (store, credentials) = counting(Some(GOOD_TOKEN));
+        store.denied.store(true, AtomicOrdering::SeqCst);
+        let runtime = NewsRuntime::new(PathBuf::from("unused.json"));
+        for now in [0, 600, 1_200, 1_799] {
+            let token = runtime.telegram_token(&credentials, now).await;
+            assert_eq!(token, Err(CredentialError::Denied));
+        }
+        assert_eq!(reads(&store), 1, "no prompt every minute after a denial");
+        store.denied.store(false, AtomicOrdering::SeqCst);
+        assert_eq!(
+            runtime.telegram_token(&credentials, 1_800).await.unwrap(),
+            GOOD_TOKEN
+        );
+        assert_eq!(reads(&store), 2);
+    }
+
+    /// A Bot API stub on loopback that answers every call with `status`.
+    async fn bot_stub(status: u16, body: &'static str) -> url::Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        url::Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    fn enabled_state(dir: &Path, credentials: ProviderCredentials) -> AppState {
+        let db_path = dir.join("contentgen.sqlite3");
+        let mut conn = crate::db::open(&db_path).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let config = serde_json::json!({
+            "schema": "news-desk-config/v1", "enabled": true, "showName": "T",
+            "creatorTimeZone": "America/Chicago", "cutoffJst": "04:00",
+            "pickDeadlineJst": "06:00", "topN": 3,
+            "activeWindowJst": {"start": "00:00", "end": "04:00"},
+            "sources": {"disable": [], "add": []},
+        });
+        std::fs::create_dir_all(dir.join("news-desk")).unwrap();
+        std::fs::write(dir.join("news-desk/config.json"), config.to_string()).unwrap();
+        AppState::with_credentials(db_path, credentials)
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_reply_makes_the_next_poll_read_the_token_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, credentials) = counting(Some(GOOD_TOKEN));
+        let state = enabled_state(dir.path(), credentials);
+        let base = bot_stub(
+            401,
+            r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
+        )
+        .await;
+        let deps = NewsDeps::for_testing(base.clone(), base).unwrap();
+        let clock = || 1_000;
+        let err = poll_telegram_once(&state, &deps, 0, &clock)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "unauthorized");
+        assert_eq!(reads(&store), 1);
+        let _ = poll_telegram_once(&state, &deps, 0, &clock).await;
+        assert_eq!(reads(&store), 2, "a 401 forgets the cached token");
     }
 
     #[test]
