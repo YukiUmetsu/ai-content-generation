@@ -108,7 +108,7 @@ From then on, the desk:
 - reads only that chat's button presses;
 - ignores messages from any other chat and never stores them.
 
-To move the desk to another chat, run `pnpm news pair --replace`.
+To move the desk to another chat, run `pnpm news pair --replace`, then send `/start CODE` from the new chat. The old chat keeps receiving messages until the new chat sends `/start`. A code that is never used changes nothing: the old chat stays paired.
 
 Two more commands:
 
