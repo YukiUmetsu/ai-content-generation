@@ -15,6 +15,8 @@ const LATE_START_SECONDS: i64 = 8 * 3600;
 pub const LATE_GRACE_SECONDS: i64 = 15 * 60;
 /// Time to pick for a run made after the configured pick deadline.
 const LATE_PICK_SECONDS: i64 = 2 * 3600;
+/// The least time to pick for a run made before the configured deadline.
+const MIN_PICK_SECONDS: i64 = 30 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoffAction {
@@ -76,13 +78,14 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
 }
 
 /// The pick deadline of a run for `run_date` created at `created_at`: the
-/// configured deadline, or for a run made at or after it (a late start),
+/// later of the configured deadline and `MIN_PICK_SECONDS` after the run, or
+/// for a run made at or after the configured deadline (a late start),
 /// `LATE_PICK_SECONDS` after the run, so the buttons work and the message
 /// tells the truth.
 pub fn pick_deadline(created_at: i64, cfg: &NewsConfig, run_date: NaiveDate) -> i64 {
     let configured = cutoff_at(run_date, cfg.pick_deadline_jst);
     if created_at < configured {
-        configured
+        configured.max(created_at.saturating_add(MIN_PICK_SECONDS))
     } else {
         created_at.saturating_add(LATE_PICK_SECONDS)
     }
@@ -209,9 +212,19 @@ mod tests {
         let date = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
         let at = |hm| jst("2026-12-11", hm);
         assert_eq!(pick_deadline(at("04:00"), &cfg, date), at("06:00"));
-        assert_eq!(pick_deadline(at("05:59"), &cfg, date), at("06:00"));
         assert_eq!(pick_deadline(at("06:00"), &cfg, date), at("08:00"));
         assert_eq!(pick_deadline(at("07:00"), &cfg, date), at("09:00"));
+    }
+
+    #[test]
+    fn a_run_just_before_the_pick_deadline_gets_thirty_minutes() {
+        let cfg = NewsConfig::disabled_default();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let at = |hm| jst("2026-12-11", hm);
+        assert_eq!(pick_deadline(at("05:30"), &cfg, date), at("06:00"));
+        assert_eq!(pick_deadline(at("05:31"), &cfg, date), at("06:01"));
+        assert_eq!(pick_deadline(at("05:50"), &cfg, date), at("06:20"));
+        assert_eq!(pick_deadline(at("05:59"), &cfg, date), at("06:29"));
     }
 
     #[test]
