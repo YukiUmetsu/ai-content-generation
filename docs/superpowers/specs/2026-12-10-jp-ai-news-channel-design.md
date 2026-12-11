@@ -67,7 +67,7 @@ The timer is set in **Asia/Tokyo** time, which has no daylight saving, so US clo
 | Creator watches it, schedules it and starts YouTube's A/B test in Studio on a computer | before bed | | |
 | Deep dive goes public | 21:00 | 06:00 next day | 07:00 next day |
 
-Stories first seen after the cutoff go to the next day. Script and render times are estimates: measure them on the 24 GB Mac in the first project and adjust the schedule. The short show and deep dive never render at the same time.
+Stories first seen after the cutoff go to the next day. A late run (the server was off at the cutoff) first polls the due sources and ranks up to its own start time, and its message says it ran late; a late run made after the pick deadline gets its own deadline of run time + 2 h. Script and render times are estimates: measure them on the 24 GB Mac in the first project and adjust the schedule. The short show and deep dive never render at the same time.
 
 **Monday JST (Sunday in the US)** has little news. That day the short show is a weekly round-up of the week's biggest stories, and the deep dive takes the week's biggest story or an evergreen explainer. (My call; change it if you want a day off instead.)
 
