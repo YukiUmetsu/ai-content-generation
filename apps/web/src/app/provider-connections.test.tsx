@@ -44,7 +44,7 @@ describe("ProviderConnections", () => {
     const field = screen.getByLabelText(/YouTube Data API key/i);
     await user.type(field, "youtube-private-key");
     await user.click(screen.getAllByRole("button", { name: /Save to Keychain/i })[0]);
-    await waitFor(() => expect(saveProviderKey).toHaveBeenCalledWith("youtube","youtube-private-key"));
+    await waitFor(() => expect(saveProviderKey).toHaveBeenCalledWith("youtube","youtube-private-key","en"));
     await waitFor(() => expect(field).toHaveValue(""));
     expect(await screen.findByText(/Saved in macOS Keychain/i)).toBeInTheDocument();
     expect(screen.queryByText("youtube-private-key")).not.toBeInTheDocument();
@@ -86,7 +86,7 @@ describe("ProviderConnections", () => {
     const fishInput=screen.getByLabelText(/Fish Audio API key/i);
     await user.type(fishInput,"fish-private-secret");
     await user.click(screen.getAllByRole("button",{name:"Save to Keychain"})[1]);
-    await waitFor(()=>expect(saveProviderKey).toHaveBeenCalledWith("fish","fish-private-secret"));
+    await waitFor(()=>expect(saveProviderKey).toHaveBeenCalledWith("fish","fish-private-secret","en"));
     expect(fishInput).toHaveValue("");
     expect(screen.queryByLabelText(/Pexels API key/i)).not.toBeInTheDocument();
     expect(document.body.textContent).not.toContain("private-secret");
@@ -107,10 +107,22 @@ describe("ProviderConnections", () => {
     expect(screen.getByLabelText(/YouTube Data API key/i)).toHaveAttribute("placeholder","Paste an API key");
     await user.type(field,"123456:telegram-private-token");
     await user.click(screen.getAllByRole("button",{name:"Save to Keychain"})[2]);
-    await waitFor(()=>expect(saveProviderKey).toHaveBeenCalledWith("telegram","123456:telegram-private-token"));
+    await waitFor(()=>expect(saveProviderKey).toHaveBeenCalledWith("telegram","123456:telegram-private-token","en"));
     expect(field).toHaveValue("");
     expect(await screen.findByText(/Using CONTENTGEN_TELEGRAM_BOT_TOKEN/)).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("private-token");
+  });
+
+  it("asks for the save in the page's language and shows its Japanese error", async () => {
+    const user=userEvent.setup();
+    vi.mocked(loadProviderConnections).mockResolvedValue([missing,fish,telegram]);
+    vi.mocked(saveProviderKey).mockRejectedValueOnce(Error("Telegram ボットトークンは BotFather が発行した形のまま入力してください。"));
+    render(<ProviderConnections locale="ja" />);
+    const field=await screen.findByLabelText(/Telegram ボットトークン/);
+    await user.type(field,"123456:bad");
+    await user.click(screen.getAllByRole("button",{name:"キーチェーンに保存"})[2]);
+    await waitFor(()=>expect(saveProviderKey).toHaveBeenCalledWith("telegram","123456:bad","ja"));
+    expect(await screen.findByText("Telegram ボットトークンは BotFather が発行した形のまま入力してください。")).toBeInTheDocument();
   });
 
   it("names the Telegram secret a bot token in Japanese and when removing it", async () => {

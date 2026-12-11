@@ -95,7 +95,7 @@ export function ProviderConnections({ locale }: { locale: Locale }) {
     setBusy(provider);
     setMessage("");
     try {
-      await saveProviderKey(provider, keys[provider]);
+      await saveProviderKey(provider, keys[provider], locale);
       setKeys(current => ({...current, [provider]:""}));
       await refresh();
       const entry = providers.find(item => item.id === provider);

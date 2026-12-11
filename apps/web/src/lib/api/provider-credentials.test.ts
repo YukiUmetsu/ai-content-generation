@@ -106,6 +106,21 @@ describe("local provider credentials API", () => {
       .resolves.toEqual({ id: "telegram", configured: true, source: "keychain" });
   });
 
+  it("says the length and malformed-token errors in Japanese for the ja locale", async () => {
+    const call = vi.fn(async () => jsonResponse({ token: "test-token" }));
+    globalThis.fetch = call;
+    await expect(saveProviderKey("youtube", " short", "ja"))
+      .rejects.toThrow("有効な API キーを入力してください（8〜512 文字、前後に空白なし）。");
+    await expect(saveProviderKey("telegram", "123456:too-short-secret", "ja"))
+      .rejects.toThrow("Telegram ボットトークンは BotFather が発行した形のまま入力してください。数字、コロン、続けて 30 文字以上の英数字・_・- です。");
+    // A short bot token gets the bot-token message, not the API-key one.
+    await expect(saveProviderKey("telegram", "1:x", "ja")).rejects.toThrow("Telegram ボットトークン");
+    // English stays the default.
+    await expect(saveProviderKey("youtube", " short")).rejects.toThrow("Enter a valid API key");
+    await expect(saveProviderKey("telegram", "123456:too-short-secret", "en")).rejects.toThrow("Telegram bot token");
+    expect(call).not.toHaveBeenCalled();
+  });
+
   it("rejects unexpected status, missing session and secret-shaped provider errors", async () => {
     globalThis.fetch = vi.fn(async () => jsonResponse({ providers: [{ id: "youtube", configured: true, source: "insecure-local-storage" }] }));
     await expect(loadProviderConnections()).rejects.toThrow("Invalid provider connection");
