@@ -32,7 +32,8 @@
   - Minimum essential text is 54 px at the output size: `2.8cqw` landscape, `5cqw` portrait.
   - The caption base size is `3.6cqw` landscape and `6cqw` portrait.
 - **Sound.** Views never play audio. They return cues `{id, frame, sound?, align?}`. The peel sound id is `paper-peel` (already in `assets/sound/catalog.json`).
-- **Fonts.** Text uses `var(--km-bc-font, var(--km-font-cjk, "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif))`, with `lang` set on each text node from content (default `ja`).
+- **Fonts.** Text uses `var(--km-bc-font)`, defaulting to `"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic", Meiryo, system-ui, sans-serif`, with `lang` set on each text node from content (default `ja`). It is independent of `--km-font-cjk`, whose Korean faces come first.
+  - The show face is Hiragino Sans W8. Every view draws at `BROADCAST_FONT_WEIGHT` (800), set on the stage. The gallery pins `--km-bc-font: "Hiragino Sans"` through the slot's `theme`. A host pins one W8 webfont the same way for identical renders.
 - **Checks before each commit:**
   - `npx vitest run --project unit tests/<file>`
   - `npx eslint <changed paths>`
@@ -137,8 +138,8 @@ Other files:
   - A caption enters over 4 frames: opacity 0→1 and a `translateY` from `0.6cqw` to 0. It cuts out at `endFrame`.
   - Caption box: bottom-centred inside the safe box, max width 84% of the safe width, at most 2 lines at full size. White text with `-webkit-text-stroke: .16em var(--km-bc-edge)` and `paint-order: stroke fill`, weight 800.
   - The accent segment uses `--km-bc-accent`. The warning tone uses `--km-bc-warning` fill with a `--km-bc-warning-edge` stroke, and no accent is allowed.
-  - Corner label: top-left of the safe box, a solid `--km-bc-panel` box with `--km-bc-panel-ink` text. Font size is `1.9cqw` landscape and `3.6cqw` portrait, with the optional `sub` on a second line at 70%.
-  - Date stamp: top-right of the safe box in landscape; in portrait, directly under the corner label. It uses `--km-bc-muted` with the edge stroke.
+  - Corner label: top-left of the safe box, a solid `--km-bc-panel` box with `--km-bc-panel-ink` text. Font size is `MIN_TEXT_CQW` (2.8 / 5 cqw). The label may take 100% of the safe width and is fitted at ratio 1 with overflow reported. The optional `sub` is on a second line at the same size and weight, in `--km-bc-muted`. `compileTelopLayer` takes the layout and warns `corner-label-long`.
+  - Date stamp: top-right of the safe box in landscape; in portrait, directly under the corner label. It uses `--km-bc-ink` with the edge stroke, at `MIN_TEXT_CQW`.
   - Fitting uses `useFitText(minRatio = MIN_TEXT_CQW[layout] / base)`.
   - Each caption sets `data-km-telop-caption=<id>`, and the warning tone sets `data-km-tone="warning"`.
 
@@ -174,16 +175,18 @@ Other files:
     - `duplicate-id`
     - `empty-text`
   - Warning code: `reveals-too-close`, when two reveals are less than 0.75 s apart.
-  - `revealBoardAt(plan, frame, { reducedMotion? }) → { cells: { id; peel: number /*0..1*/; settled: boolean; anticipation: number /*0..1, the sheet lifts in the 10 frames before its peel*/ }[] }`
+  - `revealBoardAt(plan, frame, { reducedMotion? }) → { cells: { id; peel: number /*0..1*/; settled: boolean; anticipation: number /*0..1, a corner dog-ear lifts in the frames before the peel*/ }[]; settle: number; underline: number; push: number }`
+  - `revealPeelGeometry(state, width, height, reducedMotion?) → { travel, maxTravel, cover, flap, shadow }`. Anticipation lifts a corner dog-ear, not the sheet. `push` is on the board.
   - `revealBoardCues(plan) → BroadcastCue[]`: for every cell, `{id: "<id>/peel", frame: revealFrame, sound: "paper-peel", align: "start"}` and `{id: "<id>/landed", frame: revealFrame + 12}`.
   - `RevealBoard` props: `{ plan; frame; layout?; reducedMotion?; theme?; className?; style? }`
 - Rules:
   - **Layout.** Rows of cells, each with the marker in a square on the left and the value on the right. Landscape uses 1 column for ≤ 3 cells and 2 columns for 4–6. Portrait uses 1 column. Cells share equal heights and fill the safe box under an optional title.
-  - **Sheet.** A `--km-bc-paper` panel showing `cover` (or blank) over the value, hinged on its left edge.
-  - **Peel.** Over 12 frames the sheet rotates `rotateY(0 → -105deg)` with `transform-origin: left center` and `perspective: 80cqw`. It carries a moving linear-gradient highlight and a soft shadow on the value beneath. The value scales from 0.98 to 1 as the sheet passes 45°.
-  - **Anticipation.** In the 10 frames before a reveal, the sheet's free edge lifts by 0–4° and its shadow grows.
-  - **Settled.** After the peel, the accent tone draws an underline under the value over 8 frames.
-  - **Reduced motion.** A 6-frame crossfade from sheet to value, with no rotation and no anticipation.
+  - **Sheet.** A `--km-bc-paper` cover over the value, inside its cell.
+  - **Peel.** An in-plane corner peel over 12 frames from the top-right corner, with a straight diagonal fold. The cover is clipped behind the fold (clip-path polygon). The folded flap is in `--km-bc-paper-back`, shaded toward the fold. A narrow contact shadow sits ahead of the fold. Everything is clipped to the cell. The ease is `t²`. There is no highlight and no value scale.
+  - **Anticipation.** A small corner dog-ear (0.2 of the cell height) in the frames before the peel.
+  - **Headline entrance.** Settle over the last 8 frames of the peel (0.4 em rise and opacity, masked by the cell); then the accent underline over 8 frames.
+  - **Reduced motion.** A 6-frame fade of the cover, no fold.
+  - Minor 3: `reveal-out-of-range` when `revealFrame + 12 > durationFrames - 1`.
   - **Text fitting.** Each value uses `useFitText`. Latin words stay whole: use `overflow-wrap: anywhere` for CJK and wrap each Latin run in a `<span style="white-space:nowrap">`, from a pure `segmentForWrap(text)` helper that is exported and tested.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -193,8 +196,8 @@ Other files:
   - `anticipation rises only in the 10 frames before the reveal`
   - `cues name peel and landed frames with paper-peel`
   - `reveals 10 frames apart at 30 fps is a warning`
-  - `segmentForWrap keeps GPT-5.5 and Model X 2 whole`: `"Acme LabsのModel X 2が登場"` gives the Latin runs `Acme Labs` and `Model X 2` as nowrap spans.
-  - `reduced motion never rotates`: the rendered style has no `rotateY` at any frame.
+  - `segmentForWrap keeps Model-X.5 and Model X 2 whole`: `"Acme LabsのModel X 2が登場"` gives the Latin runs `Acme Labs` and `Model X 2` as nowrap spans.
+  - `reduced motion has no fold`: no fold geometry is computed, and the cover fades over 6 frames.
 - [ ] **Step 2: Run the test.** Expected: FAIL.
 - [ ] **Step 3: Implement** the item, spec, stories and catalog entries. The stories are `RevealBoard/Headlines3Landscape`, `RevealBoard/Headlines3Portrait` and `RevealBoard/SixCellsLandscape`.
 - [ ] **Step 4: Run the checks.** Expected: PASS.
@@ -243,9 +246,9 @@ Other files:
   - **Perspective board.**
     - `interface PerspectiveColumn { id: string; lens: string /*display label, e.g. "米メディア"*/; stance: string; source: { publisher: string; date?: string }; tone?: "neutral" | "concern" | "favour"; frame: number; lang? }`
     - `interface PerspectiveBoardContent { question?: string; columns: PerspectiveColumn[]; contrast?: { a: string; b: string; label?: string /*default "≠"*/ }; lang? }`
-    - Errors: column count outside 2–4 (`column-count`), `missing-source` (empty publisher), `unknown-contrast-id`, `empty-text`.
+    - Errors: column count outside 2–4 (`column-count`), `missing-source` (empty publisher), `unknown-contrast-id`, `empty-text`, `duplicate-id`, `column-out-of-range` and `question-long`.
     - Warning: `stance-long`, for a stance over 60 characters, which then needs the minimum text size.
-    - `perspectiveBoardAt(plan, frame, opts) → { question: number; columns: { enter: number }[]; contrast: number }`
+    - `perspectiveBoardAt(plan, frame, opts) → { question: number; columns: { enter: number }[]; contrast: number; push: number }`, where `push` starts at the first column's entrance per Minor 9
     - Layout: landscape puts the columns side by side; portrait stacks them as rows.
     - Each column shows the lens label as a chip, the stance (large), and a source line `出典: {publisher}{ · date}` at no less than the minimum text size.
     - The contrast marker draws once both its columns have entered: a connector between them with the label in the accent colour.
