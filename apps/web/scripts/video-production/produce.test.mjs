@@ -555,6 +555,19 @@ test("blocks paid Fish models before any provider call when per-job spending is 
   assert.equal(ctx.status().providerCalls, 0);
 });
 
+test("the free S3 Fish model passes the metering guard and reaches narration", async (t) => {
+  const ctx = await context(t);
+  ctx.job.voice = { ...source.voice, modelId: "s3-pro-free", voiceId: "licensed-reference" };
+  let seenModel;
+  ctx.injected.synthesizeNarration = async (rendered) => { seenModel = rendered.voice.modelId; throw Error("reached-narration"); };
+  const fish = {
+    ...ctx.opts, provider: "fish", allowNetwork: true, voiceReferenceConsent: true,
+    textTransmissionApproved: true, apiKey: "dummy",
+  };
+  await assert.rejects(produceVideo(ctx.job, fish, ctx.injected), /reached-narration/);
+  assert.equal(seenModel, "s3-pro-free");
+});
+
 test("direct pipeline call rejects budget exceeding job cap before generation", async (t) => {
   const ctx = await context(t);
   await assert.rejects(produceVideo(ctx.job, { ...ctx.opts, budgetUsd: 1 }, ctx.injected), /budget|cost/i);

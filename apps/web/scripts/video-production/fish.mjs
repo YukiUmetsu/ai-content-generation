@@ -1,8 +1,12 @@
 /** Fish Audio text-to-speech provider. No live calls without explicit consent. */
 const API_URL = "https://api.fish.audio/v1/tts";
 const MAX_WAV_BYTES = 16 * 1024 * 1024;
-const ACCEPTED_MODELS = new Set(["s1", "s2-pro", "s2.1-pro", "s2.1-pro-free", "drama-3"]);
+// Fish picks the model from the `model` header and falls back to a paid model for an
+// unknown value, so only reviewed IDs are sent. Paid S3 (`s3-pro`) is deliberately absent.
+const ACCEPTED_MODELS = new Set(["s1", "s2-pro", "s2.1-pro", "s2.1-pro-free", "s3-pro-free", "drama-3"]);
 const PAID_MODELS = new Set(["s1", "s2-pro", "s2.1-pro", "drama-3"]);
+/** The free models: the only ones the video pipeline may use, as it cannot meter paid requests. */
+export const FREE_FISH_MODELS = new Set([...ACCEPTED_MODELS].filter((id) => !PAID_MODELS.has(id)));
 const PCM_TYPES = new Set(["audio/pcm", "audio/x-pcm", "audio/l16", "application/octet-stream"]);
 const SAMPLE_RATE = 44100;
 
@@ -189,6 +193,12 @@ export async function synthesizeFishBeat(request, dependencies = {}) {
     sample_rate: SAMPLE_RATE,
     prosody: { speed: pace, volume: 0, normalize_loudness: true },
   };
+  // S3 offers no "low" latency and takes tone cues in the text; these settings were
+  // checked by ear and Whisper on the news-short demo (2026-12-10).
+  if (request.modelId.startsWith("s3-")) {
+    payload.latency = "balanced";
+    payload.prosody = { speed: pace, volume: 0 };
+  }
   const headers = {
     Authorization: `Bearer ${dependencies.apiKey}`,
     "Content-Type": "application/json",

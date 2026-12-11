@@ -82,6 +82,10 @@ test("preflight blocks paid Fish model and placeholder voice reference", async (
   const paid = await inspectProduction(invalidVoice, opts);
   assert.equal(paid.ready, false);
   assert.equal(paid.findings.some(({ code }) => code === "paid-fish-model-unmetered"), true);
+  const s3 = structuredClone(job);
+  s3.voice.modelId = "s3-pro-free";
+  const free = await inspectProduction(s3, opts);
+  assert.equal(free.findings.some(({ code }) => code === "paid-fish-model-unmetered"), false);
   const placeholder = await inspectProduction(job, opts);
   assert.equal(placeholder.ready, false);
   assert.equal(placeholder.findings.some(({ code }) => code === "fish-voice-missing"), true);
