@@ -219,6 +219,8 @@ pub enum Fetched {
 #[derive(Clone)]
 pub struct SafeHttp {
     client: reqwest::Client,
+    /// For `post_json`: follows no redirect, since a Bot API URL holds the token.
+    post_client: reqwest::Client,
     mode: Mode,
 }
 
@@ -239,17 +241,29 @@ impl SafeHttp {
                 Err(e) => attempt.error(e),
             }
         });
-        let client = reqwest::Client::builder()
+        let client = Self::client(mode, policy)?;
+        let post_client = Self::client(mode, redirect::Policy::none())?;
+        Ok(Self {
+            client,
+            post_client,
+            mode,
+        })
+    }
+
+    fn client(mode: Mode, policy: redirect::Policy) -> Result<reqwest::Client, FetchError> {
+        reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(policy)
+            // A redirect would otherwise carry the previous URL, which may
+            // hold a token, to the next host.
+            .referer(false)
             // A proxy (ALL_PROXY/HTTPS_PROXY, or the macOS system settings)
             // would resolve the target itself, bypassing PublicOnlyResolver.
             .no_proxy()
             .dns_resolver(Arc::new(PublicOnlyResolver { mode }))
             .build()
-            .map_err(|_| FetchError::Network)?;
-        Ok(Self { client, mode })
+            .map_err(|_| FetchError::Network)
     }
 
     pub async fn get(&self, req: FetchRequest<'_>) -> Result<Fetched, FetchError> {
@@ -294,7 +308,8 @@ impl SafeHttp {
     }
 
     /// POSTs JSON and returns the status and capped body whatever the status is
-    /// (the Bot API explains failures in the body). Used for the Bot API.
+    /// (the Bot API explains failures in the body). Used for the Bot API. A
+    /// redirect is not followed: its status comes back as it is.
     pub async fn post_json(
         &self,
         url: &Url,
@@ -304,7 +319,7 @@ impl SafeHttp {
     ) -> Result<(u16, Vec<u8>), FetchError> {
         redirect_allowed(url, 0, self.mode)?;
         let mut resp = self
-            .client
+            .post_client
             .post(url.clone())
             .timeout(timeout)
             .json(body)
@@ -702,6 +717,63 @@ mod tests {
             .unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"{\"ok\":true}");
+    }
+
+    /// A stub that records each request head and redirects `/a` to `/b`.
+    async fn redirecting_stub(
+        status: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let base = stub(move |head| {
+            log.lock().unwrap().push(head.to_ascii_lowercase());
+            if head.contains(" /a ") {
+                format!(
+                    "HTTP/1.1 {status}\r\nlocation: /b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+                .into_bytes()
+            } else {
+                ok(b"{\"ok\":true}")
+            }
+        })
+        .await;
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_send_the_previous_url_as_referer() {
+        let (base, seen) = redirecting_stub("302 Found").await;
+        let http = SafeHttp::for_testing().unwrap();
+        let u = url(&format!("{base}/a"));
+        assert!(matches!(
+            http.get(req(&u, 1000)).await.unwrap(),
+            Fetched::Body { .. }
+        ));
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 2, "the redirect is followed");
+        assert!(!heads[1].contains("referer:"), "{}", heads[1]);
+    }
+
+    #[tokio::test]
+    async fn post_json_does_not_follow_redirects() {
+        let (base, seen) = redirecting_stub("307 Temporary Redirect").await;
+        let http = SafeHttp::for_testing().unwrap();
+        let u = url(&format!("{base}/a"));
+        let (status, _) = http
+            .post_json(
+                &u,
+                &serde_json::json!({"a": 1}),
+                1000,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 307);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the redirect is not followed"
+        );
     }
 
     #[tokio::test]
