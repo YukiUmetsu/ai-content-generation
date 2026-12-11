@@ -122,19 +122,60 @@ describe("ProviderConnections", () => {
     const field=await screen.findByLabelText(/Telegram ボットトークン/);
     expect(field).toHaveAttribute("placeholder","ボットトークンを貼り付け");
     expect(screen.getByLabelText(/YouTube Data API キー/)).toHaveAttribute("placeholder","キーを貼り付け");
-    const remove=screen.getAllByRole("button",{name:"保存キーを削除"});
-    await user.click(remove[1]);
+    await user.click(screen.getByRole("button",{name:"保存したボットトークンを削除"}));
     expect(confirm).toHaveBeenLastCalledWith("保存されたボットトークンをキーチェーンから削除しますか？");
-    await user.click(remove[0]);
+    await user.click(screen.getByRole("button",{name:"保存キーを削除"}));
     expect(confirm).toHaveBeenLastCalledWith("保存された API キーをキーチェーンから削除しますか？");
     unmount();
     render(<ProviderConnections locale="en" />);
-    const english=await screen.findAllByRole("button",{name:"Remove saved key"});
-    await user.click(english[1]);
+    await user.click(await screen.findByRole("button",{name:"Remove saved bot token"}));
     expect(confirm).toHaveBeenLastCalledWith("Remove the saved Telegram bot token from macOS Keychain?");
-    await user.click(english[0]);
+    await user.click(screen.getByRole("button",{name:"Remove saved key"}));
     expect(confirm).toHaveBeenLastCalledWith("Remove the saved YouTube Data API v3 API key from macOS Keychain?");
     expect(deleteProviderKey).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it("says bot token on the whole Telegram card, from the helper line to the messages", async () => {
+    const user=userEvent.setup();
+    const saved={...telegram,configured:true,source:"keychain" as const};
+    vi.mocked(loadProviderConnections).mockResolvedValue([missing,fish,saved]);
+    const confirm=vi.spyOn(window,"confirm").mockReturnValue(true);
+    render(<ProviderConnections locale="en" />);
+    expect(await screen.findByText("Enter a new bot token to save or replace it. The saved token is never displayed again.")).toBeInTheDocument();
+    expect(screen.getAllByText("Enter a new key to save or replace it. The saved key is never displayed again.")).toHaveLength(2);
+    await user.type(screen.getByLabelText(/Telegram bot token/i),"123456:telegram-private-token");
+    await user.click(screen.getAllByRole("button",{name:"Save to Keychain"})[2]);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Telegram bot token saved securely.");
+    await user.click(screen.getByRole("button",{name:"Remove saved bot token"}));
+    await waitFor(()=>expect(deleteProviderKey).toHaveBeenCalledWith("telegram"));
+    expect(await screen.findByText("Saved bot token removed from Keychain.")).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Telegram bot (API )?key/);
+    confirm.mockRestore();
+  });
+
+  it("names and describes every provider in Japanese", async () => {
+    const user=userEvent.setup();
+    const saved={...telegram,configured:true,source:"keychain" as const};
+    vi.mocked(loadProviderConnections).mockResolvedValue([missing,fish,saved]);
+    const confirm=vi.spyOn(window,"confirm").mockReturnValue(true);
+    render(<ProviderConnections locale="ja" />);
+    expect(await screen.findByText("Telegram ボット")).toBeInTheDocument();
+    expect(screen.getByText("毎日のニュース上位3本と選択ボタン")).toBeInTheDocument();
+    expect(screen.getByText("YouTube Data API v3")).toBeInTheDocument();
+    expect(screen.getByText("リサーチと定期的なトピック収集")).toBeInTheDocument();
+    expect(screen.getByText("Fish Audio")).toBeInTheDocument();
+    expect(screen.getByText("ナレーションとシーン音声のプレビュー（音声の使用許可が必要）")).toBeInTheDocument();
+    for (const english of ["Telegram bot","Daily news top 3 and pick buttons","Research and scheduled topic collection"]) {
+      expect(screen.queryByText(english)).not.toBeInTheDocument();
+    }
+    expect(screen.getByText("新しいボットトークンを入力すると置き換えられます。保存後はトークンを再表示できません。")).toBeInTheDocument();
+    expect(screen.getByRole("button",{name:"Telegram ボット の接続状態を更新"})).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Telegram ボットトークン/),"123456:telegram-private-token");
+    await user.click(screen.getAllByRole("button",{name:"キーチェーンに保存"})[2]);
+    expect(await screen.findByText("ボットトークンを安全に保存しました。")).toBeInTheDocument();
+    await user.click(screen.getByRole("button",{name:"保存したボットトークンを削除"}));
+    expect(await screen.findByText("保存されたボットトークンを削除しました。")).toBeInTheDocument();
     confirm.mockRestore();
   });
 });
