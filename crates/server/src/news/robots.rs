@@ -162,12 +162,24 @@ impl RobotsRules {
     }
 }
 
-/// Per-origin robots.txt answers, kept for 24 hours. A missing or unreadable
-/// robots.txt means allowed; a failure other than "not found" is remembered only
+/// What robots.txt says about one URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Robots {
+    Allowed,
+    Disallowed,
+    /// The server answered robots.txt with a 5xx. RFC 9309 says to assume a
+    /// complete disallow; it is asked again after `ROBOTS_RETRY_SECS`.
+    Unavailable,
+}
+
+/// Per-origin robots.txt answers, kept for 24 hours. A missing robots.txt
+/// (4xx) means allowed and a 5xx means disallowed (RFC 9309). Any other
+/// failure means allowed. A failure other than "not found" is remembered only
 /// briefly so a dead host is not asked again for every item.
 #[derive(Debug, Default)]
 pub struct RobotsCache {
-    entries: HashMap<String, (i64, RobotsRules)>,
+    /// `None` rules: the server answered with a 5xx.
+    entries: HashMap<String, (i64, Option<RobotsRules>)>,
 }
 
 impl RobotsCache {
@@ -175,7 +187,7 @@ impl RobotsCache {
         Self::default()
     }
 
-    pub async fn allowed(&mut self, http: &SafeHttp, url: &Url, now: i64) -> bool {
+    pub async fn check(&mut self, http: &SafeHttp, url: &Url, now: i64) -> Robots {
         let origin = url.origin().ascii_serialization();
         let fresh = self
             .entries
@@ -184,22 +196,29 @@ impl RobotsCache {
         if !fresh {
             let entry = match url.join("/robots.txt") {
                 Ok(robots_url) => fetch_robots(http, &robots_url, now).await,
-                Err(_) => (now + ROBOTS_RETRY_SECS, RobotsRules::default()),
+                Err(_) => (now + ROBOTS_RETRY_SECS, Some(RobotsRules::default())),
             };
             self.entries.insert(origin.clone(), entry);
         }
         let Some((_, rules)) = self.entries.get(&origin) else {
-            return true;
+            return Robots::Allowed;
+        };
+        let Some(rules) = rules else {
+            return Robots::Unavailable;
         };
         let target = match url.query() {
             Some(query) => format!("{}?{query}", url.path()),
             None => url.path().to_string(),
         };
-        rules.allows(&target)
+        if rules.allows(&target) {
+            Robots::Allowed
+        } else {
+            Robots::Disallowed
+        }
     }
 }
 
-async fn fetch_robots(http: &SafeHttp, url: &Url, now: i64) -> (i64, RobotsRules) {
+async fn fetch_robots(http: &SafeHttp, url: &Url, now: i64) -> (i64, Option<RobotsRules>) {
     let result = http
         .get(FetchRequest {
             url,
@@ -212,12 +231,15 @@ async fn fetch_robots(http: &SafeHttp, url: &Url, now: i64) -> (i64, RobotsRules
     match result {
         Ok(Fetched::Body { bytes, .. }) => (
             now + ROBOTS_TTL_SECS,
-            RobotsRules::parse(&String::from_utf8_lossy(&bytes)),
+            Some(RobotsRules::parse(&String::from_utf8_lossy(&bytes))),
         ),
         Err(FetchError::Status(code)) if (400..500).contains(&code) => {
-            (now + ROBOTS_TTL_SECS, RobotsRules::default())
+            (now + ROBOTS_TTL_SECS, Some(RobotsRules::default()))
         }
-        _ => (now + ROBOTS_RETRY_SECS, RobotsRules::default()),
+        Err(FetchError::Status(code)) if (500..600).contains(&code) => {
+            (now + ROBOTS_RETRY_SECS, None)
+        }
+        _ => (now + ROBOTS_RETRY_SECS, Some(RobotsRules::default())),
     }
 }
 

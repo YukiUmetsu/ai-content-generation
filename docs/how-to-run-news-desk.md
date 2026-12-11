@@ -7,7 +7,7 @@ It runs inside the ContentGen server (`cargo run -p contentgen-server`). It does
 ## What it does each minute
 
 1. Polls up to 8 due feeds. Between 00:00 and 04:00 JST, official feeds are polled every 10 minutes and the others every 30. Outside that window they are polled every 1 to 2 hours. A feed that fails is retried at its normal interval once, then waits twice as long after each further failure. If 3 feeds in a row cannot be reached (the network is down), the rest wait for the next minute's tick. An entry published more than 48 hours before the desk first sees it (a new feed's old entries) is stored but never ranked.
-2. Saves up to 10 article pages, with 2 seconds between pages from one site, and only where the site's `robots.txt` allows it.
+2. Saves up to 10 article pages, with 2 seconds between pages from one site, and only where the site's `robots.txt` allows it. If `robots.txt` answers with a server error, the page waits and is tried again later, up to 3 times.
 3. At 04:00 JST it ranks the stories once:
    - **A:** an official source and either 2 US outlets or 10 Hacker News points an hour.
    - **B:** an official source.

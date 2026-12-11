@@ -17,7 +17,7 @@ use url::Url;
 
 use super::NewsError;
 use super::html_text::{children, parse_document, parse_document_guarded};
-use super::robots::RobotsCache;
+use super::robots::{Robots, RobotsCache};
 use super::safe_http::{FetchError, FetchRequest, Fetched, SafeHttp, is_blocked_host};
 use super::urls::canonical_url;
 use crate::research::evidence_store::insert_bundle;
@@ -572,9 +572,20 @@ pub async fn capture_pending_spaced(
             )?);
             continue;
         }
-        if !robots.allowed(http, &url, now).await {
-            outcomes.push(finish(&conn_factory()?, &item, "blocked", "robots", false)?);
-            continue;
+        match robots.check(http, &url, now).await {
+            Robots::Allowed => {}
+            Robots::Disallowed => {
+                outcomes.push(finish(&conn_factory()?, &item, "blocked", "robots", false)?);
+                continue;
+            }
+            Robots::Unavailable => {
+                outcomes.push(retry_or_fail(
+                    &conn_factory()?,
+                    &item,
+                    "robots-unavailable",
+                )?);
+                continue;
+            }
         }
         let host = url.host_str().unwrap_or_default().to_string();
         if let Some(last) = last_fetch.get(&host) {
@@ -1062,6 +1073,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_robots_server_error_means_disallow_until_it_answers() {
+        let (origin, hits) = stub(|path| match path {
+            "/robots.txt" => reply("503 Service Unavailable", "text/plain", "", "busy"),
+            "/a" => html(OPENAI_PAGE),
+            _ => not_found(),
+        })
+        .await;
+        let fx = Fixture::new();
+        fx.add("a", &format!("{origin}/a"), 1, false);
+        let mut robots = RobotsCache::new();
+        let outcomes = fx.tick(&mut robots, 1_000, NO_WAIT).await;
+        assert_eq!(outcomes[0].reason.as_deref(), Some("robots-unavailable"));
+        // RFC 9309: a 5xx means disallow. It is not a lasting "no", so the
+        // item is tried again like any failed fetch, not blocked for good.
+        assert_eq!(fx.state("a").0, "pending");
+        assert_eq!(fx.state("a").1, 1);
+        let paths: Vec<String> = hits.lock().unwrap().iter().map(|h| h.0.clone()).collect();
+        assert_eq!(
+            paths,
+            vec!["/robots.txt".to_string()],
+            "the page is not fetched"
+        );
+    }
+
+    #[tokio::test]
     async fn blocked_host_is_marked_without_fetching() {
         let fx = Fixture::new();
         fx.add("yt", "https://www.youtube.com/watch?v=abc", 1, false);
@@ -1268,12 +1304,15 @@ mod tests {
         let mut robots = RobotsCache::new();
         let http = SafeHttp::for_testing().unwrap();
         let url = Url::parse(&format!("{origin}/ok")).unwrap();
-        assert!(robots.allowed(&http, &url, 0).await);
-        assert!(robots.allowed(&http, &url, 86_399).await);
+        assert_eq!(robots.check(&http, &url, 0).await, Robots::Allowed);
+        assert_eq!(robots.check(&http, &url, 86_399).await, Robots::Allowed);
         assert_eq!(hits.lock().unwrap().len(), 1);
-        assert!(robots.allowed(&http, &url, 86_400).await);
+        assert_eq!(robots.check(&http, &url, 86_400).await, Robots::Allowed);
         assert_eq!(hits.lock().unwrap().len(), 2);
         let private = Url::parse(&format!("{origin}/private/a?x=1")).unwrap();
-        assert!(!robots.allowed(&http, &private, 86_400).await);
+        assert_eq!(
+            robots.check(&http, &private, 86_400).await,
+            Robots::Disallowed
+        );
     }
 }
