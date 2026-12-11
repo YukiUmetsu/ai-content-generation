@@ -138,12 +138,13 @@ pub fn seed(
     Ok(())
 }
 
+/// Sources due at `now`: official ones first, then the longest waiting.
 pub fn due(conn: &Connection, now: i64, limit: usize) -> Result<Vec<DueSource>, NewsError> {
     let mut statement = conn.prepare(
         "SELECT id, name, url, lens, language, capture_pages, etag, last_modified
          FROM news_sources
          WHERE enabled = 1 AND next_poll_at <= ?1
-         ORDER BY next_poll_at, id
+         ORDER BY lens = 'official' DESC, next_poll_at, id
          LIMIT ?2",
     )?;
     let rows = statement.query_map(
@@ -425,6 +426,30 @@ mod tests {
         assert_eq!(ids(2_000, 10), vec!["c", "b"]);
         assert_eq!(ids(2_000, 1), vec!["c"]);
         assert_eq!(ids(6_000, 10), vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn due_puts_official_sources_first() {
+        let mut c = conn();
+        let press = |id: &str| SourceSpec {
+            lens: "us_press".into(),
+            ..spec(id)
+        };
+        seed(
+            &mut c,
+            &[press("a"), spec("b"), press("c"), spec("d")],
+            &SourceOverrides::default(),
+        )
+        .unwrap();
+        // The press feeds have waited longer, yet the official ones go first.
+        record_ok(&c, "b", 1_000, None, None, true).unwrap(); // next = 1600
+        record_ok(&c, "d", 1_100, None, None, true).unwrap(); // next = 1700
+        let ids: Vec<String> = due(&c, 2_000, 3)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(ids, ["b", "d", "a"]);
     }
 
     #[test]

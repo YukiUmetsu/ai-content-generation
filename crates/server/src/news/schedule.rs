@@ -13,6 +13,9 @@ const LATE_START_SECONDS: i64 = 8 * 3600;
 /// A run this long after the cutoff or less is on time: a tick that ran long
 /// (slow feeds and pages) is not a stopped server.
 pub const LATE_GRACE_SECONDS: i64 = 15 * 60;
+/// A late run waits at most this long, from the tick that first found it
+/// late, for the feeds that are due to be polled.
+pub const LATE_DRAIN_SECONDS: i64 = 15 * 60;
 /// Time to pick for a run made after the configured pick deadline.
 const LATE_PICK_SECONDS: i64 = 2 * 3600;
 /// The least time to pick for a run made before the configured deadline.
@@ -60,9 +63,10 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
     if now < cutoff {
         CutoffAction::Wait
     } else if now < cutoff.saturating_add(LATE_START_SECONDS) {
-        // A late run ranks up to its own start: the tick polled the due
-        // feeds first (stamped `now`), and what the night brought counts
-        // today. The window is half-open, so it ends one second after `now`.
+        // A late run ranks up to the moment it runs: the worker first polls
+        // the due feeds (see `late_wait_over`), and what the night brought
+        // counts today. The window is half-open, so it ends one second after
+        // `now`.
         let on_time = now <= cutoff.saturating_add(LATE_GRACE_SECONDS);
         CutoffAction::Run {
             jst_date: today,
@@ -75,6 +79,13 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
     } else {
         CutoffAction::Missed { jst_date: today }
     }
+}
+
+/// Whether a late run that began waiting at `started` ranks at `now`: once
+/// no feed is due, or `LATE_DRAIN_SECONDS` after it began, whichever is
+/// first.
+pub fn late_wait_over(started: i64, now: i64, feeds_due: bool) -> bool {
+    !feeds_due || now >= started.saturating_add(LATE_DRAIN_SECONDS)
 }
 
 /// The pick deadline of a run for `run_date` created at `created_at`: the

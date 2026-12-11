@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -57,6 +58,9 @@ pub struct NewsRuntime {
     telegram_poll: Mutex<Option<TelegramPoll>>,
     token: tokio::sync::Mutex<Option<CachedToken>>,
     token_forgotten: AtomicBool,
+    /// The JST date of a late run that is waiting for due feeds, and when it
+    /// began waiting. Kept in memory: a restart starts the wait again.
+    late_start: Mutex<Option<(NaiveDate, i64)>>,
 }
 
 impl std::fmt::Debug for NewsRuntime {
@@ -77,6 +81,35 @@ impl NewsRuntime {
             telegram_poll: Mutex::new(None),
             token: tokio::sync::Mutex::new(None),
             token_forgotten: AtomicBool::new(false),
+            late_start: Mutex::new(None),
+        }
+    }
+
+    /// When the late run for `date` began waiting, recording `now` if it
+    /// begins now.
+    fn begin_late_run(&self, date: NaiveDate, now: i64) -> i64 {
+        let Ok(mut late) = self.late_start.lock() else {
+            return now;
+        };
+        match *late {
+            Some((d, started)) if d == date => started,
+            _ => {
+                *late = Some((date, now));
+                now
+            }
+        }
+    }
+
+    /// Whether a late run for `date` is waiting for due feeds.
+    fn late_run_waiting(&self, date: NaiveDate) -> bool {
+        self.late_start
+            .lock()
+            .is_ok_and(|late| late.is_some_and(|(d, _)| d == date))
+    }
+
+    fn end_late_run(&self) {
+        if let Ok(mut late) = self.late_start.lock() {
+            *late = None;
         }
     }
 
@@ -181,7 +214,8 @@ pub struct TickReport {
     pub poll_failures: usize,
     pub new_items: usize,
     pub captured: usize,
-    /// `ranked` or `missed` when this tick ran today's cutoff.
+    /// `ranked` or `missed` when this tick ran today's cutoff, `draining`
+    /// while a late run waits for due feeds.
     pub cutoff: Option<&'static str>,
     pub deadline_picks: usize,
     pub sent: usize,
@@ -261,7 +295,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
             Err(err) => report.failed("capture", &err),
         }
     }
-    if let Err(err) = cutoff_step(&factory, deps, &cfg, now, &mut report).await {
+    if let Err(err) = cutoff_step(runtime, &factory, deps, &cfg, now, &mut report).await {
         report.failed("cutoff", &err);
     }
     match factory().and_then(|mut conn| telegram::apply_deadline(&mut conn, &cfg, now)) {
@@ -320,6 +354,7 @@ async fn poll_feeds(
 /// message is queued: a crash between the run and the queue heals on the
 /// next tick.
 async fn cutoff_step(
+    runtime: &NewsRuntime,
     factory: &impl Fn() -> Result<Connection, NewsError>,
     deps: &NewsDeps,
     cfg: &NewsConfig,
@@ -334,12 +369,35 @@ async fn cutoff_step(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let run = match schedule::cutoff_action(now, cfg, existing.as_ref().map(|(_, s)| s.as_str())) {
+    let mut action = schedule::cutoff_action(now, cfg, existing.as_ref().map(|(_, s)| s.as_str()));
+    // A late run that began waiting before the missed line still runs.
+    if let CutoffAction::Missed { jst_date } = action
+        && runtime.late_run_waiting(jst_date)
+    {
+        action = CutoffAction::Run {
+            jst_date,
+            cutoff_at: now.saturating_add(1),
+        };
+    }
+    let run = match action {
         CutoffAction::Run {
             jst_date,
             cutoff_at,
         } => {
+            // A late run first drains the feeds that are due, over as many
+            // ticks as that takes (a tick polls at most `MAX_POLLS`), for at
+            // most `LATE_DRAIN_SECONDS`. A network stop ends only a tick's
+            // polls, not the wait.
+            if schedule::ran_late(cutoff_at, cfg, jst_date) {
+                let started = runtime.begin_late_run(jst_date, now);
+                let feeds_due = !sources::due(&factory()?, now, 1)?.is_empty();
+                if !schedule::late_wait_over(started, now, feeds_due) {
+                    report.cutoff = Some("draining");
+                    return Ok(());
+                }
+            }
             let id = rank::run_cutoff(factory, deps, cfg, jst_date, cutoff_at, now).await?;
+            runtime.end_late_run();
             report.cutoff = Some("ranked");
             Some((id.0, "ranked".to_string()))
         }
@@ -688,6 +746,129 @@ mod tests {
         assert_eq!(failures, [1, 1, 1, 0, 0]);
         let due = sources::due(&factory().unwrap(), 1_000, 10).unwrap();
         assert_eq!(due.len(), 2);
+    }
+
+    /// A database whose `ids` sources are all due and never answer, with no
+    /// items, and the deps that reach nothing.
+    fn due_desk(dir: &Path, ids: &[&str]) -> (PathBuf, NewsDeps) {
+        let path = dir.join("news.db");
+        let mut conn = crate::db::open(&path).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let specs: Vec<_> = ids.iter().map(|id| dead_source(id)).collect();
+        sources::seed(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
+        let dead = url::Url::parse("http://127.0.0.1:1/").unwrap();
+        (path, NewsDeps::for_testing(dead.clone(), dead).unwrap())
+    }
+
+    fn jst(h: u32, m: u32) -> i64 {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        schedule::cutoff_at(date, chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap())
+    }
+
+    fn run_row(path: &Path) -> Option<(i64, i64)> {
+        crate::db::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT cutoff_at, created_at FROM news_daily_runs WHERE state = 'ranked'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_late_run_ranks_after_fifteen_minutes_even_with_feeds_still_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &["a", "b"]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let cfg = NewsConfig::disabled_default();
+        let step = |now: i64| {
+            let (runtime, factory, deps, cfg) = (&runtime, &factory, &deps, &cfg);
+            async move {
+                let mut report = TickReport::off(now);
+                cutoff_step(runtime, factory, deps, cfg, now, &mut report)
+                    .await
+                    .unwrap();
+                report.cutoff
+            }
+        };
+        // The server starts at 05:10 JST with feeds due: the run waits for
+        // them.
+        assert_eq!(step(jst(5, 10)).await, Some("draining"));
+        assert_eq!(step(jst(5, 24)).await, Some("draining"));
+        assert_eq!(run_row(&path), None);
+        // 15 minutes after the late start it ranks, though both feeds are
+        // still due, with the window ending at that moment.
+        assert_eq!(
+            sources::due(&factory().unwrap(), jst(5, 25), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(step(jst(5, 25)).await, Some("ranked"));
+        assert_eq!(run_row(&path), Some((jst(5, 25) + 1, jst(5, 25))));
+        assert_eq!(step(jst(5, 26)).await, None, "made once");
+    }
+
+    #[tokio::test]
+    async fn a_late_run_with_nothing_due_ranks_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &[]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let mut report = TickReport::off(jst(5, 10));
+        let cfg = NewsConfig::disabled_default();
+        cutoff_step(&runtime, &factory, &deps, &cfg, jst(5, 10), &mut report)
+            .await
+            .unwrap();
+        assert_eq!(report.cutoff, Some("ranked"));
+        assert_eq!(run_row(&path), Some((jst(5, 10) + 1, jst(5, 10))));
+    }
+
+    #[tokio::test]
+    async fn a_network_stop_ends_the_ticks_polls_but_not_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &["a", "b", "c", "d", "e"]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let cfg = NewsConfig::disabled_default();
+        let mut cutoffs = Vec::new();
+        for now in [jst(5, 10), jst(5, 11)] {
+            let mut report = TickReport::off(now);
+            poll_feeds(&factory, &deps, &cfg, now, &mut report).await;
+            cutoff_step(&runtime, &factory, &deps, &cfg, now, &mut report)
+                .await
+                .unwrap();
+            cutoffs.push((report.polled, report.cutoff));
+        }
+        // Three unreachable feeds stop the first tick's polls; two are still
+        // due, so the run waits. The next tick polls them and ranks.
+        assert_eq!(cutoffs, [(3, Some("draining")), (2, Some("ranked"))]);
+        assert_eq!(run_row(&path), Some((jst(5, 11) + 1, jst(5, 11))));
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_crosses_the_missed_line_still_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &["a"]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let cfg = NewsConfig::disabled_default();
+        for (now, expected) in [
+            (jst(11, 55), Some("draining")),
+            // 12:00 JST is 8 h after the cutoff, but the run already began.
+            (jst(12, 0), Some("draining")),
+            (jst(12, 10), Some("ranked")),
+        ] {
+            let mut report = TickReport::off(now);
+            cutoff_step(&runtime, &factory, &deps, &cfg, now, &mut report)
+                .await
+                .unwrap();
+            assert_eq!(report.cutoff, expected, "at {now}");
+        }
+        assert_eq!(run_row(&path), Some((jst(12, 10) + 1, jst(12, 10))));
     }
 
     /// An in-memory store that counts reads and can refuse them.

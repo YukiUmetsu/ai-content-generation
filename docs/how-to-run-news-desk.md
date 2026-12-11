@@ -6,7 +6,7 @@ It runs inside the ContentGen server (`cargo run -p contentgen-server`). It does
 
 ## What it does each minute
 
-1. Polls up to 8 due feeds. Between 00:00 and 04:00 JST, official feeds are polled every 10 minutes and the others every 30. Outside that window they are polled every 1 to 2 hours. A feed that fails is retried at its normal interval once, then waits twice as long after each further failure. If 3 feeds in a row cannot be reached (the network is down), the rest wait for the next minute's tick. An entry published more than 48 hours before the desk first sees it (a new feed's old entries) is stored but never ranked.
+1. Polls up to 8 due feeds, official feeds first. Between 00:00 and 04:00 JST, official feeds are polled every 10 minutes and the others every 30. Outside that window they are polled every 1 to 2 hours. A feed that fails is retried at its normal interval once, then waits twice as long after each further failure. If 3 feeds in a row cannot be reached (the network is down), the rest wait for the next minute's tick. An entry published more than 48 hours before the desk first sees it (a new feed's old entries) is stored but never ranked.
 2. Saves up to 10 article pages, with 2 seconds between pages from one site, and only where the site's `robots.txt` allows it. If `robots.txt` answers with a server error, the page waits and is tried again later, up to 3 times.
 3. At 04:00 JST it ranks the stories once:
    - **A:** an official source and either 2 US outlets or 10 Hacker News points an hour.
@@ -15,7 +15,7 @@ It runs inside the ContentGen server (`cargo run -p contentgen-server`). It does
 4. Picks #1 at 06:00 JST if you have not picked. You always get at least 30 minutes: a run made at 05:50 JST has until 06:20. A run made at 06:00 JST or later (a late start) gives you 2 hours from the run instead. The message shows the run's deadline.
 5. Sends queued Telegram messages.
 
-If the server starts more than 15 minutes after the cutoff but within 8 hours, the run is late: it polls the due feeds first and ranks everything seen up to its start, and the message says so (「サーバー停止のため 14:10 CST に遅れて集計」). If it starts more than 8 hours after the cutoff (after 12:00 JST), the day is recorded as missed. You get a message saying so.
+If the server starts more than 15 minutes after the cutoff but within 8 hours, the run is late. It first polls every due feed, 8 a minute and official feeds first, until none is due or 15 minutes have passed. A network outage only pauses that minute's polls. It then ranks everything seen up to that moment, and the message gives the time it ran (「サーバー停止のため 14:10 CST に遅れて集計」). `pnpm news status` shows `draining` while it waits. If it starts more than 8 hours after the cutoff (after 12:00 JST), the day is recorded as missed. You get a message saying so.
 
 ## It is off until you turn it on
 

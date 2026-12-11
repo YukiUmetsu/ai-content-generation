@@ -552,6 +552,81 @@ async fn a_late_start_ranks_what_it_polls_in_that_tick() {
     assert_eq!(desk.tick(jst(5, 11)).await.cutoff, None, "once");
 }
 
+/// Twelve feeds of one overnight story each, more than one tick polls.
+const NIGHT_TOPICS: [&str; 12] = [
+    "harbor", "violin", "glacier", "lantern", "orchard", "compass", "meadow", "falcon", "pottery",
+    "canyon", "saffron", "beacon",
+];
+
+#[tokio::test]
+async fn a_late_start_drains_every_due_feed_before_it_ranks() {
+    let desk = Desk::new().await;
+    let mut sources = Vec::new();
+    {
+        let mut stub = desk.stub.lock().unwrap();
+        for (n, topic) in NIGHT_TOPICS.iter().enumerate() {
+            let path = format!("/feeds/night-{n}.xml");
+            let link = format!("{}night/{topic}", desk.base);
+            stub.feeds.insert(
+                path.clone(),
+                rss(&[(&format!("Researchers describe the {topic} result"), &link)]),
+            );
+            // Half official, listed last, so the poll order is tested too.
+            let lens = if n >= 6 { "official" } else { "us_press" };
+            sources.push(json!({
+                "id": format!("night-{n}"), "name": format!("Night {n}"),
+                "url": desk.url(&path[1..]), "lens": lens, "language": "en",
+                "capturePages": false, "pollActiveMinutes": 10, "pollIdleMinutes": 60,
+            }));
+        }
+    }
+    desk.write_config(true, &sources);
+    desk.pair();
+
+    // The server was off all night and starts at 05:10 JST. One tick polls
+    // 8 feeds, official first; 4 are still due, so the run waits.
+    let first = desk.tick(jst(5, 10)).await;
+    assert_eq!((first.polled, first.new_items), (8, 8), "{first:?}");
+    assert_eq!(first.cutoff, Some("draining"), "{first:?}");
+    assert_eq!(desk.count("news_daily_runs"), 0);
+    assert!(desk.sent().is_empty());
+    for n in 6..12 {
+        assert_eq!(
+            desk.hits(&format!("/feeds/night-{n}.xml")),
+            1,
+            "official {n}"
+        );
+    }
+
+    // The next tick polls the rest and ranks with the window ending then.
+    let second = desk.tick(jst(5, 11)).await;
+    assert_eq!((second.polled, second.new_items), (4, 4), "{second:?}");
+    assert_eq!(second.cutoff, Some("ranked"), "{second:?}");
+    let (cutoff, created): (i64, i64) = desk
+        .conn()
+        .query_row(
+            "SELECT cutoff_at, created_at FROM news_daily_runs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((cutoff, created), (jst(5, 11) + 1, jst(5, 11)));
+    assert_eq!(
+        desk.count("news_run_stories"),
+        12,
+        "every overnight story ranks"
+    );
+    let sent = desk.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("\nサーバー停止のため 14:11 CST に遅れて集計\n"),
+        "the actual run time: {}",
+        sent[0]
+    );
+    assert_eq!(desk.tick(jst(5, 12)).await.cutoff, None, "once");
+    assert_eq!(desk.count("news_daily_runs"), 1);
+}
+
 #[tokio::test]
 async fn a_run_after_the_pick_deadline_gets_its_own() {
     let desk = Desk::new().await;
