@@ -105,6 +105,14 @@ pub struct Candidate {
     pub items: Vec<ClusterItem>,
     pub us_publishers: u32,
     pub hn_points_per_hour: Option<f64>,
+    /// Japanese items joined to a non-Japanese item by a URL, a link or a
+    /// version term. A post that shares only product names with the story is
+    /// not coverage of it.
+    pub jp_covered: BTreeSet<String>,
+}
+
+fn is_japanese(item: &ClusterItem) -> bool {
+    matches!(item.lens, Lens::JpPress | Lens::JpPractitioners)
 }
 
 impl Candidate {
@@ -114,11 +122,27 @@ impl Candidate {
             .iter()
             .filter_map(|id| by_id.get(id).cloned())
             .collect();
+        let jp_covered = story
+            .strong_parts
+            .iter()
+            .map(|part| {
+                part.iter()
+                    .filter_map(|id| by_id.get(id))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|part| part.iter().any(|i| !is_japanese(i)))
+            .flat_map(|part| {
+                part.into_iter()
+                    .filter(|i| is_japanese(i))
+                    .map(|i| i.id.clone())
+            })
+            .collect();
         Candidate {
             key: story.key,
             us_publishers: count_us_publishers(&items),
             items,
             hn_points_per_hour: None,
+            jp_covered,
         }
     }
 
@@ -246,7 +270,7 @@ fn ranked_story(c: &Candidate, position: u8) -> RankedStory {
         jp_coverage: c
             .items
             .iter()
-            .filter(|i| matches!(i.lens, Lens::JpPress | Lens::JpPractitioners))
+            .filter(|i| c.jp_covered.contains(&i.id))
             .map(item_ref)
             .collect(),
         items: c.items.iter().map(item_ref).collect(),
@@ -1437,6 +1461,114 @@ mod tests {
             let previewed: RankedDoc = serde_json::from_value(value).unwrap();
             assert_eq!(shape(&previewed), shape(&neutral));
         }
+    }
+
+    #[test]
+    fn a_jp_post_joined_only_by_names_is_not_coverage() {
+        let mut primary = item(
+            "p",
+            "https://lab.example/a",
+            Lens::Official,
+            CUTOFF - 5 * H,
+            true,
+        );
+        primary.title = "NotebookLM now exports to ChatGPT".into();
+        let mut names = item(
+            "n",
+            "https://zenn.example/n",
+            Lens::JpPractitioners,
+            CUTOFF - 4 * H,
+            false,
+        );
+        names.title = "ChatGPTとNotebookLMで勉強ノート".into();
+        let mut linked = item(
+            "l",
+            "https://jp.example/l",
+            Lens::JpPress,
+            CUTOFF - 3 * H,
+            false,
+        );
+        linked.title = "グーグルが新機能".into();
+        linked.links = vec![primary.canonical_url.clone()];
+        let c = cand(vec![primary, names, linked]);
+        let story = ranked_story(&c, 1);
+        assert_eq!(story.items.len(), 3, "the names still join the story");
+        let coverage: Vec<&str> = story.jp_coverage.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            coverage,
+            vec!["l"],
+            "only the post that links to it covers it"
+        );
+
+        let mut release = item(
+            "r",
+            "https://lab.example/r",
+            Lens::Official,
+            CUTOFF - 5 * H,
+            true,
+        );
+        release.title = "Introducing GPT-5.5".into();
+        let mut tried = item(
+            "t",
+            "https://zenn.example/t",
+            Lens::JpPractitioners,
+            CUTOFF - 4 * H,
+            false,
+        );
+        tried.title = "GPT-5.5を試した".into();
+        let c = cand(vec![release, tried]);
+        assert_eq!(
+            ranked_story(&c, 1).jp_coverage.len(),
+            1,
+            "a version term covers it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chatgpt_post_on_zenn_is_not_japanese_coverage_for_a_us_story() {
+        let db = tempfile_db();
+        let conn = db.open();
+        add(
+            &conn,
+            "o1",
+            "off",
+            "https://openai.example/group-chats",
+            "Group chats come to ChatGPT",
+            CUTOFF - 6 * H,
+            true,
+        );
+        add(
+            &conn,
+            "p1",
+            "press1",
+            "https://openai.example/group-chats",
+            "ChatGPT adds group chats",
+            CUTOFF - 5 * H,
+            false,
+        );
+        add(
+            &conn,
+            "j1",
+            "jp",
+            "https://zenn.example/articles/minutes",
+            "ChatGPTで議事録を自動化する",
+            CUTOFF - 4 * H,
+            false,
+        );
+        drop(conn);
+        let factory = || db.factory();
+        let id = run_cutoff(&factory, &deps(dead_hn()), &cfg(), date(), CUTOFF, CUTOFF)
+            .await
+            .unwrap();
+        let doc = stored_doc(&db.open(), &id);
+        let us = doc
+            .stories
+            .iter()
+            .find(|s| s.headline == "Group chats come to ChatGPT")
+            .unwrap();
+        assert!(us.jp_coverage.is_empty(), "{:?}", us.jp_coverage);
+        assert_eq!(us.items.len(), 2);
+        assert_eq!(doc.stories.len(), 2, "the Zenn post is its own story");
     }
 
     #[tokio::test]

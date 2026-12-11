@@ -158,6 +158,7 @@ AI news 今日の3本（12/11(金)）
 How to read it:
 
 - 「一次情報: なし（報道のみ）」 means no official source was found for that story.
+- Headlines join one story when they share a link, or a version such as `GPT-5.5` or `Gemini 3`, or two other names such as `NotebookLM` and `PyTorch`. One common product name, such as ChatGPT, is not enough. 「日本の報道: あり」 counts a Japanese post only when it shares a link or a version with the story, not when it only names the same product.
 - Headlines and names come from the feeds. They are shown as plain text, and each is cut to fit 120 Telegram text units after escaping (about 120 characters, fewer when it contains `&`, `<`, `>`, `"` or emoji).
 - 「取得できないソース」 lists feeds that have failed 3 times in a row. It names the first 5 and counts the rest (「ほか12件」).
 

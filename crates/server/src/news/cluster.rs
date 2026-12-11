@@ -1,8 +1,10 @@
 //! Story clustering: group feed items about the same news.
 //!
 //! A pure, deterministic function. Items join when they share a canonical URL,
-//! when one links to another's canonical URL, or when they share a distinctive
-//! term within a time window. Retrieved titles are untrusted data and are only
+//! when one links to another's canonical URL, or, within a time window, when
+//! they share a version term (one with a digit, `GPT-5.5`, `Gemini 3`) or two
+//! other distinctive terms (`NotebookLM` and `PyTorch`). One shared product
+//! name is not enough: every ChatGPT headline of a week is not one story. Retrieved titles are untrusted data and are only
 //! scanned for tokens, never interpreted.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +38,9 @@ pub struct Story {
     pub items: Vec<String>,
     pub primary_item: Option<String>,
     pub terms: BTreeSet<String>,
+    /// The items split by joins on a URL, a link or a version term. A part
+    /// that reaches the others only through shared names is its own part.
+    pub strong_parts: Vec<Vec<String>>,
 }
 
 /// Distinctive terms of a title: Latin tokens with a digit or inner mixed case,
@@ -167,6 +172,31 @@ impl Sets {
     }
 }
 
+/// A term with a digit names one release (`gpt-5.5`, `gemini 3`, `o3`).
+fn is_version_term(term: &str) -> bool {
+    term.chars().any(|c| c.is_ascii_digit())
+}
+
+/// `group` split by `strong`, each part in group order, parts ordered by
+/// their first item.
+fn strong_parts(group: &[usize], strong: &mut Sets, items: &[ClusterItem]) -> Vec<Vec<String>> {
+    let mut roots: Vec<usize> = Vec::new();
+    let mut parts: Vec<Vec<String>> = Vec::new();
+    for &i in group {
+        let root = strong.find(i);
+        let at = match roots.iter().position(|&r| r == root) {
+            Some(at) => at,
+            None => {
+                roots.push(root);
+                parts.push(Vec::new());
+                parts.len() - 1
+            }
+        };
+        parts[at].push(items[i].id.clone());
+    }
+    parts
+}
+
 /// Group items into stories. The result does not depend on input order:
 /// stories are sorted by key, items by `(first_seen_at, id)`.
 ///
@@ -174,6 +204,10 @@ impl Sets {
 /// `window_secs` from end to end.
 pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64) -> Vec<Story> {
     let mut sets = Sets {
+        parent: (0..items.len()).collect(),
+    };
+    // The same joins without those made by shared names alone.
+    let mut strong = Sets {
         parent: (0..items.len()).collect(),
     };
 
@@ -188,17 +222,20 @@ pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64)
     for group in by_url.values() {
         for &i in &group[1..] {
             sets.union(group[0], i);
+            strong.union(group[0], i);
         }
     }
     for (i, item) in items.iter().enumerate() {
         for link in &item.links {
             if let Some(group) = by_url.get(link.as_str()) {
                 sets.union(i, group[0]);
+                strong.union(i, group[0]);
             }
         }
     }
 
-    // Rule 3: a shared distinctive term within the window, per term bucket.
+    // Rule 3, within the window: a shared version term joins at once; other
+    // terms join a pair only when it shares two of them.
     let stop = lowercase_set(stop);
     let item_terms: Vec<BTreeSet<String>> = items
         .iter()
@@ -213,15 +250,27 @@ pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64)
                 .push((items[i].first_seen_at, i));
         }
     }
-    for bucket in buckets.values_mut() {
+    let mut shared_names: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for (term, bucket) in &mut buckets {
         bucket.sort_unstable();
+        let version = is_version_term(term);
         for (a, &(at, i)) in bucket.iter().enumerate() {
             for &(other_at, j) in &bucket[a + 1..] {
                 if other_at.saturating_sub(at) > window_secs {
                     break;
                 }
-                sets.union(i, j);
+                if version {
+                    sets.union(i, j);
+                    strong.union(i, j);
+                } else {
+                    *shared_names.entry((i.min(j), i.max(j))).or_default() += 1;
+                }
             }
+        }
+    }
+    for (&(i, j), &count) in &shared_names {
+        if count >= 2 {
+            sets.union(i, j);
         }
     }
 
@@ -258,6 +307,7 @@ pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64)
                     .flat_map(|&i| item_terms[i].iter().cloned())
                     .collect(),
                 items: group.iter().map(|&i| items[i].id.clone()).collect(),
+                strong_parts: strong_parts(&group, &mut strong, items),
             }
         })
         .collect();
@@ -437,9 +487,10 @@ mod tests {
         assert_eq!(terms("Llama 4.1 is out"), vec!["llama 4.1"]);
         assert_eq!(terms("Llama 4 is out"), vec!["llama 4"]);
         assert_eq!(terms("Llama 4.1."), vec!["llama 4.1"]);
+        // DeepSeek is a stop term: the name alone names no one release.
         assert_eq!(
             terms("Gemini 3 and NotebookLM and DeepSeek"),
-            vec!["deepseek", "gemini 3", "notebooklm"]
+            vec!["gemini 3", "notebooklm"]
         );
         assert_eq!(terms("新しいモデルを発表"), Vec::<String>::new());
         assert_eq!(terms("o3 beats Claude"), vec!["o3"]);
@@ -488,6 +539,110 @@ mod tests {
             ];
             assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 1, "{a} / {b}");
         }
+    }
+
+    #[test]
+    fn one_shared_product_name_does_not_join() {
+        let items = vec![
+            item("a", "https://x.example/a", "ChatGPT gets group chats", 100),
+            item(
+                "b",
+                "https://y.example/b",
+                "Teachers ban ChatGPT in exams",
+                200,
+            ),
+        ];
+        // The shipped stop list drops the name ...
+        assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 2);
+        // ... and one shared name is not enough on its own.
+        assert_eq!(cluster(&items, &stop(&[]), WINDOW).len(), 2);
+    }
+
+    #[test]
+    fn common_product_names_are_stop_terms() {
+        for title in [
+            "ChatGPT",
+            "iPhone",
+            "DeepSeek",
+            "YouTube",
+            "TypeScript",
+            "macOS",
+            "iOS",
+            "iPad",
+            "JavaScript",
+            "LinkedIn",
+            "WhatsApp",
+            "TikTok",
+            "PowerPoint",
+            "PyTorch",
+        ] {
+            assert!(terms(title).is_empty(), "{title}");
+        }
+        // A platform version is not a news event; a model version is.
+        assert!(terms("Windows 11 update").is_empty());
+        assert!(terms("Android 16 beta").is_empty());
+        assert!(terms("Q3 earnings, H1 results").is_empty());
+        assert_eq!(terms("Gemini 3 is here"), vec!["gemini 3"]);
+    }
+
+    #[test]
+    fn two_shared_names_or_one_version_term_join() {
+        let names = vec![
+            item(
+                "a",
+                "https://x.example/a",
+                "NotebookLM reads PyTorch docs",
+                100,
+            ),
+            item(
+                "b",
+                "https://y.example/b",
+                "PyTorch docs land in NotebookLM",
+                200,
+            ),
+        ];
+        assert_eq!(cluster(&names, &stop(&[]), WINDOW).len(), 1);
+        let version = vec![
+            item("a", "https://x.example/a", "GPT-5.5 lands", 100),
+            item("b", "https://y.example/b", "We tried GPT-5.5", 200),
+        ];
+        assert_eq!(cluster(&version, &stop(&[]), WINDOW).len(), 1);
+    }
+
+    #[test]
+    fn strong_parts_keep_a_join_by_names_apart() {
+        let items = vec![
+            item(
+                "a",
+                "https://x.example/a",
+                "NotebookLM and ChatGPT team up",
+                100,
+            ),
+            item("b", "https://x.example/a", "Partnership news", 200),
+            item(
+                "c",
+                "https://zenn.example/c",
+                "ChatGPTとNotebookLMで勉強",
+                300,
+            ),
+            item("d", "https://y.example/d", "GPT-5.5 lands", 400),
+            item("e", "https://w.example/e", "GPT-5.5を試す", 500),
+        ];
+        let stories = cluster(&items, &stop(&[]), WINDOW);
+        assert_eq!(ids(&stories).len(), 2);
+        let names = stories.iter().find(|s| s.items.len() == 3).unwrap();
+        assert_eq!(
+            names.strong_parts,
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["c".to_string()]
+            ]
+        );
+        let version = stories.iter().find(|s| s.items.len() == 2).unwrap();
+        assert_eq!(
+            version.strong_parts,
+            vec![vec!["d".to_string(), "e".to_string()]]
+        );
     }
 
     #[test]
