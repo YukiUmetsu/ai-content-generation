@@ -527,6 +527,32 @@ async fn a_late_start_records_a_missed_run_and_says_so() {
 }
 
 #[tokio::test]
+async fn a_late_start_ranks_what_it_polls_in_that_tick() {
+    let desk = Desk::new().await;
+    let sources = desk.stock_news();
+    desk.write_config(true, &sources);
+    desk.pair();
+    // The server was off all night and starts at 05:10 JST.
+    let report = desk.tick(jst(5, 10)).await;
+    assert_eq!((report.polled, report.new_items), (3, 5), "{report:?}");
+    assert_eq!(report.cutoff, Some("ranked"), "{report:?}");
+    let cutoff: i64 = desk
+        .conn()
+        .query_row("SELECT cutoff_at FROM news_daily_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cutoff, jst(5, 10) + 1, "the window ends at the run time");
+    let sent = desk.sent();
+    assert_eq!(sent.len(), 1, "{report:?}");
+    let top3 = &sent[0];
+    assert!(top3.contains("<b>1.</b> Introducing GPT-6"), "{top3}");
+    assert!(
+        top3.contains("\nサーバー停止のため 14:10 CST に遅れて集計\n"),
+        "{top3}"
+    );
+    assert_eq!(desk.tick(jst(5, 11)).await.cutoff, None, "once");
+}
+
+#[tokio::test]
 async fn disabled_config_makes_no_requests() {
     let desk = Desk::new().await;
     let add = desk.stock_news();

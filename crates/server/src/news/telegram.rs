@@ -18,7 +18,7 @@ use url::Url;
 
 use super::config::NewsConfig;
 use super::rank::{RankedDoc, RunId};
-use super::schedule::{creator_local, cutoff_at, deadline_due};
+use super::schedule::{creator_local, creator_time, cutoff_at, deadline_due, ran_late};
 use super::{NewsDeps, NewsError};
 
 /// Schema of `news_telegram_messages.body`.
@@ -364,7 +364,14 @@ pub fn compose_top3(run_id: &RunId, doc: &RankedDoc, cfg: &NewsConfig) -> Outgoi
             doc.top_n,
             jp_date(date)
         ),
-        format!("米国時間 {} 締め", creator_local(doc.cutoff_at, tz)),
+        if ran_late(doc.cutoff_at, cfg, date) {
+            format!(
+                "サーバー停止のため {} に遅れて集計",
+                creator_time(doc.cutoff_at, tz)
+            )
+        } else {
+            format!("米国時間 {} 締め", creator_local(doc.cutoff_at, tz))
+        },
     ];
     if stories.len() < usize::from(doc.top_n) {
         lines.push(format!("今日は{}本だけです", stories.len()));
@@ -1466,6 +1473,22 @@ mod tests {
             missed_run_text(date(), &cfg()),
             "12/11(金) の締め（04:00 JST）にサーバーが動いていませんでした。今日のランキングはありません。"
         );
+    }
+
+    #[test]
+    fn top3_says_a_late_run_ran_late_in_creator_time() {
+        let mut late = doc(date(), 3);
+        late.cutoff_at = jst(5, 10);
+        let m = compose_top3(&RunId(RUN.into()), &late, &cfg());
+        assert!(
+            m.text.starts_with(
+                "<b>AI news</b> 今日の3本（12/11(金)）\nサーバー停止のため 14:10 CST に遅れて集計\n\n"
+            ),
+            "{}",
+            m.text
+        );
+        assert!(!m.text.contains("締め\n"), "{}", m.text);
+        assert!(m.text.contains("日本の報道: まだなし（05:10 JST時点）"));
     }
 
     fn units(text: &str) -> usize {

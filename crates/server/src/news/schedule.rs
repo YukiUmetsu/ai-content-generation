@@ -10,6 +10,9 @@ use super::config::NewsConfig;
 
 /// A start later than this after the cutoff records a missed run instead.
 const LATE_START_SECONDS: i64 = 8 * 3600;
+/// A run this long after the cutoff or less is on time: a tick that ran long
+/// (slow feeds and pages) is not a stopped server.
+pub const LATE_GRACE_SECONDS: i64 = 15 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoffAction {
@@ -53,9 +56,17 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
     if now < cutoff {
         CutoffAction::Wait
     } else if now < cutoff.saturating_add(LATE_START_SECONDS) {
+        // A late run ranks up to its own start: the tick polled the due
+        // feeds first (stamped `now`), and what the night brought counts
+        // today. The window is half-open, so it ends one second after `now`.
+        let on_time = now <= cutoff.saturating_add(LATE_GRACE_SECONDS);
         CutoffAction::Run {
             jst_date: today,
-            cutoff_at: cutoff,
+            cutoff_at: if on_time {
+                cutoff
+            } else {
+                now.saturating_add(1)
+            },
         }
     } else {
         CutoffAction::Missed { jst_date: today }
@@ -65,6 +76,21 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
 /// True from the pick deadline on the run's JST date.
 pub fn deadline_due(now: i64, cfg: &NewsConfig, run_date: NaiveDate) -> bool {
     now >= cutoff_at(run_date, cfg.pick_deadline_jst)
+}
+
+/// Whether a run's window end is later than the configured cutoff, which
+/// `cutoff_action` sets only for a late start.
+pub fn ran_late(run_cutoff_at: i64, cfg: &NewsConfig, run_date: NaiveDate) -> bool {
+    run_cutoff_at > cutoff_at(run_date, cfg.cutoff_jst)
+}
+
+/// `"14:10 CST"`: 24-hour time and the zone abbreviation.
+pub fn creator_time(ts: i64, tz: Tz) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&tz)
+        .format("%H:%M %Z")
+        .to_string()
 }
 
 /// `"12/10 15:00 CST"`: month/day, 24-hour time and the zone abbreviation.
@@ -88,17 +114,40 @@ mod tests {
     }
 
     #[test]
-    fn late_start_runs_once() {
+    fn late_start_runs_once_and_ranks_up_to_the_run_time() {
         let cfg = NewsConfig::disabled_default();
         let now = jst("2026-12-11", "05:10");
         assert_eq!(
             cutoff_action(now, &cfg, None),
             CutoffAction::Run {
                 jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
-                cutoff_at: jst("2026-12-11", "04:00"),
+                cutoff_at: now + 1,
             }
         );
         assert_eq!(cutoff_action(now, &cfg, Some("ranked")), CutoffAction::Wait);
+    }
+
+    #[test]
+    fn a_run_within_the_grace_keeps_the_scheduled_cutoff() {
+        let cfg = NewsConfig::disabled_default();
+        let four = jst("2026-12-11", "04:00");
+        for now in [four, four + 60, four + LATE_GRACE_SECONDS] {
+            assert_eq!(
+                cutoff_action(now, &cfg, None),
+                CutoffAction::Run {
+                    jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                    cutoff_at: four,
+                }
+            );
+        }
+        let late = four + LATE_GRACE_SECONDS + 1;
+        assert_eq!(
+            cutoff_action(late, &cfg, None),
+            CutoffAction::Run {
+                jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                cutoff_at: late + 1,
+            }
+        );
     }
 
     #[test]
