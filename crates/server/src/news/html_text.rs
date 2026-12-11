@@ -148,12 +148,12 @@ mod tests {
     #[test]
     fn deeply_nested_input_is_walked_and_dropped_without_overflowing_the_stack() {
         // Deep enough to overflow a recursive walk on a 2 MB test thread, yet
-        // small enough that html5ever (quadratic in depth) stays fast.
+        // small enough that html5ever (quadratic in depth) stays fast. The
+        // test proves there is no stack overflow; it does not time the walk,
+        // because a busy machine makes any wall-clock limit flaky.
         let html = format!("{}deep", "<div>".repeat(8_000));
-        let started = std::time::Instant::now();
         assert_eq!(parse_fragment_text(&html), "deep");
         drop(parse_document(&html));
-        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

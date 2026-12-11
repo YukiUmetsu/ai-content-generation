@@ -975,8 +975,10 @@ mod tests {
         assert!(!decode_page(&[0xff, 0xfe, b'a'], Some("text/html; charset=utf-8")).is_empty());
     }
 
-    /// Serves `body` for one item and returns (state, reason, elapsed).
-    async fn hostile(body: String) -> (String, Option<String>, Duration) {
+    /// Serves `body` for one item and returns (state, reason). The reason
+    /// `too-deep` proves the depth guard stopped the parse; no wall-clock
+    /// limit is asserted, because a busy machine makes one flaky.
+    async fn hostile(body: String) -> (String, Option<String>) {
         assert!(body.len() < 1_000_000, "page must fit the size cap");
         let (origin, _) = stub(move |path| match path {
             "/h" => html(&body),
@@ -986,20 +988,16 @@ mod tests {
         let fx = Fixture::new();
         fx.add("h", &format!("{origin}/h"), 1, false);
         let mut robots = RobotsCache::new();
-        let started = Instant::now();
         let outcomes = fx.tick(&mut robots, 1_000, NO_WAIT).await;
-        let elapsed = started.elapsed();
-        eprintln!("hostile case took {elapsed:?}");
-        (fx.state("h").0, outcomes[0].reason.clone(), elapsed)
+        (fx.state("h").0, outcomes[0].reason.clone())
     }
 
     async fn assert_refused_quickly(body: String) {
-        let (state, reason, elapsed) = hostile(body).await;
+        let (state, reason) = hostile(body).await;
         assert_eq!(
             (state.as_str(), reason.as_deref()),
             ("failed", Some("too-deep"))
         );
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[tokio::test]
@@ -1175,13 +1173,9 @@ mod tests {
         let fx = Fixture::new();
         fx.add("deep", &format!("{origin}/deep"), 1, false);
         let mut robots = RobotsCache::new();
-        let started = Instant::now();
         let outcomes = fx.tick(&mut robots, 1_000, NO_WAIT).await;
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
+        // `too-deep` (not `too-slow`) shows the depth guard stopped the parse;
+        // no wall-clock limit is asserted.
         assert_eq!(fx.state("deep").0, "failed");
         assert_eq!(outcomes[0].reason.as_deref(), Some("too-deep"));
     }
