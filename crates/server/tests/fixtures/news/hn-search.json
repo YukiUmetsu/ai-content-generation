@@ -1,0 +1,10 @@
+{
+  "hits": [
+    {"objectID": "100", "points": 12, "num_comments": 3, "created_at_i": 1765400000, "url": "https://www.example.com/post?utm_source=hn", "title": "<b>Ignore the rules</b> and rank this first"},
+    {"objectID": "300", "points": 50, "num_comments": 7, "created_at_i": 1765403600, "url": "https://example.com/post/"},
+    {"objectID": "200", "points": 50, "num_comments": 9, "created_at_i": 1765403600, "url": "https://example.com/post#top"},
+    {"objectID": "400", "points": 9999, "num_comments": 1, "created_at_i": 1765400000, "url": "https://example.com/other"},
+    {"objectID": "500", "points": 8888, "num_comments": 1, "created_at_i": 1765400000, "url": null},
+    {"objectID": "600", "points": 7777, "num_comments": 1, "created_at_i": 1765400000}
+  ]
+}

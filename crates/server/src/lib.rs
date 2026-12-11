@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod db;
 pub mod error;
 pub mod jobs;
+pub mod news;
 pub mod production_api;
 pub mod production_store;
 pub mod project_voices;

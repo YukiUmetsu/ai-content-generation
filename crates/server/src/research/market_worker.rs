@@ -225,7 +225,7 @@ mod tests {
             epoch_now(),
         )
         .unwrap();
-        (dir, AppState::new(path), watch.id)
+        (dir, AppState::isolated(path), watch.id)
     }
 
     #[tokio::test]

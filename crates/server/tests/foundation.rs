@@ -388,6 +388,23 @@ fn migrations_apply_in_order_to_fresh_database() {
         );
     }
 
+    for table in [
+        "news_sources",
+        "news_items",
+        "news_item_links",
+        "news_items_fts",
+        "evidence_passages_trigram_fts",
+        "news_daily_runs",
+        "news_run_stories",
+        "news_run_story_items",
+        "news_signals",
+        "news_run_picks",
+        "news_telegram",
+        "news_telegram_messages",
+    ] {
+        assert!(actual_tables.contains(table), "missing news table {table}");
+    }
+
     let expected_source_version_columns: BTreeSet<String> = [
         "id",
         "schema_version",
@@ -662,7 +679,7 @@ fn schema_rejects_unsourced_metrics_and_mutating_provenance() {
 
 #[tokio::test]
 async fn router_registers_lane_stubs_and_health() {
-    let app = build_router(AppState::new(":memory:"));
+    let app = build_router(AppState::isolated(":memory:"));
 
     for (path, feature) in [("/api/research/evidence", "research.evidence")] {
         let response = app
@@ -695,7 +712,7 @@ async fn router_registers_lane_stubs_and_health() {
         let mut connection = db::open(&db_path).expect("open temp database");
         db::migrate(&mut connection).expect("migrate temp database");
     }
-    let jobs_app = build_router(AppState::new(db_path));
+    let jobs_app = build_router(AppState::isolated(db_path));
     let response = jobs_app
         .oneshot(
             Request::builder()

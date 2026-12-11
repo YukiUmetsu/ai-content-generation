@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel rdf:about="https://www.itmedia.co.jp/news/">
+    <title>ITmedia NEWS</title>
+    <link>https://www.itmedia.co.jp/news/</link>
+    <description>fixture</description>
+  </channel>
+  <item rdf:about="https://www.itmedia.co.jp/news/articles/2612/10/news001.html">
+    <title>生成AIの新モデルが発表された</title>
+    <link>https://www.itmedia.co.jp/news/articles/2612/10/news001.html</link>
+    <description>国内企業が新しいモデルを公開した。</description>
+    <dc:date>2026-12-10T09:00:00+09:00</dc:date>
+  </item>
+  <item rdf:about="https://www.itmedia.co.jp/news/articles/2612/10/news002.html">
+    <title>AI規制の議論が進む</title>
+    <link>https://www.itmedia.co.jp/news/articles/2612/10/news002.html</link>
+    <description>政府が資料を公表した。</description>
+    <dc:date>2026-12-10T08:00:00+09:00</dc:date>
+  </item>
+</rdf:RDF>

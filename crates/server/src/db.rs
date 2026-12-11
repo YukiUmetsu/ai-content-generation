@@ -127,6 +127,31 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0021_project_scene_cast",
         sql: include_str!("../../../migrations/0021_project_scene_cast.sql"),
     },
+    Migration {
+        version: 22,
+        name: "0022_news_desk",
+        sql: include_str!("../../../migrations/0022_news_desk.sql"),
+    },
+    Migration {
+        version: 23,
+        name: "0023_news_telegram_offset_time",
+        sql: include_str!("../../../migrations/0023_news_telegram_offset_time.sql"),
+    },
+    Migration {
+        version: 24,
+        name: "0024_news_source_roles",
+        sql: include_str!("../../../migrations/0024_news_source_roles.sql"),
+    },
+    Migration {
+        version: 25,
+        name: "0025_news_telegram_send_retry",
+        sql: include_str!("../../../migrations/0025_news_telegram_send_retry.sql"),
+    },
+    Migration {
+        version: 26,
+        name: "0026_news_run_pick_deadline",
+        sql: include_str!("../../../migrations/0026_news_run_pick_deadline.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,6 +6,8 @@ use rusqlite::Connection;
 
 use crate::credentials::ProviderCredentials;
 use crate::db::{self, DbError};
+use crate::news::config;
+use crate::news::worker::NewsRuntime;
 use crate::settings::SettingsSessions;
 
 /// Shared application state. Lanes receive this via `Router<AppState>` and must
@@ -17,20 +19,39 @@ pub struct AppState {
     discovery_market_semaphore: Arc<Semaphore>,
     credentials: ProviderCredentials,
     settings_sessions: Arc<SettingsSessions>,
+    news: Arc<NewsRuntime>,
 }
 
 impl AppState {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self::with_credentials(path, ProviderCredentials::system())
+    /// Production constructor: credentials come from the OS Keychain and the
+    /// news desk config from `CONTENTGEN_NEWS_CONFIG` or beside the database.
+    pub fn with_system_keychain(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let news_config = config::config_path(&path);
+        Self::build(path, ProviderCredentials::system(), news_config)
     }
 
+    /// Test constructor: in-memory credentials, no Keychain, no env fallback.
+    pub fn isolated(path: impl Into<PathBuf>) -> Self {
+        Self::with_credentials(path, ProviderCredentials::isolated())
+    }
+
+    /// The news desk config is read from beside the database, never from the
+    /// environment.
     pub fn with_credentials(path: impl Into<PathBuf>, credentials: ProviderCredentials) -> Self {
+        let path = path.into();
+        let news_config = config::default_config_path(&path);
+        Self::build(path, credentials, news_config)
+    }
+
+    fn build(path: PathBuf, credentials: ProviderCredentials, news_config: PathBuf) -> Self {
         Self {
-            db_path: Arc::new(path.into()),
+            db_path: Arc::new(path),
             market_semaphore: Arc::new(Semaphore::new(1)),
             discovery_market_semaphore: Arc::new(Semaphore::new(1)),
             credentials,
             settings_sessions: Arc::new(SettingsSessions::default()),
+            news: Arc::new(NewsRuntime::new(news_config)),
         }
     }
 
@@ -56,5 +77,9 @@ impl AppState {
 
     pub fn settings_sessions(&self) -> &SettingsSessions {
         &self.settings_sessions
+    }
+
+    pub fn news(&self) -> &NewsRuntime {
+        &self.news
     }
 }

@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
     "lint": "eslint .",
-    "test": "vitest run && node --test scripts/vendor-kumiki-paths.test.mjs && node --test scripts/settings-proxy.test.mjs",
+    "test": "vitest run && node --test scripts/vendor-kumiki-paths.test.mjs && node --test scripts/settings-proxy.test.mjs && node --test scripts/news-cli.test.mjs",
     "test:watch": "vitest",
     "build:shot": "vite build --config vite.shot.config.ts",
     "kumiki:update": "node scripts/vendor-kumiki.mjs --update-lock",
@@ -32,7 +32,8 @@
     "research:status": "node scripts/video-production/searxng-docker.mjs status",
     "research:check": "node scripts/video-production/searxng-docker.mjs check",
     "video:animatic": "node scripts/video-production/animatic-cli.mjs",
-    "video:reference": "node scripts/video-production/reference-render.mjs"
+    "video:reference": "node scripts/video-production/reference-render.mjs",
+    "news": "node scripts/news-cli.mjs"
   },
   "dependencies": {
     "@base-ui/react": "1.9.0",

@@ -226,7 +226,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(Serialize)]
 struct ProviderStatuses {
-    providers: [ConnectionStatus; 2],
+    providers: [ConnectionStatus; 3],
 }
 
 async fn providers(
@@ -238,6 +238,7 @@ async fn providers(
         providers: [
             state.credentials().status(ProviderId::Youtube),
             state.credentials().status(ProviderId::Fish),
+            state.credentials().status(ProviderId::Telegram),
         ],
     }))
 }
@@ -277,10 +278,22 @@ async fn save_key(
             message: "Invalid provider API key format".into(),
         });
     }
+    // The desk never uses a token of another shape, so refuse it here
+    // instead of failing silently later.
+    if provider == ProviderId::Telegram && !crate::news::telegram::token_is_valid(key) {
+        return Err(ApiError::InvalidDocument {
+            message: "Invalid Telegram bot token: expected the token BotFather gives, \
+                      digits, a colon, then at least 30 letters, digits, _ or -"
+                .into(),
+        });
+    }
     state
         .credentials()
         .put_key(provider, key)
         .map_err(|error| credential_error(error, "save_provider_key"))?;
+    if provider == ProviderId::Telegram {
+        state.news().forget_token();
+    }
     Ok(Json(state.credentials().status(provider)))
 }
 
@@ -295,6 +308,9 @@ async fn delete_key(
         .credentials()
         .delete_key(provider)
         .map_err(|error| credential_error(error, "delete_provider_key"))?;
+    if provider == ProviderId::Telegram {
+        state.news().forget_token();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
