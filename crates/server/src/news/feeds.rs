@@ -14,6 +14,10 @@ pub const FEED_ACCEPT: &str =
     "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1";
 const TITLE_MAX_CHARS: usize = 300;
 const SUMMARY_MAX_CHARS: usize = 1_000;
+/// An entry published more than this long before the desk first saw it is
+/// backlog: a feed's old entries on its first poll, or after a long stop. It
+/// is stored so it is never new again, but it is not captured or ranked.
+pub const BACKLOG_SECONDS: i64 = 48 * 3600;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedEntry {
@@ -96,6 +100,12 @@ fn new_item_id() -> Result<String, NewsError> {
     Ok(format!("ni_{hex}"))
 }
 
+/// Whether an entry published at `published_at` and first seen at
+/// `first_seen_at` is backlog. An undated entry is never backlog.
+pub fn is_backlog(published_at: Option<i64>, first_seen_at: i64) -> bool {
+    published_at.is_some_and(|at| at < first_seen_at.saturating_sub(BACKLOG_SECONDS))
+}
+
 pub fn store_entries(
     conn: &mut Connection,
     source_id: &str,
@@ -125,7 +135,12 @@ pub fn store_entries(
                 entry.guid.clone()
             };
             let web = matches!(url.scheme(), "http" | "https");
-            let capture_state = if capture && web { "pending" } else { "skipped" };
+            let backlog = is_backlog(entry.published_at, now);
+            let capture_state = if capture && web && !backlog {
+                "pending"
+            } else {
+                "skipped"
+            };
             inserted += insert.execute(params![
                 new_item_id()?,
                 source_id,
@@ -397,6 +412,47 @@ mod tests {
         let mut conn = conn_with_source("https://example.com/feed");
         store_entries(&mut conn, "s1", "en", true, &[entry], &[], 1).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    fn entry(guid: &str, published_at: Option<i64>) -> ParsedEntry {
+        ParsedEntry {
+            guid: guid.into(),
+            link: format!("https://openai.com/index/{guid}"),
+            title: format!("Title {guid}"),
+            summary: String::new(),
+            published_at,
+        }
+    }
+
+    #[test]
+    fn backlog_entries_are_stored_without_capture() {
+        const DAY: i64 = 24 * 3600;
+        let now = 1_800_000_000;
+        let mut conn = conn_with_source("https://openai.com/feed");
+        let entries = [
+            entry("month-old", Some(now - 30 * DAY)),
+            entry("just-past-limit", Some(now - BACKLOG_SECONDS - 1)),
+            entry("at-limit", Some(now - BACKLOG_SECONDS)),
+            entry("fresh", Some(now - 3600)),
+            entry("undated", None),
+        ];
+        assert_eq!(
+            store_entries(&mut conn, "s1", "en", true, &entries, &domains(), now).unwrap(),
+            5
+        );
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT guid, capture_state FROM news_items ORDER BY guid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let state = |g: &str| rows.iter().find(|r| r.0 == g).unwrap().1.clone();
+        assert_eq!(state("month-old"), "skipped");
+        assert_eq!(state("just-past-limit"), "skipped");
+        assert_eq!(state("at-limit"), "pending");
+        assert_eq!(state("fresh"), "pending");
+        assert_eq!(state("undated"), "pending");
     }
 
     #[test]

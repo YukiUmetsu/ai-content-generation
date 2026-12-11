@@ -305,7 +305,8 @@ fn load_pending(conn: &Connection, limit: usize) -> Result<Vec<PendingItem>, New
     let mut stmt = conn.prepare(
         "SELECT id, canonical_url, title, language, capture_attempts FROM news_items
          WHERE capture_state = 'pending'
-         ORDER BY is_primary DESC, first_seen_at ASC, id ASC LIMIT ?1",
+         ORDER BY is_primary DESC, first_seen_at DESC,
+                  COALESCE(published_at, first_seen_at) DESC, id ASC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit as i64], |row| {
         Ok(PendingItem {
@@ -1218,7 +1219,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn primary_items_go_first_then_oldest_and_limit_applies() {
+    async fn primary_items_go_first_then_newest_and_limit_applies() {
         let (origin, hits) = stub(page_server_routes).await;
         let fx = Fixture::new();
         fx.add("old", &format!("{origin}/a?i=old"), 1, false);
@@ -1232,8 +1233,8 @@ mod tests {
             .await
             .unwrap();
         let order: Vec<String> = done.iter().map(|o| o.item_id.clone()).collect();
-        assert_eq!(order, vec!["new_primary", "old"]);
-        assert_eq!(fx.state("mid").0, "pending");
+        assert_eq!(order, vec!["new_primary", "mid"]);
+        assert_eq!(fx.state("old").0, "pending");
         let fetched: Vec<String> = hits.lock().unwrap().iter().map(|h| h.0.clone()).collect();
         assert_eq!(fetched.len(), 3, "{fetched:?}"); // robots + two pages
     }

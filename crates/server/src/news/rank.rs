@@ -15,6 +15,7 @@ use url::Url;
 
 use super::cluster::{ClusterItem, Story, cluster};
 use super::config::NewsConfig;
+use super::feeds::BACKLOG_SECONDS;
 use super::schedule::jst_date as jst_date_of;
 use super::signals::{self, HnHit};
 use super::sources;
@@ -288,6 +289,9 @@ struct Prepared {
     problems: Vec<SourceProblem>,
 }
 
+/// Items first seen in `[from, to)`, without backlog (see
+/// `feeds::BACKLOG_SECONDS`): an old entry seen for the first time today is
+/// not today's news.
 fn load_items(
     conn: &Connection,
     from: i64,
@@ -299,9 +303,10 @@ fn load_items(
             "SELECT l.item_id, l.url FROM news_item_links l
              JOIN news_items i ON i.id = l.item_id
              WHERE i.first_seen_at >= ?1 AND i.first_seen_at < ?2
+               AND (i.published_at IS NULL OR i.published_at >= i.first_seen_at - ?3)
              ORDER BY l.item_id, l.url",
         )?;
-        let rows = statement.query_map(params![from, to], |r| {
+        let rows = statement.query_map(params![from, to, BACKLOG_SECONDS], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for row in rows {
@@ -316,9 +321,10 @@ fn load_items(
                 s.standalone, s.unconfirmed
          FROM news_items i JOIN news_sources s ON s.id = i.source_id
          WHERE i.first_seen_at >= ?1 AND i.first_seen_at < ?2
+           AND (i.published_at IS NULL OR i.published_at >= i.first_seen_at - ?3)
          ORDER BY i.first_seen_at, i.id",
     )?;
-    let rows = statement.query_map(params![from, to], |r| {
+    let rows = statement.query_map(params![from, to, BACKLOG_SECONDS], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -1275,6 +1281,39 @@ mod tests {
             .query_row("SELECT count(*) FROM news_signals", [], |r| r.get(0))
             .unwrap();
         assert_eq!(signals, 0);
+    }
+
+    #[test]
+    fn a_feed_of_month_old_entries_does_not_rank_on_its_first_poll() {
+        use crate::news::feeds::{ParsedEntry, store_entries};
+        const DAY: i64 = 24 * H;
+        let mut conn = setup();
+        let first_poll = CUTOFF - 2 * H;
+        let entry = |guid: &str, published_at: i64| ParsedEntry {
+            guid: guid.into(),
+            link: format!("https://x.example/{guid}"),
+            title: format!("Announcement {guid}"),
+            summary: String::new(),
+            published_at: Some(published_at),
+        };
+        let backlog: Vec<ParsedEntry> = (1..=5)
+            .map(|n| entry(&format!("old{n}"), first_poll - 30 * DAY - n * H))
+            .collect();
+        let primary = vec!["x.example".to_string()];
+        store_entries(
+            &mut conn, "off", "en", false, &backlog, &primary, first_poll,
+        )
+        .unwrap();
+        let value = preview(&conn, &cfg(), CUTOFF).unwrap();
+        assert_eq!(value["stories"].as_array().unwrap().len(), 0, "{value}");
+
+        // A fresh entry from the same feed still ranks.
+        let fresh = vec![entry("today", first_poll - H)];
+        store_entries(&mut conn, "off", "en", false, &fresh, &primary, first_poll).unwrap();
+        let value = preview(&conn, &cfg(), CUTOFF).unwrap();
+        let stories = value["stories"].as_array().unwrap();
+        assert_eq!(stories.len(), 1, "{value}");
+        assert_eq!(stories[0]["headline"], "Announcement today");
     }
 
     fn dead_hn() -> Url {
