@@ -153,8 +153,9 @@ struct WeekRun {
     run_date: String,
     /// `waiting` (before the cutoff), `due` (the next tick runs it, or
     /// records it missed), `draining` (a late run waits for due feeds),
-    /// `ranked`, `missed`, or `skipped` (the show read nothing that week,
-    /// so there is nothing to report).
+    /// `ranked`, `missed`, `skipped` (the show read nothing that week,
+    /// so there is nothing to report), or `off` (the show is off and no run
+    /// is stored for the cutoff).
     outcome: String,
 }
 
@@ -244,6 +245,8 @@ fn week_run(
         tick.is_some_and(|t| t.cutoff == Some("draining") && run_date_for(t.at, cfg) == run_date);
     let outcome = match state {
         Some(state) => state,
+        // A show that is off runs nothing: its cutoff is not due.
+        None if !cfg.enabled => "off".to_string(),
         None if draining => "draining".to_string(),
         None => {
             let cutoff = cutoff_at(run_date, cfg.cutoff_jst);
@@ -587,6 +590,28 @@ mod tests {
         assert_eq!(next_cutoff(&cfg, at(11, 20, 59)).jst, "12/11 21:00 JST");
         assert_eq!(next_cutoff(&cfg, at(11, 21, 0)).jst, "12/18 21:00 JST");
         assert_eq!(next_cutoff(&cfg, at(12, 9, 0)).jst, "12/18 21:00 JST");
+    }
+
+    #[test]
+    fn a_disabled_weekly_show_is_off_not_due() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let mut cfg = NewsConfig::from_def(
+            builtin_show(super::super::shows::JPLAUNCH_SHOW).unwrap(),
+            chrono_tz::America::Chicago,
+        );
+        // Fri 21:30 JST: inside the weekly run's late window.
+        let friday = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let now = cutoff_at(friday, NaiveTime::from_hms_opt(21, 30, 0).unwrap());
+        cfg.enabled = true;
+        let on = week_run(&conn, &cfg, now, None).unwrap().unwrap();
+        assert_eq!(on.outcome, "due");
+        cfg.enabled = false;
+        let off = week_run(&conn, &cfg, now, None).unwrap().unwrap();
+        assert_eq!(
+            (off.run_date.as_str(), off.outcome.as_str()),
+            ("2026-12-11", "off")
+        );
     }
 
     #[test]
