@@ -55,7 +55,8 @@
     "lg.jp",
     "westjr.co.jp",
     "seibu-group.co.jp",
-    "tokyometro.jp"
+    "tokyometro.jp",
+    "seiburailway.jp"
   ],
   "ranking": {
     "officialRoles": [
@@ -902,20 +903,19 @@
       "kind": "pageWatch",
       "linkPrefix": "https://www.mlit.go.jp/kankocho/",
       "keywords": [
-        "観光",
         "訪日",
-        "宿泊",
-        "旅行",
-        "外国人",
         "インバウンド",
         "免税",
         "JESTA",
         "入国",
-        "国立公園",
         "ビザ",
-        "査証"
+        "査証",
+        "外国人",
+        "宿泊税",
+        "出国税",
+        "観光客"
       ],
-      "note": "No feed. The home page lists the newest 報道発表 and トピックス (the 報道発表 index lists only years). robots.txt: none (404). Terms: 公共データ利用規約 (PDL1.0)."
+      "note": "No feed. The home page lists the newest 報道発表 and トピックス (the 報道発表 index lists only years). Entries are /kankocho/news*.html and /kankocho/topics*.html, so no path segment narrows them from the menu pages; the keywords exclude every menu link text instead. robots.txt: none (404). Terms: 公共データ利用規約 (PDL1.0)."
     },
     {
       "id": "isa-news",
@@ -957,7 +957,7 @@
       "pollActiveMinutes": 360,
       "pollIdleMinutes": 360,
       "kind": "pageWatch",
-      "linkPrefix": "https://www.nta.go.jp/",
+      "linkPrefix": "https://www.nta.go.jp/taxes/shiraberu/",
       "keywords": [
         "免税",
         "輸出物品販売場",
@@ -967,7 +967,7 @@
         "旅行者",
         "消費税"
       ],
-      "note": "No feed; Shift_JIS page. Covers tax-free shopping and departure tax by keyword. robots.txt blocks only service_publication paths. Terms: 公共データ利用規約 (PDL1.0)."
+      "note": "No feed; Shift_JIS page. The prefix is the tax information tree, where the tax-free (消費税 免税) and departure-tax entries live; the home, お知らせ and other menu links are outside it. robots.txt blocks only service_publication paths. Terms: 公共データ利用規約 (PDL1.0)."
     },
     {
       "id": "mofa-visa-news",

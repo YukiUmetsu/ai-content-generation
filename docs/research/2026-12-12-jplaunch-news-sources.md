@@ -84,7 +84,7 @@ Also verified but excluded by their terms (§1): every `news.yahoo.co.jp/rss/...
 
 ## 4. Not checked
 
-Terms of the Japan Times, Anime News Network, Crunchyroll and SoraNews24, and whether each ministry and city uses the government standard terms (政府標準利用規約). Check these before a source becomes a default.
+Terms of the Japan Times, Anime News Network, Crunchyroll and SoraNews24, and whether each ministry and city uses the government standard terms (政府標準利用規約). Check these before a source becomes a default. **Section 5 supersedes this list** (re-checked 2026-12-12).
 
 ## 5. Re-check for J1 (2026-12-12)
 
@@ -162,7 +162,9 @@ Saved under `fixtures/news/page-watch/`; link counts are `listing_links` results
 |---|---|---|---|---|
 | 観光庁 | `https://www.mlit.go.jp/kankocho/` (the 報道発表 index lists only years; the home page lists the newest items) | `/kankocho/` | 404, no rules | 69 |
 | 出入国在留管理庁 | `https://www.moj.go.jp/isa/publications/newslist/index.html` | `/isa/` | blocks only `/isa/kouji/kouji2/` | 142 |
-| 国税庁 | `https://www.nta.go.jp/information/news/index.htm` (Shift_JIS) | `/` | blocks only `service_publication` paths | 107 |
+| 国税庁 | `https://www.nta.go.jp/information/news/index.htm` (Shift_JIS) | `/taxes/shiraberu/` (the tax information tree, where the tax-free entries live; the home and お知らせ menu links fall outside it) | blocks only `service_publication` paths | 14 (107 under the earlier prefix `/`) |
 | 外務省 | `https://www.mofa.go.jp/mofaj/toko/visa/index.html` | `/mofaj/toko/visa/` | 403 | not fetched |
+
+観光庁's news entries are `/kankocho/news*.html` and `/kankocho/topics*.html`, so no whole-segment prefix separates them from the menu pages. Its keywords are narrowed (訪日, インバウンド, 免税, JESTA, 入国, ビザ, 査証, 外国人, 宿泊税, 出国税, 観光客) so that no menu link text, except the tax-free menu page, is in scope; a test pins this against the fixture.
 
 The first poll of a watched page records every listed link as a baseline, so navigation links never become items. Each watch has a keyword list so that later link text is read only when it is in scope. 外務省 is added disabled; its URL and prefix are unverified.

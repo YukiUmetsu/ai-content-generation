@@ -344,39 +344,66 @@ mod tests {
         assert_eq!(found[0].1, "n0");
     }
 
-    /// Saved listing pages of the authorities (2026-12-12). A layout change
-    /// that loses every link fails here before it silently stops a watch.
-    fn fixture_links(file: &str, page: &str, prefix: &str) -> Vec<(Url, String)> {
+    /// Saved listing pages of the authorities (2026-12-12). The show file's
+    /// own prefix and keywords are applied, so a config or layout change
+    /// that loses every link, or lets menu links through, fails here.
+    fn fixture_links(file: &str, page: &str, id: &str) -> (Vec<(Url, String)>, Vec<String>) {
+        let spec = crate::news::shows::builtin_show(crate::news::shows::JPLAUNCH_SHOW)
+            .unwrap()
+            .sources
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap();
+        let prefix = Url::parse(spec.link_prefix.as_deref().unwrap()).unwrap();
         let path = format!(
             "{}/../../fixtures/news/page-watch/{file}",
             env!("CARGO_MANIFEST_DIR")
         );
         let bytes = std::fs::read(path).unwrap();
         let html = decode_page(&bytes, Some("text/html"));
-        listing_links(
-            &html,
-            &Url::parse(page).unwrap(),
-            &Url::parse(prefix).unwrap(),
-        )
+        let links = listing_links(&html, &Url::parse(page).unwrap(), &prefix);
+        for (url, _) in &links {
+            assert!(url.path().starts_with(prefix.path()), "{url}");
+        }
+        (links, spec.keywords.clone())
+    }
+
+    fn in_scope(text: &str, keywords: &[String]) -> bool {
+        keywords.is_empty() || keywords.iter().any(|k| text.contains(k.as_str()))
     }
 
     #[test]
     fn kankocho_listing_fixture_has_links() {
-        let links = fixture_links(
+        let (links, keywords) = fixture_links(
             "kankocho.html",
             "https://www.mlit.go.jp/kankocho/",
-            "https://www.mlit.go.jp/kankocho/",
+            "kankocho-news",
         );
         assert!(links.len() >= 20, "{}", links.len());
-        assert!(links.iter().any(|(u, _)| u.path().contains("news")));
+        assert!(links.iter().any(|(u, _)| u.path().contains("/news")));
+        // No path segment separates the news entries from the menu, so the
+        // keywords must keep every menu link out of scope.
+        let menu = links
+            .iter()
+            .find(|(u, _)| u.path() == "/kankocho/seisaku_seido/index.html")
+            .expect("menu link is listed");
+        assert!(!in_scope(&menu.1, &keywords), "{}", menu.1);
+        for (url, text) in &links {
+            if !url.path().contains("/news")
+                && !url.path().contains("/topics")
+                && !url.path().contains("/tax-free/")
+            {
+                assert!(!in_scope(text, &keywords), "{url} {text}");
+            }
+        }
     }
 
     #[test]
     fn isa_listing_fixture_has_links() {
-        let links = fixture_links(
+        let (links, _) = fixture_links(
             "isa.html",
             "https://www.moj.go.jp/isa/publications/newslist/index.html",
-            "https://www.moj.go.jp/isa/",
+            "isa-news",
         );
         assert!(links.len() >= 20, "{}", links.len());
         assert!(links.iter().any(|(u, _)| u.path().contains("/press/")));
@@ -384,12 +411,19 @@ mod tests {
 
     #[test]
     fn nta_listing_fixture_has_links_in_shift_jis() {
-        let links = fixture_links(
+        let (links, _) = fixture_links(
             "nta.html",
             "https://www.nta.go.jp/information/news/index.htm",
-            "https://www.nta.go.jp/",
+            "nta-news",
         );
-        assert!(links.len() >= 20, "{}", links.len());
+        assert!(links.len() >= 10, "{}", links.len());
         assert!(links.iter().any(|(_, t)| t.contains("について")), "decoded");
+        // Top-menu and unrelated links are outside the prefix.
+        assert!(links.iter().all(|(u, _)| u.path() != "/"));
+        assert!(
+            links
+                .iter()
+                .all(|(u, _)| u.path() != "/information/index.htm")
+        );
     }
 }
