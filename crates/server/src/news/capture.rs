@@ -22,8 +22,8 @@ use super::safe_http::{FetchError, FetchRequest, Fetched, SafeHttp, is_blocked_h
 use super::urls::canonical_url;
 use crate::research::evidence_store::insert_bundle;
 
-const PAGE_MAX_BYTES: usize = 1_000_000;
-const PAGE_ACCEPT: &str = "text/html";
+pub(super) const PAGE_MAX_BYTES: usize = 1_000_000;
+pub(super) const PAGE_ACCEPT: &str = "text/html";
 const MAX_DEPTH: u32 = 1_000;
 const PARSE_BUDGET: Duration = Duration::from_secs(2);
 const HOST_SPACING: Duration = Duration::from_secs(2);
@@ -496,7 +496,7 @@ fn charset_label(text: &[u8]) -> Option<String> {
 /// Page text as UTF-8, by declared charset: HTTP `Content-Type`, then a BOM,
 /// then a `<meta>` in the first 1,024 bytes, then UTF-8. An unknown label means
 /// UTF-8, and bad bytes become U+FFFD, so decoding never fails.
-fn decode_page(bytes: &[u8], content_type: Option<&str>) -> String {
+pub(super) fn decode_page(bytes: &[u8], content_type: Option<&str>) -> String {
     let from_header = content_type
         .and_then(|c| charset_label(c.as_bytes()))
         .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()));

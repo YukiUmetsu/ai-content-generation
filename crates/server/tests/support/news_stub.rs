@@ -20,6 +20,8 @@ pub struct Stub {
     pub feeds: HashMap<String, String>,
     pub pages: HashMap<String, String>,
     pub down: HashSet<String>,
+    /// The robots.txt text; absent means everything is allowed.
+    pub robots: Option<String>,
     /// Hacker News search replies by the queried URL.
     pub hn: HashMap<String, String>,
     pub sent: Vec<Value>,
@@ -65,7 +67,11 @@ pub async fn serve(State(stub): State<Shared>, request: axum::extract::Request) 
         );
     }
     if path == "/robots.txt" {
-        return reply("text/plain", "User-agent: *\nAllow: /\n".into());
+        let text = stub
+            .robots
+            .clone()
+            .unwrap_or_else(|| "User-agent: *\nAllow: /\n".into());
+        return reply("text/plain", text);
     }
     if path == "/api/v1/search" {
         let wanted = url::form_urlencoded::parse(query.as_bytes())

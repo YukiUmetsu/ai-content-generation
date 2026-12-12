@@ -26,7 +26,7 @@ use super::robots::RobotsCache;
 use super::schedule::{self, CutoffAction};
 use super::shows::AI_SHOW;
 use super::sources::SourceKind;
-use super::{NewsDeps, NewsError, capture, feeds, rank, sources, telegram, week};
+use super::{NewsDeps, NewsError, capture, feeds, page_watch, rank, sources, telegram, week};
 use crate::credentials::{CredentialError, ProviderCredentials, ProviderId};
 use crate::db::DbError;
 use crate::state::AppState;
@@ -337,7 +337,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     if let Err(err) = factory().and_then(|mut conn| sources::seed(&mut conn, &desk)) {
         report.failed("seed", &err);
     }
-    poll_feeds(&factory, deps, &desk, now, &mut report).await;
+    poll_feeds(runtime, &factory, deps, &desk, now, &mut report).await;
     {
         let mut robots = runtime.robots.lock().await;
         match capture::capture_pending(&factory, &deps.http, &mut robots, now, MAX_CAPTURES).await {
@@ -368,6 +368,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
 }
 
 async fn poll_feeds(
+    runtime: &NewsRuntime,
     factory: &impl Fn() -> Result<Connection, NewsError>,
     deps: &NewsDeps,
     desk: &DeskConfig,
@@ -380,10 +381,6 @@ async fn poll_feeds(
     };
     let mut network_streak = 0;
     for source in due {
-        // Page watching arrives with its own poller; such a source stays due.
-        if source.kind != SourceKind::Feed {
-            continue;
-        }
         // The machine is likely offline (a Wi-Fi drop, a wake from sleep):
         // leave the remaining feeds due for the next tick instead of
         // recording a failure against each of them.
@@ -393,7 +390,26 @@ async fn poll_feeds(
         report.polled += 1;
         let active = sources::is_active(&source, desk, now);
         let primary = desk.primary_domains_for(&source.show_ids);
-        match feeds::poll_source(factory, &deps.http, &source, &primary, now, active).await {
+        let polled = match source.kind {
+            SourceKind::Feed => {
+                feeds::poll_source(factory, &deps.http, &source, &primary, now, active).await
+            }
+            SourceKind::PageWatch => {
+                // The cache is held only for this one page poll.
+                let mut robots = runtime.robots.lock().await;
+                page_watch::poll_page(
+                    factory,
+                    &deps.http,
+                    &mut robots,
+                    &source,
+                    &primary,
+                    now,
+                    active,
+                )
+                .await
+            }
+        };
+        match polled {
             Ok(outcome) => {
                 network_streak = 0;
                 report.new_items += outcome.new_items;
@@ -809,6 +825,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_page_watch_source_is_polled_and_rescheduled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("news.db");
+        let mut conn = crate::db::open(&path).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let mut page = dead_source("page");
+        page.kind = sources::SourceKind::PageWatch;
+        page.link_prefix = Some("http://127.0.0.1:1/page".into());
+        sources::seed_ai(&mut conn, &[page], &sources::SourceOverrides::default()).unwrap();
+        drop(conn);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let dead = url::Url::parse("http://127.0.0.1:1/").unwrap();
+        let deps = NewsDeps::for_testing(dead.clone(), dead).unwrap();
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let mut report = TickReport::off(1_000);
+        poll_feeds(
+            &runtime,
+            &factory,
+            &deps,
+            &DeskConfig::disabled_default(),
+            1_000,
+            &mut report,
+        )
+        .await;
+        // It was asked, it failed, and it is no longer due: a skipped page
+        // source would stay due and crowd feeds out of the poll limit.
+        assert_eq!((report.polled, report.poll_failures), (1, 1));
+        assert!(
+            sources::due(&factory().unwrap(), 1_000, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn three_network_failures_in_a_row_end_the_ticks_polls() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("news.db");
@@ -824,7 +875,9 @@ mod tests {
         )
         .unwrap();
         let mut report = TickReport::off(1_000);
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
         poll_feeds(
+            &runtime,
             &factory,
             &deps,
             &DeskConfig::disabled_default(),
@@ -937,6 +990,7 @@ mod tests {
         for now in [jst(5, 10), jst(5, 11)] {
             let mut report = TickReport::off(now);
             poll_feeds(
+                &runtime,
                 &factory,
                 &deps,
                 &DeskConfig::disabled_default(),

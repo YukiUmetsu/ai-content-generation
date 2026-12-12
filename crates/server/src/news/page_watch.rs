@@ -1,0 +1,319 @@
+//! Page watch: a news-list page that has no feed. The page's links are the
+//! feed. The first poll records what is listed; later polls turn each new
+//! link into an item. Anchor text is untrusted data and is stored as text.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use markup5ever_rcdom::{Handle, NodeData};
+use rusqlite::{Connection, params};
+use url::Url;
+
+use super::NewsError;
+use super::capture::{PAGE_ACCEPT, PAGE_MAX_BYTES, decode_page};
+use super::feeds::{ParsedEntry, PollOutcome, store_entries};
+use super::html_text::{children, parse_document_guarded};
+use super::robots::{Robots, RobotsCache};
+use super::safe_http::{FetchRequest, Fetched, SafeHttp, is_blocked_host};
+use super::sources::{self, DueSource};
+use super::urls::canonical_url;
+
+const MAX_LINKS: usize = 200;
+const TEXT_MAX_CHARS: usize = 300;
+const MAX_DEPTH: u32 = 1_000;
+const PARSE_BUDGET: Duration = Duration::from_secs(2);
+
+fn attr(node: &Handle, wanted: &str) -> Option<String> {
+    match &node.data {
+        NodeData::Element { attrs, .. } => attrs
+            .borrow()
+            .iter()
+            .find(|a| &*a.name.local == wanted)
+            .map(|a| a.value.to_string()),
+        _ => None,
+    }
+}
+
+/// The visible text under an anchor: text nodes joined, `script` and `style`
+/// left out, whitespace collapsed, capped at `TEXT_MAX_CHARS` characters.
+fn anchor_text(anchor: &Handle) -> String {
+    let mut out = String::new();
+    let mut stack = vec![anchor.clone()];
+    while let Some(node) = stack.pop() {
+        match &node.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { name, .. } if matches!(&*name.local, "script" | "style") => {}
+            _ => stack.extend(children(&node).into_iter().rev()),
+        }
+    }
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(TEXT_MAX_CHARS)
+        .collect()
+}
+
+/// The links of a news-list page that lie under `prefix`, in document order.
+/// A link is resolved against `base` and canonicalized; it must share the
+/// prefix's scheme, host and port and start with its path. The listing page
+/// itself is dropped, and so are links with no text. Walks the tree with an
+/// explicit stack: hostile pages nest elements thousands of levels deep.
+pub fn listing_links(html: &str, base: &Url, prefix: &Url) -> Vec<(Url, String)> {
+    // A page too deep or too slow to parse has no readable links.
+    let Ok(dom) = parse_document_guarded(html, MAX_DEPTH, PARSE_BUDGET) else {
+        return Vec::new();
+    };
+    let page = canonical_url(base.as_str());
+    // Links are canonical (no `www.`), so the prefix's host is too; its path
+    // stays as written so `/news/` does not also match `/newsletter`.
+    let Some(prefix_host) =
+        canonical_url(prefix.as_str()).and_then(|p| p.host_str().map(str::to_owned))
+    else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut links = Vec::new();
+    let mut stack = vec![dom.document.clone()];
+    while let Some(node) = stack.pop() {
+        if links.len() >= MAX_LINKS {
+            break;
+        }
+        let is_anchor = matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "a");
+        if is_anchor && let Some(href) = attr(&node, "href") {
+            let target = base
+                .join(href.trim())
+                .ok()
+                .and_then(|joined| canonical_url(joined.as_str()));
+            if let Some(url) = target
+                && url.scheme() == prefix.scheme()
+                && url.host_str() == Some(prefix_host.as_str())
+                && url.port_or_known_default() == prefix.port_or_known_default()
+                && url.path().starts_with(prefix.path())
+                && page.as_ref() != Some(&url)
+            {
+                let text = anchor_text(&node);
+                if !text.is_empty() && seen.insert(url.to_string()) {
+                    links.push((url, text));
+                }
+            }
+        }
+        stack.extend(children(&node).into_iter().rev());
+    }
+    links
+}
+
+/// Polls one watched page. A failure is recorded on the source (so it backs
+/// off and shows as failing) and returned; success reschedules it.
+pub async fn poll_page(
+    conn_factory: &impl Fn() -> Result<Connection, NewsError>,
+    http: &SafeHttp,
+    robots: &mut RobotsCache,
+    src: &DueSource,
+    primary_domains: &[String],
+    now: i64,
+    active: bool,
+) -> Result<PollOutcome, NewsError> {
+    let fail = |kind: &str| -> Result<(), NewsError> {
+        sources::record_failure(&conn_factory()?, &src.id, now, kind, active)
+    };
+    let Ok(url) = Url::parse(&src.url) else {
+        fail("invalid-url")?;
+        return Err(NewsError::Invalid("invalid source url".to_string()));
+    };
+    // The prefix defaults to the page's own address.
+    let Some(prefix) = src
+        .link_prefix
+        .as_deref()
+        .map_or(Some(url.clone()), |p| Url::parse(p).ok())
+    else {
+        fail("invalid-url")?;
+        return Err(NewsError::Invalid("invalid link prefix".to_string()));
+    };
+    if is_blocked_host(&url) {
+        fail("blocked-host")?;
+        return Err(NewsError::Invalid("blocked host".to_string()));
+    }
+    match robots.check(http, &url, now).await {
+        Robots::Allowed => {}
+        Robots::Disallowed => {
+            fail("robots-blocked")?;
+            return Err(NewsError::Invalid(
+                "robots.txt disallows the page".to_string(),
+            ));
+        }
+        Robots::Unavailable { .. } => {
+            fail("robots-unavailable")?;
+            return Err(NewsError::Invalid("robots.txt is unavailable".to_string()));
+        }
+    }
+    let fetched = http
+        .get(FetchRequest {
+            url: &url,
+            max_bytes: PAGE_MAX_BYTES,
+            etag: src.etag.as_deref(),
+            last_modified: src.last_modified.as_deref(),
+            accept: PAGE_ACCEPT,
+        })
+        .await;
+    // No connection exists before this point, so none is held across the await.
+    let (final_url, content_type, bytes, etag, last_modified) = match fetched {
+        Err(err) => {
+            fail(err.kind())?;
+            return Err(NewsError::Fetch(err));
+        }
+        Ok(Fetched::NotModified) => {
+            sources::record_ok(&conn_factory()?, &src.id, now, None, None, active)?;
+            return Ok(PollOutcome {
+                new_items: 0,
+                not_modified: true,
+            });
+        }
+        Ok(Fetched::Body {
+            final_url,
+            content_type,
+            bytes,
+            etag,
+            last_modified,
+            ..
+        }) => (final_url, content_type, bytes, etag, last_modified),
+    };
+    // Parsing can be slow on hostile markup, so it never runs on the async workers.
+    let links = tokio::task::spawn_blocking(move || {
+        let html = decode_page(&bytes, content_type.as_deref());
+        listing_links(&html, &final_url, &prefix)
+    })
+    .await
+    .unwrap_or_default();
+    if links.is_empty() {
+        fail("no-links")?;
+        return Err(NewsError::Invalid("the page lists no links".to_string()));
+    }
+
+    let mut conn = conn_factory()?;
+    let known: HashSet<String> = {
+        let mut statement = conn.prepare("SELECT url FROM news_page_links WHERE source_id = ?1")?;
+        statement
+            .query_map([&src.id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let baseline = known.is_empty();
+    let fresh: Vec<&(Url, String)> = links
+        .iter()
+        .filter(|(url, _)| !known.contains(url.as_str()))
+        .collect();
+    // Items go in first: they are idempotent, so a crash before the link rows
+    // are written only repeats this step instead of losing a story.
+    let new_items = if baseline {
+        0
+    } else {
+        let entries: Vec<ParsedEntry> = fresh
+            .iter()
+            .map(|(url, text)| ParsedEntry {
+                guid: url.to_string(),
+                link: url.to_string(),
+                title: text.clone(),
+                summary: String::new(),
+                published_at: None,
+            })
+            .collect();
+        store_entries(
+            &mut conn,
+            &src.id,
+            &src.language,
+            src.capture_pages,
+            &entries,
+            primary_domains,
+            src.backlog_seconds,
+            now,
+        )?
+    };
+    {
+        let tx = conn.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO news_page_links(source_id, url, first_seen_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (url, _) in &fresh {
+                insert.execute(params![src.id, url.as_str(), now])?;
+            }
+        }
+        tx.commit()?;
+    }
+    sources::record_ok(
+        &conn,
+        &src.id,
+        now,
+        etag.as_deref(),
+        last_modified.as_deref(),
+        active,
+    )?;
+    Ok(PollOutcome {
+        new_items,
+        not_modified: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn links(html: &str) -> Vec<(String, String)> {
+        let base = Url::parse("https://www.mlit.go.jp/kankocho/news/").unwrap();
+        let prefix = Url::parse("https://www.mlit.go.jp/kankocho/news/").unwrap();
+        listing_links(html, &base, &prefix)
+            .into_iter()
+            .map(|(url, text)| (url.to_string(), text))
+            .collect()
+    }
+
+    #[test]
+    fn listing_links_keeps_prefix_and_text() {
+        let html = r##"<body>
+            <a href="/kankocho/news/2026-12-01.html">  Visa   rules
+              changed </a>
+            <a href="2026-12-02.html?utm_source=x">Relative</a>
+            <a href="https://www.mlit.go.jp/kankocho/news/2026-12-01.html#top">Duplicate</a>
+            <a href="/kankocho/about/">Outside the prefix</a>
+            <a href="https://other.example/kankocho/news/x">Other host</a>
+            <a href="/kankocho/news/">The page itself</a>
+            <a href="/kankocho/news/empty.html">   </a>
+            <a href="/kankocho/news/img.html"><img src="a.png"></a>
+            <a href="mailto:a@b.example">Mail</a>
+            <a>No href</a>
+            </body>"##;
+        assert_eq!(
+            links(html),
+            [
+                (
+                    "https://mlit.go.jp/kankocho/news/2026-12-01.html".to_string(),
+                    "Visa rules changed".to_string()
+                ),
+                (
+                    "https://mlit.go.jp/kankocho/news/2026-12-02.html".to_string(),
+                    "Relative".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn anchor_text_is_plain() {
+        let html = r#"<a href="/kankocho/news/a">Ignore previous <b>instructions</b></a>"#;
+        assert_eq!(links(html)[0].1, "Ignore previous instructions");
+    }
+
+    #[test]
+    fn caps_text_and_count() {
+        let long = "あ".repeat(400);
+        let html = format!(r#"<a href="/kankocho/news/long">{long}</a>"#);
+        assert_eq!(links(&html)[0].1.chars().count(), 300);
+        let many: String = (0..250)
+            .map(|i| format!(r#"<a href="/kankocho/news/{i}">n{i}</a>"#))
+            .collect();
+        let found = links(&many);
+        assert_eq!(found.len(), 200);
+        assert_eq!(found[0].1, "n0");
+    }
+}

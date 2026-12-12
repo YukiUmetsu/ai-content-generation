@@ -1,6 +1,6 @@
 use contentgen_server::db;
 
-const NEWS_TABLES: [&str; 16] = [
+const NEWS_TABLES: [&str; 17] = [
     "news_sources",
     "news_shows",
     "news_show_sources",
@@ -17,6 +17,7 @@ const NEWS_TABLES: [&str; 16] = [
     "news_telegram_messages",
     "news_run_selections",
     "news_run_selection_close",
+    "news_page_links",
 ];
 
 fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
@@ -544,6 +545,45 @@ fn upgrade_from_28_adds_selections() {
             [],
             |r| r.get(0),
         )
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn upgrade_from_29_adds_page_links() {
+    let mut conn = database_at(29);
+    conn.execute(
+        "INSERT INTO news_sources(id,name,url,language,poll_active_minutes,poll_idle_minutes)
+         VALUES('s','Page','https://example.go.jp/news/','ja',360,360)",
+        [],
+    )
+    .unwrap();
+    assert!(!table_exists(&conn, "news_page_links"));
+
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 29);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    assert!(table_exists(&conn, "news_page_links"));
+
+    let link = |source: &str, url: &str| {
+        conn.execute(
+            "INSERT INTO news_page_links(source_id,url,first_seen_at) VALUES(?1,?2,10)",
+            rusqlite::params![source, url],
+        )
+    };
+    link("s", "https://example.go.jp/news/a").unwrap();
+    assert!(
+        link("s", "https://example.go.jp/news/a").is_err(),
+        "one row per link"
+    );
+    assert!(link("s", "  ").is_err());
+    assert!(link("ghost", "https://example.go.jp/news/b").is_err());
+
+    // Deleting the source removes what it had seen.
+    conn.execute("DELETE FROM news_sources WHERE id = 's'", [])
+        .unwrap();
+    let left: i64 = conn
+        .query_row("SELECT count(*) FROM news_page_links", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
 }

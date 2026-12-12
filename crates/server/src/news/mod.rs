@@ -4,6 +4,7 @@ pub mod cluster;
 pub mod config;
 pub mod feeds;
 pub mod html_text;
+pub mod page_watch;
 pub mod rank;
 pub mod robots;
 pub mod safe_http;
