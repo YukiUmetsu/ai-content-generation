@@ -187,3 +187,61 @@ test("an unreachable server is a clear failure", async () => {
   assert.match(err.text(), /サーバー/);
   assert.match(err.text(), /server/);
 });
+
+test("status --show asks for that show", async () => {
+  const { calls, fetch } = recorder([
+    { status: 200, body: { enabled: true, paired: true, sourcesTotal: 4, sourcesFailing: [], itemsToday: 2,
+      lastRun: { jstDate: "2026-12-11", state: "ranked" }, nextCutoff: { jst: "12/18 21:00 JST", creatorLocal: "12/18 06:00 CST" },
+      telegramFailing: [], lastTick: null, weekRun: { runDate: "2026-12-11", outcome: "ranked" } } },
+  ]);
+  const out = capture();
+  assert.equal(await run(["status", "--show", "jplaunch-news"], { env: {}, fetch, out: out.out, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/status?show=jplaunch-news");
+  assert.match(out.text(), /jplaunch-news/);
+  assert.match(out.text(), /今週の締め.*2026-12-11.*ranked/);
+  assert.match(out.text(), /This week's cutoff.*ranked/);
+});
+
+test("preview --show asks for that show and lists the week", async () => {
+  const { calls, fetch } = recorder([
+    { status: 200, body: { schema: "news-week/v1", showId: "jplaunch-news", topN: 7,
+      stories: [{ position: 1, tier: "B", categoryLabel: "ルール", headline: "免税制度の見直し\u001b", primary: { publisher: "mlit.go.jp" }, publishers: 0 }],
+      watch: [{ headline: "JESTA導入へ", categoryLabel: "ルール" }], problems: [] } },
+  ]);
+  const out = capture();
+  assert.equal(await run(["preview", "--show", "jplaunch-news"], { env: {}, fetch, out: out.out, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/preview?show=jplaunch-news");
+  assert.match(out.text(), /1\. \[B\] 【ルール】免税制度の見直し/);
+  assert.match(out.text(), /報道 \/ Outlets: 0/);
+  assert.match(out.text(), /【未確認】JESTA導入へ/);
+  assert.doesNotMatch(out.text(), /\u001b/);
+});
+
+test("a bad show id prints usage and asks nothing", async () => {
+  for (const argv of [
+    ["status", "--show", "../x"],
+    ["status", "--show"],
+    ["preview", "--show", "Jplaunch"],
+    ["status", "--show", "a".repeat(41)],
+    ["pair", "--show", "jplaunch-news"],
+  ]) {
+    const { calls, fetch } = recorder([]);
+    const err = capture();
+    assert.equal(await run(argv, { env: {}, fetch, out: () => {}, err: err.out }), 2, argv.join(" "));
+    assert.equal(calls.length, 0, argv.join(" "));
+    assert.match(err.text(), /--show/, argv.join(" "));
+  }
+});
+
+test("without --show the default show is asked as before", async () => {
+  const { calls, fetch } = recorder([{ status: 200, body: { topN: 3, stories: [], problems: [] } }]);
+  assert.equal(await run(["preview"], { env: {}, fetch, out: () => {}, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/preview");
+});
+
+test("a show the server does not know is named", async () => {
+  const { fetch } = recorder([{ status: 404, body: { error: "unknown-show" } }]);
+  const err = capture();
+  assert.equal(await run(["status", "--show", "nope"], { env: {}, fetch, out: () => {}, err: err.out }), 1);
+  assert.match(err.text(), /No such show: nope/);
+});

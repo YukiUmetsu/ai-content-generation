@@ -237,7 +237,8 @@ pub struct TelegramPoll {
     pub outcome: &'static str,
 }
 
-/// What one tick did. Shown by `GET /api/news/status` as `lastTick`.
+/// What one tick did. `GET /api/news/status` shows it as `lastTick`, seen
+/// from one show (see `for_show`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TickReport {
@@ -250,19 +251,28 @@ pub struct TickReport {
     pub new_items: usize,
     pub captured: usize,
     /// The AI show's outcome: `ranked` or `missed` when this tick ran
-    /// today's cutoff, `draining` while a late run waits for due feeds.
+    /// today's cutoff, `draining` while a late run waits for due feeds. In a
+    /// `for_show` view, that show's outcome.
     pub cutoff: Option<&'static str>,
     /// Every show's outcome, by show id, in the same words. Not in the
-    /// status JSON yet, which keeps #163's fields.
+    /// status JSON, which keeps #163's fields: each show's status shows its
+    /// own as `cutoff`.
     #[serde(skip)]
     pub cutoffs: BTreeMap<String, &'static str>,
+    /// The ids of the shows that were on for this tick.
+    #[serde(skip)]
+    pub shows: Vec<String>,
     /// Runs closed by their deadline this tick: daily picks and weekly closes.
     pub deadline_picks: usize,
+    /// The show id of each run counted in `deadline_picks`.
+    #[serde(skip)]
+    pub closed: Vec<String>,
     pub sent: usize,
     /// Why queued messages were not sent: `unpaired`, `no-token`,
     /// `bad-token` or `token-unreadable`.
     pub telegram: Option<&'static str>,
-    /// `step:kind` for each step that failed. Later steps still ran.
+    /// `step:kind` for each step that failed; a step of one show is named
+    /// `show/step:kind`. Later steps still ran.
     pub failed_steps: Vec<String>,
 }
 
@@ -279,7 +289,9 @@ impl TickReport {
             captured: 0,
             cutoff: None,
             cutoffs: BTreeMap::new(),
+            shows: Vec::new(),
             deadline_picks: 0,
+            closed: Vec::new(),
             sent: 0,
             telegram: None,
             failed_steps: Vec::new(),
@@ -288,6 +300,42 @@ impl TickReport {
 
     fn failed(&mut self, step: &str, err: &NewsError) {
         self.failed_steps.push(format!("{step}:{}", err.kind()));
+    }
+
+    /// A failed step that belongs to one show.
+    fn failed_for(&mut self, show: &str, step: &str, err: &NewsError) {
+        self.failed_steps
+            .push(format!("{show}/{step}:{}", err.kind()));
+    }
+
+    fn closed_run(&mut self, show: &str) {
+        self.deadline_picks += 1;
+        self.closed.push(show.to_string());
+    }
+
+    /// This tick as one show sees it: on only when that show was on, its own
+    /// cutoff outcome and deadline closes, and the desk-wide failed steps
+    /// with its own (named `step:kind`, as #163 named them). Another show's
+    /// failure is not this show's. Polls, captures and sends are shared.
+    pub fn for_show(&self, show: &str) -> TickReport {
+        let own = format!("{show}/");
+        TickReport {
+            enabled: self.shows.iter().any(|id| id == show),
+            cutoff: self.cutoffs.get(show).copied(),
+            deadline_picks: self.closed.iter().filter(|id| *id == show).count(),
+            failed_steps: self
+                .failed_steps
+                .iter()
+                .filter_map(|step| {
+                    if step.contains('/') {
+                        step.strip_prefix(&own).map(str::to_string)
+                    } else {
+                        Some(step.clone())
+                    }
+                })
+                .collect(),
+            ..self.clone()
+        }
     }
 
     fn note_cutoff(&mut self, show: &str, outcome: &'static str) {
@@ -321,6 +369,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
         return Ok(report);
     }
     report.enabled = true;
+    report.shows = shows.iter().map(|cfg| cfg.id.clone()).collect();
     let Ok(_gate) = runtime.tick_gate.try_acquire() else {
         report.busy = true;
         return Ok(report);
@@ -347,7 +396,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     }
     for cfg in &shows {
         if let Err(err) = cutoff_step(runtime, &factory, deps, cfg, now, &mut report).await {
-            report.failed("cutoff", &err);
+            report.failed_for(&cfg.id, "cutoff", &err);
         }
     }
     for cfg in &shows {
@@ -356,8 +405,9 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
             Cadence::Weekly(_) => telegram::apply_week_deadline(&mut conn, cfg, now),
         });
         match closed {
-            Ok(run) => report.deadline_picks += usize::from(run.is_some()),
-            Err(err) => report.failed("deadline", &err),
+            Ok(Some(_)) => report.closed_run(&cfg.id),
+            Ok(None) => {}
+            Err(err) => report.failed_for(&cfg.id, "deadline", &err),
         }
     }
     if let Err(err) = send(state, deps, &factory, &clock, &mut report).await {
@@ -786,6 +836,31 @@ mod tests {
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         assert_eq!(backoff(0), BACKOFF_FIRST);
         assert_eq!(backoff(u32::MAX), BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_show_sees_only_its_own_steps() {
+        use crate::news::shows::JPLAUNCH_SHOW;
+        let mut report = TickReport::off(1_000);
+        report.enabled = true;
+        report.shows = vec![JPLAUNCH_SHOW.into()];
+        report.failed("poll", &NewsError::ParseFailed);
+        report.failed_for(JPLAUNCH_SHOW, "cutoff", &NewsError::Invalid("x".into()));
+        report.note_cutoff(JPLAUNCH_SHOW, "draining");
+        report.closed_run(JPLAUNCH_SHOW);
+        assert_eq!(
+            report.failed_steps,
+            ["poll:parse-failed", "jplaunch-news/cutoff:invalid"]
+        );
+        let ai = report.for_show(AI_SHOW);
+        assert!(!ai.enabled);
+        assert_eq!(ai.failed_steps, ["poll:parse-failed"]);
+        assert_eq!((ai.cutoff, ai.deadline_picks), (None, 0));
+        let jp = report.for_show(JPLAUNCH_SHOW);
+        assert!(jp.enabled);
+        assert_eq!(jp.failed_steps, ["poll:parse-failed", "cutoff:invalid"]);
+        assert_eq!((jp.cutoff, jp.deadline_picks), (Some("draining"), 1));
+        assert_eq!(jp.polled, report.polled, "shared counts stay");
     }
 
     #[test]

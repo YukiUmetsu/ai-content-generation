@@ -2,24 +2,31 @@
 //! Loopback Host only; the one mutation also needs
 //! `x-contentgen-news: local-only`. No response carries the bot token, a
 //! request URL or Telegram's own error text.
+//!
+//! Status, the latest run and the preview are per show: `?show=<id>`, by
+//! default `jp-ai-news`, whose answers keep PR #163's fields. An id that is
+//! not a built-in show is 404 `{"error": "unknown-show"}`.
 
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, NaiveTime};
 use chrono_tz::Asia::Tokyo;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::sync::Arc;
 
-use super::config::{DeskConfig, NewsConfig};
-use super::schedule::{creator_local, cutoff_at, jst_date};
-use super::shows::AI_SHOW;
+use super::config::{Cadence, DeskConfig, NewsConfig};
+use super::schedule::{
+    CutoffAction, creator_local, cutoff_action, cutoff_at, jst_date, run_date_for,
+};
+use super::shows::{AI_SHOW, ShowDef, builtin_show};
 use super::worker::{TelegramPoll, TickReport};
-use super::{NewsError, rank, sources, telegram};
+use super::{NewsError, rank, sources, telegram, week};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -59,6 +66,40 @@ fn unavailable() -> ApiError {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// `?show=<id>` on status, the latest run and the preview.
+#[derive(Deserialize)]
+struct ShowQuery {
+    show: Option<String>,
+}
+
+impl ShowQuery {
+    /// The built-in show asked for, the AI show when none is; `None` for an
+    /// unknown id.
+    fn def(&self) -> Option<&'static Arc<ShowDef>> {
+        builtin_show(self.show.as_deref().unwrap_or(AI_SHOW))
+    }
+}
+
+fn unknown_show() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "unknown-show"})),
+    )
+        .into_response()
+}
+
+/// The show's settings in the desk config.
+fn show_config(desk: &DeskConfig, def: &Arc<ShowDef>) -> NewsConfig {
+    desk.show(&def.id)
+        .cloned()
+        .unwrap_or_else(|| NewsConfig::from_def(def, desk.creator_time_zone))
+}
+
+/// The show off with its file's defaults: what an unusable config file means.
+fn show_off(def: &Arc<ShowDef>) -> NewsConfig {
+    NewsConfig::from_def(def, chrono_tz::America::Chicago)
 }
 
 /// Runs `work` with a database connection off the async workers.
@@ -105,6 +146,18 @@ struct FailingMessage {
     last_error: &'static str,
 }
 
+/// A weekly show's latest cutoff: the one on or before today (JST).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WeekRun {
+    run_date: String,
+    /// `waiting` (before the cutoff), `due` (the next tick runs it, or
+    /// records it missed), `draining` (a late run waits for due feeds),
+    /// `ranked`, `missed`, or `skipped` (the show read nothing that week,
+    /// so there is nothing to report).
+    outcome: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Status {
@@ -122,6 +175,9 @@ struct Status {
     last_tick: Option<TickReport>,
     /// The last Telegram long poll: `ok`, or why it could not read updates.
     telegram_poll: Option<TelegramPoll>,
+    /// Only for a weekly show, so the AI show keeps #163's fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    week_run: Option<WeekRun>,
 }
 
 /// Fixed text for a stored failure kind. Telegram's own description stays in
@@ -141,19 +197,17 @@ fn failure_text(kind: Option<&str>) -> &'static str {
     }
 }
 
-/// The AI show's settings; the status API still reports only that show.
-fn ai_show(desk: DeskConfig) -> NewsConfig {
-    desk.show(AI_SHOW)
-        .cloned()
-        .unwrap_or_else(NewsConfig::disabled_default)
-}
-
-/// The next cutoff at or after `now`, in JST and the creator's zone.
+/// The next cutoff after `now`, in JST and the creator's zone: today's or
+/// tomorrow's for a daily show, this week's or next week's for a weekly one.
 fn next_cutoff(cfg: &NewsConfig, now: i64) -> NextCutoff {
-    let today = jst_date(now);
-    let mut at = cutoff_at(today, cfg.cutoff_jst);
+    let latest = run_date_for(now, cfg);
+    let mut at = cutoff_at(latest, cfg.cutoff_jst);
     if at <= now {
-        at = cutoff_at(today + Duration::days(1), cfg.cutoff_jst);
+        let step = match cfg.cadence {
+            Cadence::Daily => 1,
+            Cadence::Weekly(_) => 7,
+        };
+        at = cutoff_at(latest + Duration::days(step), cfg.cutoff_jst);
     }
     let jst = DateTime::from_timestamp(at, 0)
         .unwrap_or_default()
@@ -166,6 +220,48 @@ fn next_cutoff(cfg: &NewsConfig, now: i64) -> NextCutoff {
     }
 }
 
+/// A weekly show's latest cutoff and what became of it. `tick` is the
+/// last tick as the show saw it.
+fn week_run(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    now: i64,
+    tick: Option<&TickReport>,
+) -> Result<Option<WeekRun>, NewsError> {
+    if cfg.cadence == Cadence::Daily {
+        return Ok(None);
+    }
+    let run_date = run_date_for(now, cfg);
+    let date_text = run_date.format("%Y-%m-%d").to_string();
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM news_runs WHERE show_id = ?1 AND run_date = ?2",
+            rusqlite::params![cfg.id, date_text],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let draining =
+        tick.is_some_and(|t| t.cutoff == Some("draining") && run_date_for(t.at, cfg) == run_date);
+    let outcome = match state {
+        Some(state) => state,
+        None if draining => "draining".to_string(),
+        None => {
+            let cutoff = cutoff_at(run_date, cfg.cutoff_jst);
+            let polled = week::polled_before_cutoff(conn, cfg, cutoff)?;
+            match cutoff_action(now, cfg, None, polled) {
+                CutoffAction::Wait if now < cutoff => "waiting",
+                CutoffAction::Wait => "skipped",
+                CutoffAction::Run { .. } | CutoffAction::Missed { .. } => "due",
+            }
+            .to_string()
+        }
+    };
+    Ok(Some(WeekRun {
+        run_date: date_text,
+        outcome,
+    }))
+}
+
 /// The parts of the status read from the database.
 struct Stored {
     paired: bool,
@@ -174,34 +270,48 @@ struct Stored {
     items_today: i64,
     last_run: Option<LastRun>,
     telegram_failing: Vec<FailingMessage>,
+    week_run: Option<WeekRun>,
 }
 
-fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
+/// The show's status: its sources, items, runs and failed messages. Pairing
+/// is the desk's: one bot and one chat serve every show.
+fn read_status(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    now: i64,
+    tick: Option<&TickReport>,
+) -> Result<Stored, NewsError> {
+    let show = cfg.id.as_str();
     let paired: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM news_telegram WHERE id = 1 AND chat_id IS NOT NULL)",
         [],
         |r| r.get(0),
     )?;
     let sources_total: i64 = conn.query_row(
-        "SELECT count(*) FROM news_sources WHERE enabled = 1",
-        [],
+        "SELECT count(*) FROM news_sources s
+         JOIN news_show_sources j ON j.source_id = s.id AND j.show_id = ?1
+         WHERE s.enabled = 1 AND j.enabled = 1",
+        [show],
         |r| r.get(0),
     )?;
-    let sources_failing = sources::failing(conn, AI_SHOW, FAILURES_BEFORE_PROBLEM)?
+    let sources_failing = sources::failing(conn, show, FAILURES_BEFORE_PROBLEM)?
         .into_iter()
         .map(|(name, since)| FailingSource { name, since })
         .collect();
     let midnight = cutoff_at(jst_date(now), NaiveTime::MIN);
     let items_today: i64 = conn.query_row(
-        "SELECT count(*) FROM news_items WHERE first_seen_at >= ?1",
-        [midnight],
+        "SELECT count(*) FROM news_items i
+         WHERE i.first_seen_at >= ?1
+           AND EXISTS (SELECT 1 FROM news_show_sources j
+                       WHERE j.source_id = i.source_id AND j.show_id = ?2)",
+        rusqlite::params![midnight, show],
         |r| r.get(0),
     )?;
     let last_run = conn
         .query_row(
             "SELECT run_date, state FROM news_runs WHERE show_id = ?1
              ORDER BY run_date DESC LIMIT 1",
-            [AI_SHOW],
+            [show],
             |r| {
                 Ok(LastRun {
                     jst_date: r.get(0)?,
@@ -221,16 +331,13 @@ fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
          LIMIT ?2",
     )?;
     let telegram_failing = statement
-        .query_map(
-            rusqlite::params![since, FAILING_LIMIT as i64, AI_SHOW],
-            |r| {
-                Ok(FailingMessage {
-                    kind: r.get(0)?,
-                    jst_date: r.get(1)?,
-                    last_error: failure_text(r.get::<_, Option<String>>(2)?.as_deref()),
-                })
-            },
-        )?
+        .query_map(rusqlite::params![since, FAILING_LIMIT as i64, show], |r| {
+            Ok(FailingMessage {
+                kind: r.get(0)?,
+                jst_date: r.get(1)?,
+                last_error: failure_text(r.get::<_, Option<String>>(2)?.as_deref()),
+            })
+        })?
         .collect::<Result<_, _>>()?;
     Ok(Stored {
         paired,
@@ -239,19 +346,28 @@ fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
         items_today,
         last_run,
         telegram_failing,
+        week_run: week_run(conn, cfg, now, tick)?,
     })
 }
 
-async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
+async fn status(
+    State(state): State<AppState>,
+    Query(query): Query<ShowQuery>,
+) -> Result<Response, ApiError> {
+    let Some(def) = query.def() else {
+        return Ok(unknown_show());
+    };
     let at = now();
     let (cfg, config_error) = match state.news().config() {
-        Ok(desk) => (ai_show(desk), None),
-        Err(err) => (NewsConfig::disabled_default(), Some(err.to_string())),
+        Ok(desk) => (show_config(&desk, def), None),
+        Err(err) => (show_off(def), Some(err.to_string())),
     };
-    let last_tick = state.news().last_tick();
+    // The last tick as this show saw it: another show's failure is not its own.
+    let last_tick = state.news().last_tick().map(|tick| tick.for_show(&def.id));
     let telegram_poll = state.news().telegram_poll();
+    let (read_cfg, read_tick) = (cfg.clone(), last_tick.clone());
     let stored = with_db(state, move |conn| {
-        read_status(conn, at).map_err(|_| unavailable())
+        read_status(conn, &read_cfg, at, read_tick.as_ref()).map_err(|_| unavailable())
     })
     .await?;
     Ok(Json(Status {
@@ -266,7 +382,9 @@ async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError>
         telegram_failing: stored.telegram_failing,
         last_tick,
         telegram_poll,
-    }))
+        week_run: stored.week_run,
+    })
+    .into_response())
 }
 
 // ---- pairing ----
@@ -301,10 +419,11 @@ async fn pairing(
             message: "Pairing requires X-Contentgen-News: local-only".into(),
         });
     }
+    // One bot serves every show: it is read while any show is on.
     let enabled = state
         .news()
         .config()
-        .is_ok_and(|desk| ai_show(desk).enabled);
+        .is_ok_and(|desk| desk.enabled().next().is_some());
     let at = now();
     let code = with_db(state, move |conn| {
         let paired: bool = conn
@@ -351,13 +470,20 @@ struct LatestRun {
     pick: Option<Pick>,
 }
 
-async fn latest_run(State(state): State<AppState>) -> Result<Json<LatestRun>, ApiError> {
-    let run = with_db(state, |conn| {
+async fn latest_run(
+    State(state): State<AppState>,
+    Query(query): Query<ShowQuery>,
+) -> Result<Response, ApiError> {
+    let Some(def) = query.def() else {
+        return Ok(unknown_show());
+    };
+    let show = def.id.clone();
+    let run = with_db(state, move |conn| {
         let row: Option<(String, String, String, String)> = conn
             .query_row(
                 "SELECT id, run_date, state, ranked_json FROM news_runs
                  WHERE show_id = ?1 ORDER BY run_date DESC LIMIT 1",
-                [AI_SHOW],
+                [&show],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
@@ -391,25 +517,39 @@ async fn latest_run(State(state): State<AppState>) -> Result<Json<LatestRun>, Ap
         })
     })
     .await?;
-    Ok(Json(run))
+    Ok(Json(run).into_response())
 }
 
-/// What a cutoff now would rank. Reads the database only: no Hacker News,
+/// What a cutoff now would rank: the daily `news-top3/v1` document, or a
+/// weekly show's `news-week/v1`. Reads the database only: no Hacker News,
 /// no feed, no write.
-async fn preview(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn preview(
+    State(state): State<AppState>,
+    Query(query): Query<ShowQuery>,
+) -> Result<Response, ApiError> {
+    let Some(def) = query.def() else {
+        return Ok(unknown_show());
+    };
     let cfg = state
         .news()
         .config()
-        .map(ai_show)
+        .map(|desk| show_config(&desk, def))
         .map_err(|err| ApiError::Unavailable {
             message: err.to_string(),
         })?;
     let at = now();
     let doc = with_db(state, move |conn| {
-        rank::preview(conn, &cfg, at).map_err(|_| unavailable())
+        let doc = match cfg.cadence {
+            Cadence::Daily => rank::preview(conn, &cfg, at),
+            Cadence::Weekly(_) => week::preview(conn, &cfg, at).and_then(|doc| {
+                serde_json::to_value(doc)
+                    .map_err(|e| NewsError::Invalid(format!("week document: {e}")))
+            }),
+        };
+        doc.map_err(|_| unavailable())
     })
     .await?;
-    Ok(Json(doc))
+    Ok(Json(doc).into_response())
 }
 
 #[cfg(test)]
@@ -426,6 +566,26 @@ mod tests {
         );
         assert_eq!(failure_text(Some("https://x/bot123:abc")), "unknown error");
         assert_eq!(failure_text(None), "unknown error");
+    }
+
+    #[test]
+    fn a_weekly_next_cutoff_is_this_or_next_friday() {
+        let cfg = NewsConfig::from_def(
+            builtin_show(super::super::shows::JPLAUNCH_SHOW).unwrap(),
+            chrono_tz::America::Chicago,
+        );
+        let at = |d, h, m| {
+            cutoff_at(
+                NaiveDate::from_ymd_opt(2026, 12, d).unwrap(),
+                NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            )
+        };
+        let monday = next_cutoff(&cfg, at(7, 10, 0));
+        assert_eq!(monday.jst, "12/11 21:00 JST");
+        assert_eq!(monday.creator_local, "12/11 06:00 CST");
+        assert_eq!(next_cutoff(&cfg, at(11, 20, 59)).jst, "12/11 21:00 JST");
+        assert_eq!(next_cutoff(&cfg, at(11, 21, 0)).jst, "12/18 21:00 JST");
+        assert_eq!(next_cutoff(&cfg, at(12, 9, 0)).jst, "12/18 21:00 JST");
     }
 
     #[test]

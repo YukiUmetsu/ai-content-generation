@@ -2,7 +2,7 @@
 //! database, no network), then the weekly cutoff run, which stores the
 //! ranked stories, the 【未確認】 watch list and the default selections.
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ use super::config::NewsConfig;
 use super::rank::{
     self, Candidate, ItemRef, MAX_STORIES, Prepared, RunId, SourceProblem, Tier, item_ref, tier,
 };
-use super::schedule::pick_deadline;
+use super::schedule::{cutoff_at, pick_deadline, run_date_for};
 use super::shows::{CategorySpec, PublisherRule, RankingSpec, SelectionSpec, ShowDef, SpreadSpec};
 
 pub const SCHEMA: &str = "news-week/v1";
@@ -284,6 +284,48 @@ pub fn polled_before_cutoff(
     )?)
 }
 
+/// The week's document for a run ending at `cutoff`, and its ranked
+/// stories. Reads only.
+fn week_doc(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    run_date: NaiveDate,
+    cutoff: i64,
+) -> Result<(WeekDoc, Vec<Classified>), NewsError> {
+    let mut prepared = rank::prepare(conn, cfg, cutoff)?;
+    let window_start = prepared.window_start;
+    let problems = std::mem::take(&mut prepared.problems);
+    let (ranked, watch) = rank_week(prepared, cfg);
+    let doc = build_week(
+        cfg,
+        run_date,
+        cutoff,
+        window_start,
+        &ranked,
+        &watch,
+        problems,
+    );
+    Ok((doc, ranked))
+}
+
+/// What the show's next weekly run would list if its cutoff were `now`:
+/// the document `run_week_cutoff` stores, built from stored items the same
+/// way. No network and no write. The run date is the latest cutoff's, or
+/// the next one's once the latest has a run or its late window is over.
+pub fn preview(conn: &Connection, cfg: &NewsConfig, now: i64) -> Result<WeekDoc, NewsError> {
+    let latest = run_date_for(now, cfg);
+    let late_over =
+        now >= cutoff_at(latest, cfg.cutoff_jst).saturating_add(cfg.cadence.late_start_seconds());
+    let has_run =
+        rank::existing_run(conn, &cfg.id, &latest.format("%Y-%m-%d").to_string())?.is_some();
+    let run_date = if late_over || has_run {
+        latest.checked_add_days(Days::new(7)).unwrap_or(latest)
+    } else {
+        latest
+    };
+    Ok(week_doc(conn, cfg, run_date, now)?.0)
+}
+
 /// Ranks the week and stores the run, its stories and the default
 /// selections in one `IMMEDIATE` transaction. No network. Idempotent per
 /// show and run date: a second call returns the first run's id. Watch
@@ -305,19 +347,8 @@ pub fn run_week_cutoff(
     if let Some(id) = rank::existing_run(&tx, &cfg.id, &date_text)? {
         return Ok(id);
     }
-    let mut prepared = rank::prepare(&tx, cfg, cutoff_at)?;
-    let window_start = prepared.window_start;
-    let problems = std::mem::take(&mut prepared.problems);
-    let (ranked, watch) = rank_week(prepared, cfg);
-    let doc = build_week(
-        cfg,
-        run_date,
-        cutoff_at,
-        window_start,
-        &ranked,
-        &watch,
-        problems,
-    );
+    let (doc, ranked) = week_doc(&tx, cfg, run_date, cutoff_at)?;
+    let window_start = doc.window_start;
     let ranked_json = serde_json::to_string(&doc)
         .map_err(|e| NewsError::Invalid(format!("week document: {e}")))?;
     let problems_json = serde_json::to_string(&doc.problems)
@@ -952,6 +983,31 @@ mod tests {
                 .unwrap();
             assert_eq!(row, ("B".into(), "other".into(), 0, None, 0));
             assert_eq!(count(&conn, "SELECT count(*) FROM news_run_story_items"), 3);
+        }
+
+        #[test]
+        fn preview_is_the_run_document_without_a_write() {
+            let mut conn = setup();
+            stories(&conn, 3);
+            let changes = |conn: &Connection| count(conn, "SELECT total_changes()");
+            let before = changes(&conn);
+            let early = super::super::preview(&conn, &cfg(), jst("2026-12-11", "20:00")).unwrap();
+            assert_eq!(early.run_date, "2026-12-11");
+            let previewed = super::super::preview(&conn, &cfg(), cutoff()).unwrap();
+            assert_eq!(changes(&conn), before, "the preview wrote nothing");
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_runs"), 0);
+            let id = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), cutoff()).unwrap();
+            assert_eq!(
+                stored(&conn, &id),
+                previewed,
+                "the same document as the run"
+            );
+            // Once the week has its run, a preview is of the next one.
+            for now in [jst("2026-12-12", "10:00"), jst("2026-12-14", "08:00")] {
+                let next = super::super::preview(&conn, &cfg(), now).unwrap();
+                assert_eq!(next.run_date, "2026-12-18");
+                assert!(next.stories.is_empty(), "{next:?}");
+            }
         }
 
         #[test]

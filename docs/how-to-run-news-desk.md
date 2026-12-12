@@ -4,6 +4,8 @@ The news desk reads AI news feeds through the Japanese night, ranks the day's st
 
 It runs inside the ContentGen server (`cargo run -p contentgen-server`). It does nothing while the server is stopped.
 
+The desk can run two shows: this daily AI show (`jp-ai-news`) and the weekly **Jplaunch News** (`jplaunch-news`), which ranks the week's Japan travel, rules, seasonal, transport and anime news on Friday night. Both share one bot and one chat. Every message names its show. See [The weekly show](#the-weekly-show-jplaunch-news).
+
 ## What it does each minute
 
 1. Polls up to 8 due feeds, official feeds first. Between 00:00 and 04:00 JST, official feeds are polled every 10 minutes and the others every 30. Outside that window they are polled every 1 to 2 hours. A feed that fails is retried at its normal interval once, then waits twice as long after each further failure. If 3 feeds in a row cannot be reached (the network is down), the rest wait for the next minute's tick. An entry published more than 48 hours before the desk first sees it (a new feed's old entries) is stored but never ranked.
@@ -19,15 +21,16 @@ If the server starts more than 15 minutes after the cutoff but within 8 hours, t
 
 ## It is off until you turn it on
 
-With no config file, or with `"enabled": false`, the desk makes **no** network request. It does not poll feeds, Hacker News or Telegram, even when a bot token is saved.
+With no config file, or with every show's `"enabled": false`, the desk makes **no** network request. It does not poll feeds, pages, Hacker News or Telegram, even when a bot token is saved.
 
-Setting `"enabled": true` is your approval for these external calls:
+Turning a show on (`"enabled": true`) is your approval for these external calls:
 
 | Where | Why |
 |---|---|
-| The feeds in [`jp-ai-news.json`](../crates/server/src/news/shows/jp-ai-news.json), plus any you add | Read headlines and links |
+| The feeds in [`jp-ai-news.json`](../crates/server/src/news/shows/jp-ai-news.json) (AI show) or [`jplaunch-news.json`](../crates/server/src/news/shows/jplaunch-news.json) (weekly show), plus any you add | Read headlines and links |
+| The watched news-list pages in `jplaunch-news.json`, and each site's `robots.txt` | Read the links a page lists (weekly show) |
 | Article pages from those feeds, and each site's `robots.txt` | Keep the source text and its links |
-| `hn.algolia.com` | Hacker News points for each candidate at the cutoff |
+| `hn.algolia.com` | Hacker News points for each candidate at the AI show's cutoff. The weekly show never asks. |
 | `api.telegram.org` | Send the messages and read your button presses |
 
 The server only fetches public addresses, and its API answers only on `127.0.0.1`.
@@ -56,7 +59,41 @@ The file is `news-desk/config.json` next to the database. With the default datab
 - `creatorTimeZone` is used only to show times. Messages show your local time and JST.
 - A file that cannot be read keeps the desk off. `pnpm news status` shows the error.
 
-**Sources.** `disable` lists ids from `crates/server/src/news/shows/jp-ai-news.json` to stop polling. `add` lists new sources.
+### Config v2: one entry per show
+
+`news-desk-config/v2` sets each show on its own. A `news-desk-config/v1` file like the one above still loads: it sets the AI show, and the weekly show stays off.
+
+```json
+{
+  "schema": "news-desk-config/v2",
+  "creatorTimeZone": "America/Chicago",
+  "shows": {
+    "jp-ai-news": {
+      "enabled": true,
+      "showName": "AI news",
+      "cutoffJst": "04:00",
+      "pickDeadlineJst": "06:00",
+      "topN": 3,
+      "activeWindowJst": { "start": "00:00", "end": "04:00" },
+      "sources": { "disable": [], "add": [] }
+    },
+    "jplaunch-news": {
+      "enabled": true,
+      "cutoffWeekday": "fri",
+      "cutoffJst": "21:00",
+      "pickDeadlineJst": "09:00",
+      "topN": 7
+    }
+  }
+}
+```
+
+- `creatorTimeZone` is shared by the shows. Inside a show every field is optional; a missing one takes the show file's default, and a missing show is off.
+- The show ids are `jp-ai-news` and `jplaunch-news`. Any other id is an error.
+- `cutoffWeekday` belongs to the weekly show only. Its `topN` is 5 to 9.
+- An unknown field is an error, as in v1. A copy of this file is [`fixtures/news/config.v2.example.json`](../fixtures/news/config.v2.example.json), with both shows off.
+
+**Sources.** `disable` lists ids from the show's file (`crates/server/src/news/shows/<show id>.json`) to stop polling them for that show. `add` lists new sources. In v2 an added source names its `role`, one of the roles the show file declares (`lens` is the v1 spelling and still reads). A source id used by both shows is one source, polled once: its URL, kind, link prefix, language, page capture and poll intervals must be the same in both, and each show keeps its own role. A source disabled for one show is still polled for the other, and only that show ranks it.
 
 An `add` entry with the id of a default **replaces that whole source**. It does not merge with the default. Restate every field you want to keep. If you leave out `standalone` or `unconfirmed`, they fall back to `true` and `false`. For example, replacing `testingcatalog` without `"unconfirmed": true` would make its leak reports look confirmed.
 
@@ -123,6 +160,8 @@ Two more commands:
   - what the last minute's tick did, and any step that failed.
 - `pnpm news preview` shows what a cutoff now would rank. It uses only stored data: it sends nothing and asks nothing of Hacker News.
 
+Both take `--show <id>` for the weekly show, for example `pnpm news status --show jplaunch-news`. Without it they show the AI show, as before. An id must be lowercase letters, digits and `-` (at most 40), or the command prints its usage. Pairing has no `--show`: the bot and chat are the desk's. The same choice is `?show=<id>` on `GET /api/news/status`, `/api/news/runs/latest` and `/api/news/preview`; an unknown id gets `404 {"error": "unknown-show"}`. Each show's status counts only its own sources, items, runs, failed messages and failed steps. A weekly show's status adds `weekRun`, its latest cutoff and what became of it: `waiting`, `due`, `draining`, `ranked`, `missed` or `skipped` (nothing was read that week, so there is nothing to report).
+
 The commands call `http://127.0.0.1:8787`. You can set `CONTENTGEN_API` to another loopback address, but the commands refuse any address that is not loopback.
 
 If the server runs on another port, for example with `CONTENTGEN_BIND=127.0.0.1:9000`, start it with `CONTENTGEN_STUDIO_ORIGIN=http://127.0.0.1:9000` too, or it refuses the request. Then run the commands with `CONTENTGEN_API=http://127.0.0.1:9000`.
@@ -166,9 +205,93 @@ When you press a button, you see 「#2を深掘りします。」, and a confirm
 
 **Failed sends.** A message that fails to send is tried again after 1 minute, then after 5 minutes. After the third failure it stays failed, and `pnpm news status` lists it with a short reason, such as `network error`.
 
+## The weekly show: Jplaunch News
+
+Turn it on with `"jplaunch-news": { "enabled": true }` in a v2 config. It ranks easy Japan news for learners once a week, with no model calls: the ranking follows fixed rules.
+
+### The weekly schedule
+
+| What | JST | Chicago (CST, winter) |
+|---|---|---|
+| Cutoff: the week is ranked and the message is sent | Fri 21:00 | Fri 06:00 |
+| Selection deadline: your choices are final | Sat 09:00 | Fri 18:00 |
+
+In summer (CDT) the Chicago times are an hour later. The message shows both zones.
+
+If the Mac is asleep or the server is off at the cutoff, the run is **late** until Sat 09:00 JST (12 hours). It first polls the due sources for up to 15 minutes, then ranks what it has, and you get at least 2 hours to choose. After Sat 09:00 JST the week is recorded as **missed**, and you get a message saying 「今週のランキングはありません」. A missed week is reported only when the show was polling that week. If you turn the show on after a Friday cutoff, that week has nothing to report and nothing is said.
+
+Items still count when the Mac was off for days in mid-week: an entry is news when the desk first sees it within 7 days of its publication (the AI show allows 48 hours).
+
+### Sources and ranking
+
+- Official sources are polled every 2 hours, other feeds every 3 to 6 hours, and watched pages every 6 hours. A source shared with the AI show is polled once for both.
+- **A:** an official or issuer source plus at least one independent outlet. **B:** an official or issuer source alone. **C:** at least two independent outlets. Within a tier: more outlets first, then the newest.
+- Each story gets one category: ルール (travel rules), 季節 (seasonal), アニメ, 交通 (transport), 観光 (sightseeing) or その他.
+- **Spread.** The top 7 holds at most 3 stories of one category. If any ルール or 観光 story ranks, at least one is in the top 5.
+- An anime story needs an official or issuer source, or two independent anime outlets.
+- Headline-only feeds (ITmedia, マイナビ, PR TIMES, MANTANWEB) back up a story but never start one, and their pages are never saved. Yahoo!ニュース, NHK and 時事 are never default sources.
+
+### The 【未確認】 list
+
+A ルール story (a visa, tax-free or entry rule) ranks only with an official source. With trade press alone it is listed under 「未確認（公式発表待ち）」 as 【未確認】 with its headline, at most 3 of them, and it has no buttons.
+
+### The Friday message and its buttons
+
+```
+Jplaunch News 今週のニュース（12月11日）
+締め: 12/11 06:00 CST （金 21:00 JST）
+
+1. 【ルール】免税制度の見直しについて
+公式: mlit.go.jp / 報道 1社 / A
+動画 ✓  ショート ✓
+...
+7. 【季節】表参道のイルミネーション点灯
+公式: mlit.go.jp / 報道 0社 / B
+動画 –  ショート –
+
+未確認（公式発表待ち）
+【未確認】JESTA導入へ、訪日客に電子渡航認証
+
+選択の締め切り: 12/11 18:00 CST（12月12日(土) 09:00 JST）。選ばなければ上位5本を動画に、上位3本をショートに。
+[1 動画] [1 ショート]
+...
+[7 動画] [7 ショート]
+```
+
+- **Defaults.** If you press nothing, the long video keeps the top 5 stories and the shorts are the top 3.
+- **[N 動画]** puts story N in or out of the long video. The long video holds 4 to 6 stories.
+- **[N ショート]** makes story N a short or not. There are 3 to 5 shorts.
+- A short is always in the long video: making a dropped story a short also keeps it, and dropping a short also unmarks it. A press that would break a limit is refused with the reason (「ショートは3本より少なくできません。」), and nothing changes. So with the defaults, to drop #2 (a short) you first make another story a short.
+- Each press is answered with what changed and the current lists, such as 「#2を動画から外しました。動画: 1,3,4,5 / ショート: 1,3,4」.
+- At Sat 09:00 JST the desk sends a confirmation with the final list, marked 「あなたの選択」 or 「既定」. A press after the deadline, a press on last week's message, or a weekly button on a daily message is refused and changes nothing.
+
+### Watched pages
+
+Some official offices (観光庁, 出入国在留管理庁, 国税庁, 外務省 visa news) publish news lists with no feed. The desk reads the list page every 6 hours, only where `robots.txt` allows it.
+
+- The first read records the links already listed. They are not news.
+- A link that appears later, under the page's own prefix, becomes an item. Its text is stored as plain text.
+- A removed link changes nothing.
+
+Two problems appear in 「取得できないソース」 and `pnpm news status` after 3 failures in a row:
+
+- `no-links`: the page loaded but listed no link under its prefix, usually because the site changed its layout. Check the page and the source's `linkPrefix`.
+- `robots-blocked`: the site's `robots.txt` now disallows the page, so it is not read.
+
+When `robots.txt` answers with a server error, the page is tried again 6 hours later and no failure is counted.
+
+### Checking it
+
+```sh
+pnpm news status --show jplaunch-news
+pnpm news preview --show jplaunch-news
+```
+
+The preview builds the week's list from stored items the way the Friday run does. It writes nothing, sends nothing and fetches nothing.
+
 ## Keep the server running
 
-The desk runs only while the server runs and the Mac is awake from about 00:00 to 04:05 JST. That is 09:00 to 13:05 CST in Chicago.
+The desk runs only while the server runs and the Mac is awake from about 00:00 to 04:05 JST. That is 09:00 to 13:05 CST in Chicago. The weekly show also needs the Mac awake at Fri 21:00 JST (Fri 06:00 CST), or by Sat 09:00 JST (Fri 18:00 CST) at the latest.
 
 These settings change your system. **The desk never runs them.** Decide whether you want them, and run them yourself.
 
@@ -226,10 +349,10 @@ Use these commands to manage the agent:
 
 These pass through Telegram's servers:
 
-- the top-3 headlines;
+- the top-3 headlines and the weekly list;
 - publisher names;
 - the names of failing sources;
-- your picks.
+- your picks and weekly choices.
 
 Telegram can read them.
 
