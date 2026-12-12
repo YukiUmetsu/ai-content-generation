@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::cluster::{ClusterItem, Story, cluster};
+use super::cluster::{ClusterItem, ClusterOptions, Story, cluster};
 use super::config::NewsConfig;
 use super::feeds::BACKLOG_SECONDS;
 use super::schedule::{jst_date as jst_date_of, pick_deadline};
@@ -501,7 +501,10 @@ pub(crate) fn prepare(
     let stop: BTreeSet<String> = cfg.def.cluster.stop_terms.iter().cloned().collect();
     let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
     ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
-    let mut candidates: Vec<Candidate> = cluster(&ordered, &stop, LOOKBACK_SECONDS)
+    let opts = ClusterOptions {
+        japanese_terms: cfg.def.cluster.japanese_terms,
+    };
+    let mut candidates: Vec<Candidate> = cluster(&ordered, &stop, LOOKBACK_SECONDS, opts)
         .into_iter()
         .map(|story| Candidate::new(story, &items, rules))
         .filter(|c| eligible(c, &prev_shown, window_start, cutoff))
@@ -737,7 +740,7 @@ mod tests {
     /// One story per call, built from items that share a canonical URL.
     fn cand(items: Vec<ClusterItem>) -> Candidate {
         let stop = BTreeSet::new();
-        let stories = cluster(&items, &stop, 72 * H);
+        let stories = cluster(&items, &stop, 72 * H, ClusterOptions::default());
         assert_eq!(stories.len(), 1, "fixture must be one story");
         let by_id: HashMap<String, ClusterItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();

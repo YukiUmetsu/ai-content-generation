@@ -150,6 +150,62 @@ fn has_inner_case(token: &str) -> bool {
     false
 }
 
+/// Per-show clustering switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClusterOptions {
+    /// Also read kanji and katakana runs of a title as distinctive terms.
+    pub japanese_terms: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Script {
+    Kanji,
+    Katakana,
+}
+
+fn script_of(c: char) -> Option<Script> {
+    match c {
+        '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '々' => Some(Script::Kanji),
+        // The middle dot (U+30FB) separates names; it is not part of a term.
+        '\u{30FB}' => None,
+        '\u{30A0}'..='\u{30FF}' => Some(Script::Katakana),
+        _ => None,
+    }
+}
+
+/// Japanese terms of a title: maximal runs of kanji or of katakana (with the
+/// long-vowel mark), 2 to 10 characters, that are not stop terms. The run
+/// breaks where the script changes. These count as "other" terms, never as
+/// version terms.
+pub fn japanese_terms(title: &str, stop: &BTreeSet<String>) -> BTreeSet<String> {
+    japanese_terms_with_lowercase_stop(title, &lowercase_set(stop))
+}
+
+fn japanese_terms_with_lowercase_stop(title: &str, stop: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut run = String::new();
+    let mut run_script = None;
+    let mut flush = |run: &mut String| {
+        let len = run.chars().count();
+        if (2..=10).contains(&len) && !stop.contains(run.as_str()) {
+            out.insert(run.clone());
+        }
+        run.clear();
+    };
+    for c in title.chars() {
+        let script = script_of(c);
+        if script != run_script {
+            flush(&mut run);
+            run_script = script;
+        }
+        if script.is_some() {
+            run.push(c);
+        }
+    }
+    flush(&mut run);
+    out
+}
+
 struct Sets {
     parent: Vec<usize>,
 }
@@ -201,7 +257,12 @@ fn strong_parts(group: &[usize], strong: &mut Sets, items: &[ClusterItem]) -> Ve
 ///
 /// Joins are transitive (union-find), so a story can span more than
 /// `window_secs` from end to end.
-pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64) -> Vec<Story> {
+pub fn cluster(
+    items: &[ClusterItem],
+    stop: &BTreeSet<String>,
+    window_secs: i64,
+    opts: ClusterOptions,
+) -> Vec<Story> {
     let mut sets = Sets {
         parent: (0..items.len()).collect(),
     };
@@ -238,7 +299,13 @@ pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64)
     let stop = lowercase_set(stop);
     let item_terms: Vec<BTreeSet<String>> = items
         .iter()
-        .map(|item| terms_with_lowercase_stop(&item.title, &stop))
+        .map(|item| {
+            let mut found = terms_with_lowercase_stop(&item.title, &stop);
+            if opts.japanese_terms {
+                found.extend(japanese_terms_with_lowercase_stop(&item.title, &stop));
+            }
+            found
+        })
         .collect();
     let mut buckets: BTreeMap<&str, Vec<(i64, usize)>> = BTreeMap::new();
     for (i, found) in item_terms.iter().enumerate() {
@@ -357,6 +424,81 @@ mod tests {
             .collect()
     }
 
+    fn set<const N: usize>(words: [&str; N]) -> BTreeSet<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    const JP_ON: ClusterOptions = ClusterOptions {
+        japanese_terms: true,
+    };
+
+    #[test]
+    fn japanese_terms_are_kanji_and_katakana_runs() {
+        let empty = BTreeSet::new();
+        assert_eq!(
+            japanese_terms("京都市、宿泊税を最大1万円に引き上げへ", &empty),
+            set(["京都市", "宿泊税", "最大", "万円"])
+        );
+        assert_eq!(
+            japanese_terms("東京ディズニーシー新エリア開業", &set(["東京", "開業"])),
+            set(["ディズニーシー", "エリア"])
+        );
+    }
+
+    #[test]
+    fn japanese_terms_keep_two_to_ten_characters() {
+        let empty = BTreeSet::new();
+        assert!(japanese_terms("車と猫", &empty).is_empty());
+        assert_eq!(japanese_terms("アイウエオカキクケコサ", &empty), set([]));
+        assert_eq!(
+            japanese_terms("コンピューター・サイエンス", &empty),
+            set(["コンピューター", "サイエンス"])
+        );
+    }
+
+    #[test]
+    fn two_shared_japanese_terms_join_a_story() {
+        let items = vec![
+            item("a", "https://a.example/1", "京都市が宿泊税を引き上げ", 100),
+            item(
+                "b",
+                "https://b.example/2",
+                "宿泊税、京都市で最大1万円に",
+                200,
+            ),
+        ];
+        assert_eq!(cluster(&items, &stop(&[]), WINDOW, JP_ON).len(), 1);
+        assert_eq!(
+            cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default()).len(),
+            2
+        );
+        let s = cluster(&items, &stop(&[]), WINDOW, JP_ON);
+        assert_eq!(s[0].strong_parts.len(), 2, "names alone are not strong");
+    }
+
+    #[test]
+    fn one_shared_japanese_term_does_not_join() {
+        let items = vec![
+            item("a", "https://a.example/1", "北陸新幹線の新駅", 100),
+            item("b", "https://b.example/2", "北陸新幹線が延伸", 200),
+        ];
+        assert_eq!(cluster(&items, &stop(&[]), WINDOW, JP_ON).len(), 2);
+    }
+
+    #[test]
+    fn japanese_stop_terms_do_not_join() {
+        let items = vec![
+            item("a", "https://a.example/1", "京都市が宿泊税を引き上げ", 100),
+            item(
+                "b",
+                "https://b.example/2",
+                "宿泊税、京都市で最大1万円に",
+                200,
+            ),
+        ];
+        assert_eq!(cluster(&items, &stop(&["京都市"]), WINDOW, JP_ON).len(), 2);
+    }
+
     fn terms(title: &str) -> Vec<String> {
         distinctive_terms(title, &real_stop()).into_iter().collect()
     }
@@ -367,7 +509,7 @@ mod tests {
             item("a", "https://openai.com/index/x", "Intro", 100),
             item("b", "https://openai.com/index/x", "Intro again", 200),
         ];
-        let stories = cluster(&items, &stop(&[]), WINDOW);
+        let stories = cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default());
         assert_eq!(ids(&stories), vec![vec!["a", "b"]]);
     }
 
@@ -380,7 +522,7 @@ mod tests {
             press,
             item("z", "https://other.example/unrelated", "Weather", 100),
         ];
-        let stories = cluster(&items, &stop(&[]), WINDOW);
+        let stories = cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default());
         assert_eq!(stories.len(), 2);
         assert!(stories.iter().any(|s| s.items == vec!["o", "p"]));
     }
@@ -391,7 +533,7 @@ mod tests {
             item("jp", "https://jp.example/a", "OpenAI、GPT-5.5を発表", 1000),
             item("en", "https://openai.com/b", "Introducing GPT-5.5", 2000),
         ];
-        let stories = cluster(&items, &real_stop(), WINDOW);
+        let stories = cluster(&items, &real_stop(), WINDOW, ClusterOptions::default());
         assert_eq!(stories.len(), 1);
         assert!(stories[0].terms.contains("gpt-5.5"));
     }
@@ -402,9 +544,21 @@ mod tests {
             item("a", "https://x.example/a", "OpenAI hires CFO", 100),
             item("b", "https://y.example/b", "OpenAI ships GPT-5.5", 200),
         ];
-        assert_eq!(cluster(&items, &stop(&["openai"]), WINDOW).len(), 2);
+        assert_eq!(
+            cluster(
+                &items,
+                &stop(&["openai"]),
+                WINDOW,
+                ClusterOptions::default()
+            )
+            .len(),
+            2
+        );
         // The shipped data must hold the same line.
-        assert_eq!(cluster(&items, &real_stop(), WINDOW).len(), 2);
+        assert_eq!(
+            cluster(&items, &real_stop(), WINDOW, ClusterOptions::default()).len(),
+            2
+        );
     }
 
     #[test]
@@ -412,8 +566,20 @@ mod tests {
         let a = item("a", "https://x.example/a", "GPT-5.5 lands", 0);
         let b = item("b", "https://y.example/b", "GPT-5.5 review", WINDOW + 1);
         let c = item("c", "https://z.example/c", "GPT-5.5 review", WINDOW);
-        assert_eq!(cluster(&[a.clone(), b], &stop(&[]), WINDOW).len(), 2);
-        assert_eq!(cluster(&[a, c], &stop(&[]), WINDOW).len(), 1);
+        assert_eq!(
+            cluster(
+                &[a.clone(), b],
+                &stop(&[]),
+                WINDOW,
+                ClusterOptions::default()
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            cluster(&[a, c], &stop(&[]), WINDOW, ClusterOptions::default()).len(),
+            1
+        );
     }
 
     #[test]
@@ -425,13 +591,20 @@ mod tests {
             item("d", "https://w.example/d", "DeepSeek V4 tested", 400),
             item("e", "https://v.example/e", "nothing here", 500),
         ];
-        let expected = cluster(&items, &stop(&[]), WINDOW);
+        let expected = cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default());
         for rotate in 0..items.len() {
             items.rotate_left(1);
-            assert_eq!(cluster(&items, &stop(&[]), WINDOW), expected, "{rotate}");
+            assert_eq!(
+                cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default()),
+                expected,
+                "{rotate}"
+            );
         }
         items.reverse();
-        assert_eq!(cluster(&items, &stop(&[]), WINDOW), expected);
+        assert_eq!(
+            cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default()),
+            expected
+        );
     }
 
     #[test]
@@ -441,11 +614,21 @@ mod tests {
         let mut q = item("q", "https://openai.com/a", "x", 100);
         q.is_primary = true;
         let plain = item("n", "https://news.example/a", "x", 50);
-        let none = cluster(std::slice::from_ref(&plain), &stop(&[]), WINDOW);
+        let none = cluster(
+            std::slice::from_ref(&plain),
+            &stop(&[]),
+            WINDOW,
+            ClusterOptions::default(),
+        );
         assert_eq!(none[0].primary_item, None);
         let mut linked = plain;
         linked.links = vec![p.canonical_url.clone()];
-        let s = cluster(&[linked, p, q], &stop(&[]), WINDOW);
+        let s = cluster(
+            &[linked, p, q],
+            &stop(&[]),
+            WINDOW,
+            ClusterOptions::default(),
+        );
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].primary_item.as_deref(), Some("q"));
     }
@@ -453,9 +636,19 @@ mod tests {
     #[test]
     fn key_is_stable_when_a_later_item_joins() {
         let first = item("a", "https://m.example/m", "GPT-5.5 lands", 100);
-        let before = cluster(std::slice::from_ref(&first), &stop(&[]), WINDOW);
+        let before = cluster(
+            std::slice::from_ref(&first),
+            &stop(&[]),
+            WINDOW,
+            ClusterOptions::default(),
+        );
         let later = item("b", "https://a.example/a", "GPT-5.5 again", 200);
-        let after = cluster(&[first, later], &stop(&[]), WINDOW);
+        let after = cluster(
+            &[first, later],
+            &stop(&[]),
+            WINDOW,
+            ClusterOptions::default(),
+        );
         assert_eq!(after.len(), 1);
         assert_eq!(before[0].key, after[0].key);
         assert_eq!(before[0].key.len(), 16);
@@ -463,18 +656,18 @@ mod tests {
 
     #[test]
     fn output_is_sorted_and_edge_inputs_are_safe() {
-        assert!(cluster(&[], &stop(&[]), WINDOW).is_empty());
+        assert!(cluster(&[], &stop(&[]), WINDOW, ClusterOptions::default()).is_empty());
         let items = vec![
             item("b", "https://x.example/1", "same", 100),
             item("a", "https://x.example/1", "same", 100),
         ];
-        let s = cluster(&items, &stop(&[]), WINDOW);
+        let s = cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default());
         assert_eq!(ids(&s), vec![vec!["a", "b"]]);
         let many = vec![
             item("1", "https://x.example/1", "plain words", 1),
             item("2", "https://x.example/2", "more words", 2),
         ];
-        let s = cluster(&many, &stop(&[]), WINDOW);
+        let s = cluster(&many, &stop(&[]), WINDOW, ClusterOptions::default());
         assert_eq!(s.len(), 2);
         assert!(s[0].key < s[1].key);
         assert!(s[0].terms.is_empty());
@@ -523,7 +716,11 @@ mod tests {
                 item("a", &format!("https://x.example/{n}a"), a, 100),
                 item("b", &format!("https://y.example/{n}b"), b, 200),
             ];
-            assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 2, "{a} / {b}");
+            assert_eq!(
+                cluster(&items, &raw_stop(), WINDOW, ClusterOptions::default()).len(),
+                2,
+                "{a} / {b}"
+            );
         }
     }
 
@@ -539,7 +736,11 @@ mod tests {
                 item("a", &format!("https://x.example/{n}a"), a, 100),
                 item("b", &format!("https://y.example/{n}b"), b, 200),
             ];
-            assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 1, "{a} / {b}");
+            assert_eq!(
+                cluster(&items, &raw_stop(), WINDOW, ClusterOptions::default()).len(),
+                1,
+                "{a} / {b}"
+            );
         }
     }
 
@@ -555,9 +756,15 @@ mod tests {
             ),
         ];
         // The shipped stop list drops the name ...
-        assert_eq!(cluster(&items, &raw_stop(), WINDOW).len(), 2);
+        assert_eq!(
+            cluster(&items, &raw_stop(), WINDOW, ClusterOptions::default()).len(),
+            2
+        );
         // ... and one shared name is not enough on its own.
-        assert_eq!(cluster(&items, &stop(&[]), WINDOW).len(), 2);
+        assert_eq!(
+            cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default()).len(),
+            2
+        );
     }
 
     #[test]
@@ -603,12 +810,18 @@ mod tests {
                 200,
             ),
         ];
-        assert_eq!(cluster(&names, &stop(&[]), WINDOW).len(), 1);
+        assert_eq!(
+            cluster(&names, &stop(&[]), WINDOW, ClusterOptions::default()).len(),
+            1
+        );
         let version = vec![
             item("a", "https://x.example/a", "GPT-5.5 lands", 100),
             item("b", "https://y.example/b", "We tried GPT-5.5", 200),
         ];
-        assert_eq!(cluster(&version, &stop(&[]), WINDOW).len(), 1);
+        assert_eq!(
+            cluster(&version, &stop(&[]), WINDOW, ClusterOptions::default()).len(),
+            1
+        );
     }
 
     #[test]
@@ -630,7 +843,7 @@ mod tests {
             item("d", "https://y.example/d", "GPT-5.5 lands", 400),
             item("e", "https://w.example/e", "GPT-5.5を試す", 500),
         ];
-        let stories = cluster(&items, &stop(&[]), WINDOW);
+        let stories = cluster(&items, &stop(&[]), WINDOW, ClusterOptions::default());
         assert_eq!(ids(&stories).len(), 2);
         let names = stories.iter().find(|s| s.items.len() == 3).unwrap();
         assert_eq!(
@@ -655,6 +868,9 @@ mod tests {
             item("a", "https://x.example/a", "OpenAI hires CFO", 100),
             item("b", "https://y.example/b", "OpenAI ships a thing", 200),
         ];
-        assert_eq!(cluster(&items, &mixed, WINDOW).len(), 2);
+        assert_eq!(
+            cluster(&items, &mixed, WINDOW, ClusterOptions::default()).len(),
+            2
+        );
     }
 }
