@@ -15,6 +15,9 @@ pub const AI_SHOW: &str = "jp-ai-news";
 pub const JPLAUNCH_SHOW: &str = "jplaunch-news";
 
 const SCHEMA: &str = "news-show/v1";
+/// The smallest `topN` the config accepts for a weekly show. The default
+/// keep count must fit in a list that short.
+pub const WEEKLY_TOP_N_MIN: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -337,6 +340,25 @@ fn validate(def: &ShowDef) -> Result<(), ShowError> {
             "selection needs min <= default <= max".into(),
         ));
     }
+    // A short is always in the long video, so the shorts never outnumber
+    // the keeps, and the default keeps fit in the shortest weekly list.
+    if let Some(s) = &def.selection {
+        if s.shorts_default > s.keep_default {
+            return Err(ShowError::Invalid(
+                "selection.shortsDefault must not exceed keepDefault".into(),
+            ));
+        }
+        if s.shorts_max > s.keep_max {
+            return Err(ShowError::Invalid(
+                "selection.shortsMax must not exceed keepMax".into(),
+            ));
+        }
+        if s.keep_default > WEEKLY_TOP_N_MIN {
+            return Err(ShowError::Invalid(format!(
+                "selection.keepDefault must not exceed {WEEKLY_TOP_N_MIN}, the smallest weekly topN"
+            )));
+        }
+    }
     if def.cadence == CadenceSpec::Daily && def.defaults.cutoff_weekday.is_some() {
         return Err(ShowError::Invalid(
             "a daily show has no cutoffWeekday".into(),
@@ -573,6 +595,49 @@ mod tests {
             parse(&value.to_string()),
             Err(ShowError::Invalid(_))
         ));
+    }
+
+    fn with_selection(field: &str, value: u8, also: Option<(&str, u8)>) -> String {
+        let mut value_json: serde_json::Value = serde_json::from_str(&jp_json()).unwrap();
+        value_json["selection"][field] = value.into();
+        if let Some((other, v)) = also {
+            value_json["selection"][other] = v.into();
+        }
+        value_json.to_string()
+    }
+
+    #[test]
+    fn rejects_more_default_shorts_than_default_keeps() {
+        // keepDefault 4 (its minimum) and shortsDefault 5 (its maximum):
+        // each within its own range, but a short is always kept.
+        let json = with_selection("keepDefault", 4, Some(("shortsDefault", 5)));
+        assert!(
+            matches!(parse(&json), Err(ShowError::Invalid(ref e)) if e.contains("shortsDefault")),
+            "{:?}",
+            parse(&json)
+        );
+    }
+
+    #[test]
+    fn rejects_more_shorts_than_keeps_at_most() {
+        let json = with_selection("shortsMax", 7, None);
+        assert!(
+            matches!(parse(&json), Err(ShowError::Invalid(ref e)) if e.contains("shortsMax")),
+            "{:?}",
+            parse(&json)
+        );
+    }
+
+    #[test]
+    fn rejects_a_keep_default_above_the_smallest_weekly_list() {
+        // keepMax is 6, so 6 is in range, but a weekly topN may be 5.
+        let json = with_selection("keepDefault", 6, None);
+        assert!(
+            matches!(parse(&json), Err(ShowError::Invalid(ref e)) if e.contains("keepDefault")),
+            "{:?}",
+            parse(&json)
+        );
+        assert!(parse(&with_selection("keepDefault", 5, None)).is_ok());
     }
 
     fn jp_sources() -> &'static [SourceSpec] {

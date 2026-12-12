@@ -9,7 +9,7 @@ use chrono::{NaiveTime, Weekday};
 use chrono_tz::Tz;
 use serde::Deserialize;
 
-use super::shows::{self, AI_SHOW, CadenceSpec, ShowDef};
+use super::shows::{self, AI_SHOW, CadenceSpec, ShowDef, WEEKLY_TOP_N_MIN};
 use super::sources::SourceOverrides;
 
 #[derive(Debug, thiserror::Error)]
@@ -357,8 +357,10 @@ fn check_show(show: &NewsConfig) -> Result<(), ConfigError> {
             }
         }
         Cadence::Weekly(_) => {
-            if !(5..=9).contains(&show.top_n) {
-                return Err(ConfigError::Invalid(format!("{id}: topN must be 5 to 9")));
+            if !(WEEKLY_TOP_N_MIN..=9).contains(&show.top_n) {
+                return Err(ConfigError::Invalid(format!(
+                    "{id}: topN must be {WEEKLY_TOP_N_MIN} to 9"
+                )));
             }
         }
     }
