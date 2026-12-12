@@ -1,10 +1,11 @@
 //! The news desk worker. A tick each minute polls due feeds, captures pages,
-//! runs each enabled show's JST cutoff (daily or weekly), applies the pick
-//! deadline and sends queued Telegram messages. A second loop long-polls Telegram for pairing and
-//! picks.
+//! runs each enabled show's JST cutoff (daily or weekly), applies each show's
+//! pick or selection deadline and sends queued Telegram messages. A second
+//! loop long-polls Telegram for pairing, picks and weekly presses while any
+//! show is on.
 //!
 //! Off means off: both loops read the config first and make no request while
-//! it is missing or says `enabled: false`. Logs name a step and an error kind
+//! it is missing or every show is off. Logs name a step and an error kind
 //! only, never retrieved text, a URL or the bot token.
 
 use std::collections::{BTreeMap, HashMap};
@@ -255,6 +256,7 @@ pub struct TickReport {
     /// status JSON yet, which keeps #163's fields.
     #[serde(skip)]
     pub cutoffs: BTreeMap<String, &'static str>,
+    /// Runs closed by their deadline this tick: daily picks and weekly closes.
     pub deadline_picks: usize,
     pub sent: usize,
     /// Why queued messages were not sent: `unpaired`, `no-token`,
@@ -348,10 +350,13 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
             report.failed("cutoff", &err);
         }
     }
-    // The weekly deadline arrives with the weekly message.
-    for cfg in shows.iter().filter(|cfg| cfg.cadence == Cadence::Daily) {
-        match factory().and_then(|mut conn| telegram::apply_deadline(&mut conn, cfg, now)) {
-            Ok(picked) => report.deadline_picks += usize::from(picked.is_some()),
+    for cfg in &shows {
+        let closed = factory().and_then(|mut conn| match cfg.cadence {
+            Cadence::Daily => telegram::apply_deadline(&mut conn, cfg, now),
+            Cadence::Weekly(_) => telegram::apply_week_deadline(&mut conn, cfg, now),
+        });
+        match closed {
+            Ok(run) => report.deadline_picks += usize::from(run.is_some()),
             Err(err) => report.failed("deadline", &err),
         }
     }
@@ -408,8 +413,8 @@ async fn poll_feeds(
 }
 
 /// Runs or records a show's cutoff when it is due, and makes sure its
-/// message is queued: a crash between the run and the queue heals on the
-/// next tick. A weekly ranked run queues nothing yet.
+/// message is queued (`top3`, `week` or `problem`): a crash between the run
+/// and the queue heals on the next tick.
 async fn cutoff_step(
     runtime: &NewsRuntime,
     factory: &impl Fn() -> Result<Connection, NewsError>,
@@ -489,6 +494,7 @@ async fn cutoff_step(
     };
     let kind = match (run_state.as_str(), cfg.cadence) {
         ("ranked", Cadence::Daily) => "top3",
+        ("ranked", Cadence::Weekly(_)) => "week",
         ("missed", _) => "problem",
         _ => return Ok(()),
     };
@@ -501,10 +507,15 @@ async fn cutoff_step(
     if queued {
         return Ok(());
     }
-    if kind == "top3" {
-        telegram::queue_top3(&conn, &run_id, cfg)
-    } else {
-        telegram::queue_problem(&conn, &run_id, &telegram::missed_run_text(run_date, cfg))
+    match kind {
+        "top3" => telegram::queue_top3(&conn, &run_id, cfg),
+        "week" => telegram::queue_week(&conn, &run_id, cfg),
+        _ => telegram::queue_problem(
+            &conn,
+            &run_id,
+            cfg,
+            &telegram::missed_run_text(run_date, cfg),
+        ),
     }
 }
 
@@ -619,11 +630,8 @@ async fn poll_step(
     clock: &impl Fn() -> i64,
 ) -> Result<PollStep, NewsError> {
     let desk = state.news().config()?;
-    let cfg = desk
-        .show(AI_SHOW)
-        .cloned()
-        .expect("the AI show is built in");
-    if !cfg.enabled {
+    // One bot and one chat serve every show: poll while any show is on.
+    if desk.enabled().next().is_none() {
         return Ok(PollStep::Disabled);
     }
     let token = state
@@ -638,7 +646,7 @@ async fn poll_step(
     }
     let token = token.unwrap_or_default();
     let factory = || open(state);
-    let applied = telegram::poll_updates(deps, &token, &factory, &cfg, timeout_secs, clock)
+    let applied = telegram::poll_updates(deps, &token, &factory, &desk, timeout_secs, clock)
         .await
         .inspect_err(|err| note_refused_token(state, err))?;
     state.news().token_accepted();
@@ -1020,7 +1028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn weekly_show_ranks_at_its_cutoff_and_queues_nothing_yet() {
+    async fn weekly_show_ranks_at_its_cutoff_and_queues_the_week_once() {
         let dir = tempfile::tempdir().unwrap();
         let (path, deps) = due_desk(dir.path(), &[]);
         let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
@@ -1057,9 +1065,26 @@ mod tests {
                 jst_on("2026-12-11", 21, 0)
             )
         );
-        assert!(messages(&path).is_empty(), "the weekly message is Task 9's");
+        let queued = messages(&path);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].0, "week");
+        assert!(
+            queued[0]
+                .1
+                .contains("<b>Jplaunch News</b> 今週のニュース（12月11日）"),
+            "{}",
+            queued[0].1
+        );
+        // A crash between the run and the queue heals on the next tick.
+        factory()
+            .unwrap()
+            .execute_batch("DELETE FROM news_telegram_messages")
+            .unwrap();
+        assert!(step(jst_on("2026-12-11", 21, 6)).await.cutoffs.is_empty());
+        assert_eq!(messages(&path).len(), 1);
         // The days after the cutoff belong to the same run: nothing repeats.
         assert!(step(jst_on("2026-12-14", 9, 0)).await.cutoffs.is_empty());
+        assert_eq!(messages(&path).len(), 1);
     }
 
     #[tokio::test]
@@ -1453,6 +1478,27 @@ mod tests {
             let _ = poll_telegram_once(&state, &deps, 0, &|| 2_000).await;
             assert_eq!(outcome(&state), Some((2_000, expected)));
         }
+    }
+
+    #[tokio::test]
+    async fn a_desk_with_only_the_weekly_show_on_polls_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, credentials) = counting(Some(GOOD_TOKEN));
+        let state = enabled_state(dir.path(), credentials);
+        let config = serde_json::json!({
+            "schema": "news-desk-config/v2", "creatorTimeZone": "America/Chicago",
+            "shows": {
+                "jp-ai-news": {"enabled": false},
+                "jplaunch-news": {"enabled": true},
+            },
+        });
+        std::fs::write(dir.path().join("news-desk/config.json"), config.to_string()).unwrap();
+        let base = bot_stub(200, r#"{"ok":true,"result":[]}"#).await;
+        let deps = NewsDeps::for_testing(base.clone(), base).unwrap();
+        let step = poll_telegram_once(&state, &deps, 0, &|| 1_000)
+            .await
+            .unwrap();
+        assert_eq!(step, PollStep::Polled(0));
     }
 
     #[test]

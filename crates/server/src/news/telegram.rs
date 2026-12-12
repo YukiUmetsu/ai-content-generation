@@ -1,5 +1,7 @@
 //! The Telegram desk: pairing one private chat, the daily top-3 message with
-//! pick buttons, the creator's pick and the pick deadline.
+//! pick buttons, the creator's pick and the pick deadline, and the weekly
+//! list with keep and short buttons, closed at its own deadline. Every
+//! message names its show, and each press goes to the show of its run.
 //!
 //! The bot token lives only in the request URL. It never reaches an error
 //! value, a log line or the database. Incoming text is untrusted: only a
@@ -16,13 +18,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::config::{Cadence, NewsConfig};
-use super::rank::{RankedDoc, RunId};
-use super::schedule::{creator_local, creator_time, cutoff_at, ran_late};
+use super::config::{Cadence, DeskConfig, NewsConfig};
+use super::rank::{RankedDoc, RunId, SourceProblem};
+use super::schedule::{creator_local, creator_time, cutoff_at, pick_deadline, ran_late};
+use super::week::{self, Selection, Toggle, WeekDoc};
 use super::{NewsDeps, NewsError};
 
-/// Schema of `news_telegram_messages.body`.
-pub const MESSAGE_SCHEMA: &str = "news-telegram-message/1";
+pub use super::week::SelectionField;
+
+/// Schema of `news_telegram_messages.body` as written: `{schema, text, rows}`.
+pub const MESSAGE_SCHEMA: &str = "news-telegram-message/2";
+/// The first body, `{schema, text, buttons}` with one row. Still read and sent.
+const MESSAGE_SCHEMA_V1: &str = "news-telegram-message/1";
 const CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 8;
 /// How long a pairing code works.
@@ -33,6 +40,9 @@ pub const PAIRING_SECONDS: i64 = 600;
 const RETRY_DELAYS_SECONDS: [i64; 2] = [60, 300];
 /// UTF-16 units kept of a headline, title or name, after escaping.
 const TEXT_CAP: usize = 120;
+/// UTF-16 units kept of a category label or publisher in the weekly list,
+/// so nine stories, the watch list and the problems fit one message.
+const SHORT_CAP: usize = 40;
 /// UTF-16 units kept of a problem notice, after escaping.
 pub const PROBLEM_CAP: usize = 1_000;
 /// Failing sources named in the top-N message; the rest are counted.
@@ -54,24 +64,57 @@ const POLL_GRACE_SECONDS: u64 = 10;
 /// After a week with no updates Telegram picks the next `update_id` at
 /// random, possibly below our offset. An offset this old is not sent.
 const STALE_OFFSET_SECONDS: i64 = 6 * 86_400;
-const NOT_FOUND: &str = "この候補は見つかりません。";
+pub(crate) const NOT_FOUND: &str = "この候補は見つかりません。";
 const WEEKDAYS: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
 
-/// A message as it is queued and sent: Telegram HTML plus one row of buttons.
+/// A message as it is queued and sent: Telegram HTML plus rows of buttons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingMessage {
     pub text: String,
-    /// `(label, callback_data)`.
-    pub buttons: Vec<(String, String)>,
+    /// Rows of `(label, callback_data)`. Never an empty row.
+    pub rows: Vec<Vec<(String, String)>>,
 }
 
-/// `news_telegram_messages.body`.
+/// `news_telegram_messages.body` as written now.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredBody {
     schema: String,
     text: String,
+    rows: Vec<Vec<(String, String)>>,
+}
+
+/// A body written before rows: one row of buttons.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBodyV1 {
+    schema: String,
+    text: String,
     buttons: Vec<(String, String)>,
+}
+
+/// A stored body of either schema, or `None` when it is not readable.
+fn read_body(body: &str) -> Option<OutgoingMessage> {
+    if let Ok(stored) = serde_json::from_str::<StoredBody>(body) {
+        return (stored.schema == MESSAGE_SCHEMA).then_some(OutgoingMessage {
+            text: stored.text,
+            rows: stored.rows,
+        });
+    }
+    let stored = serde_json::from_str::<StoredBodyV1>(body).ok()?;
+    (stored.schema == MESSAGE_SCHEMA_V1).then(|| OutgoingMessage {
+        text: stored.text,
+        rows: one_row(stored.buttons),
+    })
+}
+
+/// `buttons` as the only row, or no rows when there are none.
+fn one_row(buttons: Vec<(String, String)>) -> Vec<Vec<(String, String)>> {
+    if buttons.is_empty() {
+        Vec::new()
+    } else {
+        vec![buttons]
+    }
 }
 
 /// The parts of a Bot API update that are read. Everything else is dropped
@@ -132,7 +175,17 @@ pub enum UpdateEffect {
         changed: bool,
         answer: CallbackAnswer,
     },
-    /// An unknown run or position, or a press after the deadline.
+    /// A weekly keep or short press before the deadline.
+    Selected {
+        run_id: RunId,
+        position: u8,
+        field: SelectionField,
+        /// False when a limit refused it: nothing changed.
+        changed: bool,
+        answer: CallbackAnswer,
+    },
+    /// An unknown run or position, a press for another kind of run, or a
+    /// press after the deadline.
     Refused {
         answer: CallbackAnswer,
     },
@@ -141,7 +194,9 @@ pub enum UpdateEffect {
 impl UpdateEffect {
     pub fn answer(&self) -> Option<&CallbackAnswer> {
         match self {
-            Self::Picked { answer, .. } | Self::Refused { answer } => Some(answer),
+            Self::Picked { answer, .. }
+            | Self::Selected { answer, .. }
+            | Self::Refused { answer } => Some(answer),
             _ => None,
         }
     }
@@ -237,17 +292,43 @@ fn pairing_matches(desk: &Desk, code: &str, now: i64) -> bool {
 
 // ---- reading updates ----
 
-/// `p:{run_id}:{position}` with a run id of `nr_` and 24 lowercase hex and a
-/// position from 1 to 5. Anything else is not a pick.
+/// A run id: `nr_` and 24 lowercase hex.
+fn is_run_id(run_id: &str) -> bool {
+    run_id.strip_prefix("nr_").is_some_and(|hex| {
+        hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// `p:{run_id}:{position}` with a position from 1 to 5. Anything else is
+/// not a pick.
 fn parse_pick(data: &str) -> Option<(&str, u8)> {
     let (run_id, position) = data.strip_prefix("p:")?.split_once(':')?;
-    let hex = run_id.strip_prefix("nr_")?;
-    let hex_ok = hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let position = match position.as_bytes() {
         [digit @ b'1'..=b'5'] => digit - b'0',
         _ => return None,
     };
-    hex_ok.then_some((run_id, position))
+    is_run_id(run_id).then_some((run_id, position))
+}
+
+/// `w:{run_id}:{position}:{k|s}` with a position from 1 to 9: `k` keeps or
+/// drops the story, `s` makes it a short or not. Anything else is not a
+/// weekly press.
+fn parse_week(data: &str) -> Option<(&str, u8, SelectionField)> {
+    let mut parts = data.strip_prefix("w:")?.split(':');
+    let (run_id, position, field) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !is_run_id(run_id) {
+        return None;
+    }
+    let position = match position.as_bytes() {
+        [digit @ b'1'..=b'9'] => digit - b'0',
+        _ => return None,
+    };
+    let field = match field {
+        "k" => SelectionField::Keep,
+        "s" => SelectionField::Short,
+        _ => return None,
+    };
+    Some((run_id, position, field))
 }
 
 /// An update from a `getUpdates` result. An update with an `update_id` but a
@@ -329,10 +410,36 @@ fn text(raw: &str) -> String {
     escape_capped(&one_line(raw), TEXT_CAP)
 }
 
+fn jp_weekday(date: NaiveDate) -> &'static str {
+    WEEKDAYS[date.weekday().num_days_from_monday() as usize]
+}
+
 /// `12/11(金)`.
 fn jp_date(date: NaiveDate) -> String {
-    let weekday = WEEKDAYS[date.weekday().num_days_from_monday() as usize];
-    format!("{}/{}({weekday})", date.month(), date.day())
+    format!("{}/{}({})", date.month(), date.day(), jp_weekday(date))
+}
+
+/// `12月11日`.
+fn jp_month_day(date: NaiveDate) -> String {
+    format!("{}月{}日", date.month(), date.day())
+}
+
+fn jst_date_of(ts: i64) -> NaiveDate {
+    DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&Tokyo)
+        .date_naive()
+}
+
+/// `12月12日(土) 09:00 JST`.
+fn jst_long(ts: i64) -> String {
+    let date = jst_date_of(ts);
+    format!(
+        "{}({}) {} JST",
+        jp_month_day(date),
+        jp_weekday(date),
+        jst_hhmm(ts)
+    )
 }
 
 fn jst_hhmm(ts: i64) -> String {
@@ -428,21 +535,7 @@ pub fn compose_top3(
     }
     // Every part is capped, so the message stays below Telegram's 4,096
     // units however many sources fail: about 3,000 at worst with top_n 5.
-    if !doc.problems.is_empty() {
-        let names: Vec<String> = doc
-            .problems
-            .iter()
-            .take(PROBLEMS_SHOWN)
-            .map(|p| text(&p.name))
-            .collect();
-        let rest = doc.problems.len().saturating_sub(PROBLEMS_SHOWN);
-        let more = if rest > 0 {
-            format!(" ほか{rest}件")
-        } else {
-            String::new()
-        };
-        lines.push(format!("取得できないソース: {}{more}", names.join(", ")));
-    }
+    lines.extend(problems_line(&doc.problems));
     let buttons = stories
         .iter()
         .map(|s| {
@@ -454,7 +547,211 @@ pub fn compose_top3(
         .collect();
     OutgoingMessage {
         text: lines.join("\n"),
-        buttons,
+        rows: one_row(buttons),
+    }
+}
+
+/// The failing sources: the first `PROBLEMS_SHOWN` by name, the rest counted.
+fn problems_line(problems: &[SourceProblem]) -> Option<String> {
+    if problems.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = problems
+        .iter()
+        .take(PROBLEMS_SHOWN)
+        .map(|p| text(&p.name))
+        .collect();
+    let rest = problems.len().saturating_sub(PROBLEMS_SHOWN);
+    let more = if rest > 0 {
+        format!(" ほか{rest}件")
+    } else {
+        String::new()
+    };
+    Some(format!("取得できないソース: {}{more}", names.join(", ")))
+}
+
+/// The weekly stories the creator sees and can mark: the first `top_n`.
+fn week_shown(doc: &WeekDoc) -> usize {
+    doc.stories.len().min(usize::from(doc.top_n))
+}
+
+fn mark(on: bool) -> &'static str {
+    if on { "✓" } else { "–" }
+}
+
+/// The weekly list: the shown stories with their category, sources and
+/// marks, the 【未確認】 watch list, failing sources and the deadline, with a
+/// keep and a short button per story. `deadline` is the run's own; `sel` are
+/// its selections. Every part is capped: nine stories at their worst, three
+/// watch stories and five named problems stay under 4,096 units.
+pub fn compose_week(
+    run_id: &RunId,
+    doc: &WeekDoc,
+    cfg: &NewsConfig,
+    deadline: i64,
+    sel: &[Selection],
+) -> OutgoingMessage {
+    let tz = cfg.creator_time_zone;
+    let run_date = NaiveDate::parse_from_str(&doc.run_date, "%Y-%m-%d").unwrap_or_default();
+    let stories = &doc.stories[..week_shown(doc)];
+    let mut lines = vec![
+        format!(
+            "<b>{}</b> 今週のニュース（{}）",
+            text(&cfg.show_name),
+            jp_month_day(run_date)
+        ),
+        format!(
+            "締め: {} （{} {} JST）",
+            creator_local(doc.cutoff_at, tz),
+            jp_weekday(jst_date_of(doc.cutoff_at)),
+            jst_hhmm(doc.cutoff_at)
+        ),
+    ];
+    for story in stories {
+        let primary = story.primary.as_ref().map_or_else(
+            || "なし".to_string(),
+            |p| escape_capped(&one_line(&p.publisher), SHORT_CAP),
+        );
+        let tier = story.tier.map_or("–", |t| t.as_str());
+        let marks = sel.iter().find(|s| s.position == story.position);
+        lines.extend([
+            String::new(),
+            format!(
+                "<b>{}.</b> 【{}】{}",
+                story.position,
+                escape_capped(&one_line(&story.category_label), SHORT_CAP),
+                text(&story.headline)
+            ),
+            format!("公式: {primary} / 報道 {}社 / {tier}", story.publishers),
+            format!(
+                "動画 {}  ショート {}",
+                mark(marks.is_some_and(|s| s.kept)),
+                mark(marks.is_some_and(|s| s.short))
+            ),
+        ]);
+    }
+    if !doc.watch.is_empty() {
+        lines.push(String::new());
+        lines.push("未確認（公式発表待ち）".to_string());
+        for story in &doc.watch {
+            lines.push(format!("【未確認】{}", text(&story.headline)));
+        }
+    }
+    if let Some(line) = problems_line(&doc.problems) {
+        lines.push(String::new());
+        lines.push(line);
+    }
+    if !stories.is_empty() {
+        let defaults = cfg.def.selection.as_ref().map_or_else(String::new, |s| {
+            format!(
+                "選ばなければ上位{}本を動画に、上位{}本をショートに。",
+                s.keep_default, s.shorts_default
+            )
+        });
+        lines.push(String::new());
+        lines.push(format!(
+            "選択の締め切り: {}（{}）。{defaults}",
+            creator_local(deadline, tz),
+            jst_long(deadline)
+        ));
+    }
+    let rows = stories
+        .iter()
+        .map(|s| {
+            vec![
+                (
+                    format!("{} 動画", s.position),
+                    format!("w:{}:{}:k", run_id.0, s.position),
+                ),
+                (
+                    format!("{} ショート", s.position),
+                    format!("w:{}:{}:s", run_id.0, s.position),
+                ),
+            ]
+        })
+        .collect();
+    OutgoingMessage {
+        text: lines.join("\n"),
+        rows,
+    }
+}
+
+/// `動画: 1,2,4,5 / ショート: 1,2`, with なし for an empty list.
+fn selection_lists(sel: &[Selection]) -> String {
+    let list = |f: fn(&Selection) -> bool| {
+        let positions: Vec<String> = sel
+            .iter()
+            .filter(|s| f(s))
+            .map(|s| s.position.to_string())
+            .collect();
+        if positions.is_empty() {
+            "なし".to_string()
+        } else {
+            positions.join(",")
+        }
+    };
+    format!(
+        "動画: {} / ショート: {}",
+        list(|s| s.kept),
+        list(|s| s.short)
+    )
+}
+
+/// The weekly close: whose choice it was and what the long video and the
+/// shorts hold.
+fn week_confirm(
+    doc: &WeekDoc,
+    cfg: &NewsConfig,
+    sel: &[Selection],
+    by_creator: bool,
+) -> OutgoingMessage {
+    let whose = if by_creator {
+        "あなたの選択".to_string()
+    } else {
+        cfg.def.selection.as_ref().map_or_else(
+            || "既定".to_string(),
+            |s| format!("既定: 上位{}本・上位{}本", s.keep_default, s.shorts_default),
+        )
+    };
+    let mut lines = vec![
+        format!("<b>{}</b>", text(&cfg.show_name)),
+        format!("締め切りになりました。（{whose}）"),
+    ];
+    let kept: Vec<String> = sel
+        .iter()
+        .filter(|s| s.kept)
+        .map(|s| {
+            let headline = doc
+                .stories
+                .iter()
+                .find(|story| story.position == s.position)
+                .map(|story| text(&story.headline))
+                .unwrap_or_default();
+            format!("#{} {headline}", s.position)
+        })
+        .collect();
+    if kept.is_empty() {
+        lines.push("動画: なし".to_string());
+    } else {
+        lines.push("動画:".to_string());
+        lines.extend(kept);
+    }
+    let shorts: Vec<String> = sel
+        .iter()
+        .filter(|s| s.short)
+        .map(|s| format!("#{}", s.position))
+        .collect();
+    lines.push(format!(
+        "ショート: {}",
+        if shorts.is_empty() {
+            "なし".to_string()
+        } else {
+            shorts.join(", ")
+        }
+    ));
+    OutgoingMessage {
+        text: lines.join("\n"),
+        rows: Vec::new(),
     }
 }
 
@@ -471,7 +768,12 @@ pub fn missed_run_text(run_date: NaiveDate, cfg: &NewsConfig) -> String {
     )
 }
 
-fn pick_confirm(doc: &RankedDoc, position: u8, by_deadline: bool) -> OutgoingMessage {
+fn pick_confirm(
+    doc: &RankedDoc,
+    cfg: &NewsConfig,
+    position: u8,
+    by_deadline: bool,
+) -> OutgoingMessage {
     let headline = doc
         .stories
         .iter()
@@ -484,8 +786,11 @@ fn pick_confirm(doc: &RankedDoc, position: u8, by_deadline: bool) -> OutgoingMes
         ""
     };
     OutgoingMessage {
-        text: format!("{lead}<b>#{position}を深掘りします。</b>\n{headline}"),
-        buttons: Vec::new(),
+        text: format!(
+            "<b>{}</b>\n{lead}<b>#{position}を深掘りします。</b>\n{headline}",
+            text(&cfg.show_name)
+        ),
+        rows: Vec::new(),
     }
 }
 
@@ -525,8 +830,41 @@ fn load_ranked(
     Ok(Some(StoredRun { doc, deadline }))
 }
 
+struct StoredWeek {
+    doc: WeekDoc,
+    /// The run's selection deadline, epoch seconds.
+    deadline: i64,
+}
+
+/// A ranked weekly run of `cfg` with a readable document, else `None`.
+fn load_week(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    run_id: &str,
+) -> Result<Option<StoredWeek>, NewsError> {
+    let row: Option<(String, Option<i64>)> = conn
+        .query_row(
+            "SELECT ranked_json, pick_deadline_at FROM news_runs
+             WHERE id = ?1 AND show_id = ?2 AND state = 'ranked'",
+            params![run_id, cfg.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((json, stored_deadline)) = row else {
+        return Ok(None);
+    };
+    let Ok(doc) = serde_json::from_str::<WeekDoc>(&json) else {
+        return Ok(None);
+    };
+    let Ok(date) = NaiveDate::parse_from_str(&doc.run_date, "%Y-%m-%d") else {
+        return Ok(None);
+    };
+    let deadline = stored_deadline.unwrap_or_else(|| pick_deadline(doc.cutoff_at, cfg, date));
+    Ok(Some(StoredWeek { doc, deadline }))
+}
+
 fn body_json(message: &OutgoingMessage) -> String {
-    json!({"schema": MESSAGE_SCHEMA, "text": message.text, "buttons": message.buttons}).to_string()
+    json!({"schema": MESSAGE_SCHEMA, "text": message.text, "rows": message.rows}).to_string()
 }
 
 fn insert_once(
@@ -567,12 +905,37 @@ pub fn queue_top3(conn: &Connection, run_id: &str, cfg: &NewsConfig) -> Result<(
     insert_once(conn, run_id, "top3", &message)
 }
 
-/// Queues a plain-text problem notice once per run, escaped and capped at
-/// `PROBLEM_CAP` units. Line breaks are kept.
-pub fn queue_problem(conn: &Connection, run_id: &str, text: &str) -> Result<(), NewsError> {
+/// Queues the run's weekly list once; a repeat call changes nothing.
+pub fn queue_week(conn: &Connection, run_id: &str, cfg: &NewsConfig) -> Result<(), NewsError> {
+    let run = load_week(conn, cfg, run_id)?
+        .ok_or_else(|| NewsError::Invalid("no ranked weekly run to send".to_string()))?;
+    let sel = week::selections(conn, run_id)?;
+    let message = compose_week(
+        &RunId(run_id.to_string()),
+        &run.doc,
+        cfg,
+        run.deadline,
+        &sel,
+    );
+    insert_once(conn, run_id, "week", &message)
+}
+
+/// Queues a plain-text problem notice once per run: the show's name on the
+/// first line, then `text` capped at `PROBLEM_CAP` units, both escaped. Line
+/// breaks are kept.
+pub fn queue_problem(
+    conn: &Connection,
+    run_id: &str,
+    cfg: &NewsConfig,
+    text: &str,
+) -> Result<(), NewsError> {
     let message = OutgoingMessage {
-        text: escape_capped(text, PROBLEM_CAP),
-        buttons: Vec::new(),
+        text: format!(
+            "{}\n{}",
+            escape_capped(&one_line(&cfg.show_name), TEXT_CAP),
+            escape_capped(text, PROBLEM_CAP)
+        ),
+        rows: Vec::new(),
     };
     insert_once(conn, run_id, "problem", &message)
 }
@@ -580,10 +943,11 @@ pub fn queue_problem(conn: &Connection, run_id: &str, text: &str) -> Result<(), 
 // ---- applying updates ----
 
 /// Applies one update and sets `update_offset` and `offset_advanced_at` in
-/// the same transaction. An id below a fresh offset was already applied.
+/// the same transaction. An id below a fresh offset was already applied. A
+/// press goes to the show of its run in `desk`.
 pub fn apply_update(
     conn: &mut Connection,
-    cfg: &NewsConfig,
+    desk_cfg: &DeskConfig,
     update: &Update,
     now: i64,
 ) -> Result<UpdateEffect, NewsError> {
@@ -595,7 +959,7 @@ pub fn apply_update(
     let effect = if let Some(message) = &update.message {
         message_effect(&tx, &desk, message, now)?
     } else if let Some(query) = &update.callback_query {
-        callback_effect(&tx, cfg, desk.chat_id, query, now)?
+        callback_effect(&tx, desk_cfg, desk.chat_id, query, now)?
     } else {
         UpdateEffect::Ignored
     };
@@ -635,9 +999,23 @@ fn message_effect(
     })
 }
 
+/// A button press read from its callback data.
+enum Press<'a> {
+    Pick(&'a str, u8),
+    Week(&'a str, u8, SelectionField),
+}
+
+impl Press<'_> {
+    fn run_id(&self) -> &str {
+        match self {
+            Press::Pick(run_id, _) | Press::Week(run_id, _, _) => run_id,
+        }
+    }
+}
+
 fn callback_effect(
     conn: &Connection,
-    cfg: &NewsConfig,
+    desk_cfg: &DeskConfig,
     paired: Option<i64>,
     query: &CallbackQuery,
     now: i64,
@@ -646,13 +1024,49 @@ fn callback_effect(
     if paired.is_none() || chat.map(|c| c.id) != paired {
         return Ok(UpdateEffect::Stranger);
     }
-    let Some((run_id, position)) = query.data.as_deref().and_then(parse_pick) else {
+    let data = query.data.as_deref().unwrap_or_default();
+    let press = if let Some((run_id, position)) = parse_pick(data) {
+        Press::Pick(run_id, position)
+    } else if let Some((run_id, position, field)) = parse_week(data) {
+        Press::Week(run_id, position, field)
+    } else {
         return Ok(UpdateEffect::Ignored);
     };
     let answer = |text: String| CallbackAnswer {
         callback_query_id: query.id.clone(),
         text,
     };
+    let show_id: Option<String> = conn
+        .query_row(
+            "SELECT show_id FROM news_runs WHERE id = ?1",
+            [press.run_id()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let cfg = show_id.as_deref().and_then(|id| desk_cfg.show(id));
+    match (press, cfg) {
+        (Press::Pick(run_id, position), Some(cfg)) if cfg.cadence == Cadence::Daily => {
+            pick_press(conn, cfg, run_id, position, &answer, now)
+        }
+        (Press::Week(run_id, position, field), Some(cfg))
+            if matches!(cfg.cadence, Cadence::Weekly(_)) =>
+        {
+            week_press(conn, cfg, run_id, position, field, &answer, now)
+        }
+        _ => Ok(UpdateEffect::Refused {
+            answer: answer(NOT_FOUND.to_string()),
+        }),
+    }
+}
+
+fn pick_press(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    run_id: &str,
+    position: u8,
+    answer: &impl Fn(String) -> CallbackAnswer,
+    now: i64,
+) -> Result<UpdateEffect, NewsError> {
     let run = match load_ranked(conn, cfg, run_id)? {
         Some(run) if usize::from(position) <= shown(&run.doc) => run,
         _ => {
@@ -684,13 +1098,75 @@ fn callback_effect(
                 source = 'creator', picked_at = excluded.picked_at",
             params![run_id, position, now],
         )?;
-        queue_confirm(conn, run_id, &pick_confirm(&run.doc, position, false))?;
+        queue_confirm(conn, run_id, &pick_confirm(&run.doc, cfg, position, false))?;
     }
     Ok(UpdateEffect::Picked {
         run_id: RunId(run_id.to_string()),
         position,
         changed,
         answer: answer(format!("#{position}を深掘りします。")),
+    })
+}
+
+/// A keep or short press on a weekly run: refused at or after the run's
+/// deadline or once it closed, otherwise a toggle within the show's limits.
+fn week_press(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    run_id: &str,
+    position: u8,
+    field: SelectionField,
+    answer: &impl Fn(String) -> CallbackAnswer,
+    now: i64,
+) -> Result<UpdateEffect, NewsError> {
+    let not_found = || UpdateEffect::Refused {
+        answer: answer(NOT_FOUND.to_string()),
+    };
+    let Some(run) = load_week(conn, cfg, run_id)? else {
+        return Ok(not_found());
+    };
+    let Some(limits) = cfg.def.selection.as_ref() else {
+        return Ok(not_found());
+    };
+    if usize::from(position) > week_shown(&run.doc) {
+        return Ok(not_found());
+    }
+    let before = week::selections(conn, run_id)?;
+    let closed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM news_run_selection_close WHERE run_id = ?1)",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    if closed || now >= run.deadline {
+        return Ok(UpdateEffect::Refused {
+            answer: answer(format!("締め切り後です。{}", selection_lists(&before))),
+        });
+    }
+    let was = before
+        .iter()
+        .find(|s| s.position == position)
+        .map_or((false, false), |s| (s.kept, s.short));
+    let (changed, text) = match week::toggle(conn, run_id, position, field, limits, now)? {
+        Toggle::Refused(text) => (false, text),
+        Toggle::Changed(after) => {
+            let done = match field {
+                SelectionField::Keep if was.0 => "動画から外しました",
+                SelectionField::Keep => "動画に入れました",
+                SelectionField::Short if was.1 => "ショートから外しました",
+                SelectionField::Short => "ショートにしました",
+            };
+            (
+                true,
+                format!("#{position}を{done}。{}", selection_lists(&after)),
+            )
+        }
+    };
+    Ok(UpdateEffect::Selected {
+        run_id: RunId(run_id.to_string()),
+        position,
+        field,
+        changed,
+        answer: answer(text),
     })
 }
 
@@ -724,7 +1200,52 @@ pub fn apply_deadline(
              VALUES (?1, 1, 'deadline', ?2)",
             params![run_id, now],
         )?;
-        queue_confirm(&tx, &run_id, &pick_confirm(&run.doc, 1, true))?;
+        queue_confirm(&tx, &run_id, &pick_confirm(&run.doc, cfg, 1, true))?;
+        tx.commit()?;
+        return Ok(Some(RunId(run_id)));
+    }
+    Ok(None)
+}
+
+/// Closes the newest weekly run of `cfg` whose deadline passed with no close
+/// row: the close is the creator's when any selection is, else the
+/// deadline's, and a `week-confirm` is queued. One run per call. A run with
+/// no stories is left open: it has nothing to confirm.
+pub fn apply_week_deadline(
+    conn: &mut Connection,
+    cfg: &NewsConfig,
+    now: i64,
+) -> Result<Option<RunId>, NewsError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let open: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT r.id FROM news_runs r
+             WHERE r.show_id = ?1 AND r.state = 'ranked'
+               AND NOT EXISTS (SELECT 1 FROM news_run_selection_close c WHERE c.run_id = r.id)
+             ORDER BY r.run_date DESC",
+        )?;
+        let rows = statement.query_map([&cfg.id], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for run_id in open {
+        let Some(run) = load_week(&tx, cfg, &run_id)? else {
+            continue;
+        };
+        if run.doc.stories.is_empty() || now < run.deadline {
+            continue;
+        }
+        let sel = week::selections(&tx, &run_id)?;
+        let by_creator = sel.iter().any(|s| s.by_creator);
+        tx.execute(
+            "INSERT INTO news_run_selection_close(run_id, source, closed_at) VALUES (?1, ?2, ?3)",
+            params![run_id, if by_creator { "creator" } else { "deadline" }, now],
+        )?;
+        insert_once(
+            &tx,
+            &run_id,
+            "week-confirm",
+            &week_confirm(&run.doc, cfg, &sel, by_creator),
+        )?;
         tx.commit()?;
         return Ok(Some(RunId(run_id)));
     }
@@ -804,20 +1325,25 @@ async fn call(
     })
 }
 
-fn send_payload(chat_id: i64, message: &StoredBody) -> Value {
+fn send_payload(chat_id: i64, message: &OutgoingMessage) -> Value {
     let mut payload = json!({
         "chat_id": chat_id,
         "text": message.text,
         "parse_mode": "HTML",
         "link_preview_options": {"is_disabled": true},
     });
-    if !message.buttons.is_empty() {
-        let row: Vec<Value> = message
-            .buttons
-            .iter()
-            .map(|(label, data)| json!({"text": label, "callback_data": data}))
-            .collect();
-        payload["reply_markup"] = json!({"inline_keyboard": [row]});
+    let rows: Vec<Vec<Value>> = message
+        .rows
+        .iter()
+        .filter(|row| !row.is_empty())
+        .map(|row| {
+            row.iter()
+                .map(|(label, data)| json!({"text": label, "callback_data": data}))
+                .collect()
+        })
+        .collect();
+    if !rows.is_empty() {
+        payload["reply_markup"] = json!({"inline_keyboard": rows});
     }
     payload
 }
@@ -867,8 +1393,8 @@ pub async fn send_pending(
     let url = bot_url(&deps.telegram_base, token, "sendMessage")?;
     let mut sent = 0;
     for (run_id, kind, body, attempts) in pending {
-        let outcome = match serde_json::from_str::<StoredBody>(&body) {
-            Ok(stored) if stored.schema == MESSAGE_SCHEMA => {
+        let outcome = match read_body(&body) {
+            Some(stored) => {
                 let payload = send_payload(chat_id, &stored);
                 call(deps, &url, token, &payload, SEND_MAX_BYTES, SEND_TIMEOUT)
                     .await
@@ -882,7 +1408,7 @@ pub async fn send_pending(
                         other => ("invalid", other.to_string()),
                     })
             }
-            _ => Err((
+            None => Err((
                 "unreadable-body",
                 "stored message body is not readable".to_string(),
             )),
@@ -925,12 +1451,13 @@ pub async fn send_pending(
 /// stale) and applies each in its own transaction. Button presses are
 /// answered afterwards; a failed answer leaves the pick in place. Returns how
 /// many updates were applied. `clock` gives the time each update is applied
-/// at and the time the offset's age is judged at.
+/// at and the time the offset's age is judged at. Each press goes to the show
+/// of its run in `desk_cfg`.
 pub async fn poll_updates(
     deps: &NewsDeps,
     token: &str,
     conn_factory: &impl Fn() -> Result<Connection, NewsError>,
-    cfg: &NewsConfig,
+    desk_cfg: &DeskConfig,
     timeout_secs: u64,
     clock: &impl Fn() -> i64,
 ) -> Result<usize, NewsError> {
@@ -954,7 +1481,7 @@ pub async fn poll_updates(
     let answer_url = bot_url(&deps.telegram_base, token, "answerCallbackQuery")?;
     let (mut applied, mut strangers) = (0, 0);
     for update in updates.iter().filter_map(parse_update) {
-        let effect = apply_update(&mut conn_factory()?, cfg, &update, clock())?;
+        let effect = apply_update(&mut conn_factory()?, desk_cfg, &update, clock())?;
         match effect {
             UpdateEffect::Stale => continue,
             UpdateEffect::Stranger => strangers += 1,
@@ -1010,6 +1537,11 @@ mod tests {
 
     fn cfg() -> NewsConfig {
         NewsConfig::disabled_default()
+    }
+
+    /// Every built-in show, off: presses go to the show of the run.
+    fn desk_cfg() -> DeskConfig {
+        DeskConfig::disabled_default()
     }
 
     fn date() -> NaiveDate {
@@ -1101,7 +1633,7 @@ mod tests {
     }
 
     fn apply(conn: &mut Connection, update: &Update, now: i64) -> UpdateEffect {
-        apply_update(conn, &cfg(), update, now).unwrap()
+        apply_update(conn, &desk_cfg(), update, now).unwrap()
     }
 
     fn pick(conn: &Connection) -> Option<(u8, String)> {
@@ -1428,7 +1960,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
         )
         .unwrap();
-        assert!(apply_update(&mut conn, &cfg(), &u[2], jst(5, 1)).is_err());
+        assert!(apply_update(&mut conn, &desk_cfg(), &u[2], jst(5, 1)).is_err());
         assert_eq!(
             desk(&conn).2,
             601,
@@ -1519,7 +2051,7 @@ mod tests {
         ] {
             assert!(m.text.contains(line), "missing {line}: {}", m.text);
         }
-        let labels: Vec<&str> = m.buttons.iter().map(|(l, _)| l.as_str()).collect();
+        let labels: Vec<&str> = m.rows[0].iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(labels, ["1を深掘り", "2を深掘り", "3を深掘り"]);
 
         let mut two = doc(date(), 2);
@@ -1531,7 +2063,8 @@ mod tests {
             m.text
                 .contains("一次情報: なし（報道のみ） / 米メディア 2社\n")
         );
-        assert_eq!(m.buttons.len(), 2);
+        assert_eq!(m.rows.len(), 1);
+        assert_eq!(m.rows[0].len(), 2);
         assert_eq!(
             missed_run_text(date(), &cfg()),
             "12/11(金) の締め（04:00 JST）にサーバーが動いていませんでした。今日のランキングはありません。"
@@ -1660,10 +2193,13 @@ mod tests {
                 )
                 .unwrap();
             let body: Value = serde_json::from_str(&body).unwrap();
-            body["text"].as_str().unwrap().to_string()
+            let text = body["text"].as_str().unwrap();
+            text.strip_prefix("AI news\n")
+                .unwrap_or_else(|| panic!("names the show: {text}"))
+                .to_string()
         };
         let conn = setup();
-        queue_problem(&conn, RUN, &"&".repeat(5000)).unwrap();
+        queue_problem(&conn, RUN, &cfg(), &"&".repeat(5000)).unwrap();
         let amp = stored(&conn);
         assert!(units(&amp) <= PROBLEM_CAP, "{}", units(&amp));
         assert!(amp.ends_with("&amp;…"), "{}", &amp[amp.len() - 20..]);
@@ -1672,13 +2208,13 @@ mod tests {
         let conn = setup();
         // An emoji is two UTF-16 units; the last one would straddle the cap.
         let raw = format!("{}{}", "a".repeat(PROBLEM_CAP - 2), "😀".repeat(10));
-        queue_problem(&conn, RUN, &raw).unwrap();
+        queue_problem(&conn, RUN, &cfg(), &raw).unwrap();
         let wide = stored(&conn);
         assert!(units(&wide) <= PROBLEM_CAP);
         assert_eq!(wide, format!("{}…", "a".repeat(PROBLEM_CAP - 2)));
 
         let conn = setup();
-        queue_problem(&conn, RUN, "line one\nline <two>").unwrap();
+        queue_problem(&conn, RUN, &cfg(), "line one\nline <two>").unwrap();
         assert_eq!(
             stored(&conn),
             "line one\nline &lt;two&gt;",
@@ -1720,7 +2256,7 @@ mod tests {
     fn callback_data_fits_64_bytes() {
         let id = format!("nr_{}", "9f".repeat(12));
         let m = compose_top3(&RunId(id.clone()), &doc(date(), 3), &cfg(), six());
-        for (n, (_, data)) in (1u8..).zip(&m.buttons) {
+        for (n, (_, data)) in (1u8..).zip(&m.rows[0]) {
             assert_eq!(data.len(), 31);
             assert!(data.len() <= 64);
             assert_eq!(parse_pick(data), Some((id.as_str(), n)));
@@ -1836,7 +2372,7 @@ mod tests {
         pair(&conn);
         queue_top3(&conn, RUN, &cfg()).unwrap();
         queue_top3(&conn, RUN, &cfg()).unwrap();
-        queue_problem(&conn, RUN, "a < b").unwrap();
+        queue_problem(&conn, RUN, &cfg(), "a < b").unwrap();
         assert!(queue_top3(&conn, "nr_ffffffffffffffffffffffff", &cfg()).is_err());
         let (base, seen) =
             stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":77}}"#.into())).await;
@@ -1858,7 +2394,7 @@ mod tests {
             json!({"text": "1を深掘り", "callback_data": format!("p:{RUN}:1")})
         );
         assert_eq!(rows[0].as_array().unwrap().len(), 3);
-        assert_eq!(bodies[1]["text"], "a &lt; b");
+        assert_eq!(bodies[1]["text"], "AI news\na &lt; b");
         assert!(bodies[1].get("reply_markup").is_none());
         let top = message(&conn, "top3").unwrap();
         assert_eq!(
@@ -1889,7 +2425,7 @@ mod tests {
     async fn send_pending_waits_for_pairing_and_gives_up_after_three() {
         let db = TempDb::new(date());
         let conn = db.open();
-        queue_problem(&conn, RUN, "problem").unwrap();
+        queue_problem(&conn, RUN, &cfg(), "problem").unwrap();
         let description = format!("Bad Request: {}", "x".repeat(300));
         let reply = json!({"ok": false, "error_code": 400, "description": description}).to_string();
         let (base, seen) = stub(move |_, _| (400, reply.clone())).await;
@@ -1941,7 +2477,7 @@ mod tests {
         let conn = db.open();
         pair(&conn);
         queue_top3(&conn, RUN, &cfg()).unwrap();
-        queue_problem(&conn, RUN, "problem").unwrap();
+        queue_problem(&conn, RUN, &cfg(), "problem").unwrap();
         let (base, seen) = stub(|_, _| {
             (
                 401,
@@ -1972,7 +2508,7 @@ mod tests {
         let db = TempDb::new(date());
         let conn = db.open();
         pair(&conn);
-        queue_problem(&conn, RUN, "problem").unwrap();
+        queue_problem(&conn, RUN, &cfg(), "problem").unwrap();
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
         drop(closed);
@@ -2026,7 +2562,7 @@ mod tests {
         let db = TempDb::new(date());
         let conn = db.open();
         pair(&conn);
-        queue_problem(&conn, RUN, "problem").unwrap();
+        queue_problem(&conn, RUN, &cfg(), "problem").unwrap();
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
         drop(closed);
@@ -2081,7 +2617,7 @@ mod tests {
     async fn token_never_in_error_text() {
         let db = TempDb::new(date());
         pair(&db.open());
-        queue_problem(&db.open(), RUN, "problem").unwrap();
+        queue_problem(&db.open(), RUN, &cfg(), "problem").unwrap();
         // A server that echoes the request path, token included.
         let (base, _) = stub(|path, _| {
             let reply =
@@ -2089,9 +2625,16 @@ mod tests {
             (500, reply.to_string())
         })
         .await;
-        let err = poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0, &real_now)
-            .await
-            .unwrap_err();
+        let err = poll_updates(
+            &deps(&base),
+            TOKEN,
+            &db.factory(),
+            &desk_cfg(),
+            0,
+            &real_now,
+        )
+        .await
+        .unwrap_err();
         send_pending(&deps(&base), TOKEN, &db.factory(), &|| 1)
             .await
             .unwrap();
@@ -2100,9 +2643,16 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead = Url::parse(&format!("http://{}/", closed.local_addr().unwrap())).unwrap();
         drop(closed);
-        let refused = poll_updates(&deps(&dead), TOKEN, &db.factory(), &cfg(), 0, &real_now)
-            .await
-            .unwrap_err();
+        let refused = poll_updates(
+            &deps(&dead),
+            TOKEN,
+            &db.factory(),
+            &desk_cfg(),
+            0,
+            &real_now,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(refused, NewsError::Fetch(_)), "{refused:?}");
         for text in [
             format!("{err}"),
@@ -2133,9 +2683,16 @@ mod tests {
             )
             .unwrap();
         let (base, seen) = stub(|_, _| (200, r#"{"ok":true,"result":[]}"#.into())).await;
-        poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0, &real_now)
-            .await
-            .unwrap();
+        poll_updates(
+            &deps(&base),
+            TOKEN,
+            &db.factory(),
+            &desk_cfg(),
+            0,
+            &real_now,
+        )
+        .await
+        .unwrap();
         calls(&seen, "getUpdates").remove(0)
     }
 
@@ -2179,9 +2736,16 @@ mod tests {
             }
         })
         .await;
-        let applied = poll_updates(&deps(&base), TOKEN, &db.factory(), &cfg(), 0, &real_now)
-            .await
-            .unwrap();
+        let applied = poll_updates(
+            &deps(&base),
+            TOKEN,
+            &db.factory(),
+            &desk_cfg(),
+            0,
+            &real_now,
+        )
+        .await
+        .unwrap();
         assert_eq!(applied, 1);
         assert_eq!(pick(&db.open()), Some((2, "creator".into())));
         let (offset, advanced): (i64, i64) = db
@@ -2259,7 +2823,7 @@ mod tests {
         })
         .await;
         let deps = deps(&base);
-        let err = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0, &real_now)
+        let err = poll_updates(&deps, TOKEN, &db.factory(), &desk_cfg(), 0, &real_now)
             .await
             .unwrap_err();
         assert!(
@@ -2267,7 +2831,7 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(desk(&db.open()).2, 0, "an over-cap reply keeps the offset");
-        let applied = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0, &real_now)
+        let applied = poll_updates(&deps, TOKEN, &db.factory(), &desk_cfg(), 0, &real_now)
             .await
             .unwrap();
         assert_eq!(applied, POLL_LIMIT, "every stranger update is counted");
@@ -2301,18 +2865,18 @@ mod tests {
         })
         .await;
         let deps = deps(&base);
-        let applied = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0, &real_now)
+        let applied = poll_updates(&deps, TOKEN, &db.factory(), &desk_cfg(), 0, &real_now)
             .await
             .unwrap();
         assert_eq!(applied, 3);
         assert_eq!(desk(&db.open()), (Some(OWNER), None, 503));
-        let applied = poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0, &real_now)
+        let applied = poll_updates(&deps, TOKEN, &db.factory(), &desk_cfg(), 0, &real_now)
             .await
             .unwrap();
         assert_eq!(applied, 3);
         assert_eq!(pick(&db.open()), Some((3, "creator".into())));
         assert!(
-            poll_updates(&deps, TOKEN, &db.factory(), &cfg(), 0, &real_now)
+            poll_updates(&deps, TOKEN, &db.factory(), &desk_cfg(), 0, &real_now)
                 .await
                 .is_err()
         );
@@ -2331,5 +2895,865 @@ mod tests {
             .collect();
         assert_eq!(ids, ["cb-1", "cb-2", "cb-3"]);
         assert_eq!(answers[2]["text"], "#3を深掘りします。");
+    }
+
+    // ---- the weekly show ----
+
+    mod week {
+        use super::*;
+        use crate::news::shows::{JPLAUNCH_SHOW, builtin_show};
+        use crate::news::week::{Selection, WeekDoc, WeekStory};
+
+        const WEEK: &str = "nr_aaaaaaaaaaaaaaaaaaaaaaaa";
+        /// Last week's run, whose deadline passed long ago.
+        const LAST_WEEK: &str = "nr_bbbbbbbbbbbbbbbbbbbbbbbb";
+        const LABELS: [&str; 7] = ["観光", "ルール", "交通", "季節", "アニメ", "その他", "観光"];
+
+        fn week_cfg() -> NewsConfig {
+            NewsConfig::from_def(
+                builtin_show(JPLAUNCH_SHOW).unwrap(),
+                chrono_tz::America::Chicago,
+            )
+        }
+
+        fn on(date: NaiveDate, h: u32, m: u32) -> i64 {
+            cutoff_at(date, NaiveTime::from_hms_opt(h, m, 0).unwrap())
+        }
+
+        /// Saturday 2026-12-12, the morning after the cutoff.
+        fn sat(h: u32, m: u32) -> i64 {
+            on(date().succ_opt().unwrap(), h, m)
+        }
+
+        fn story(n: usize, unconfirmed: bool) -> WeekStory {
+            WeekStory {
+                key: format!("{}{n}", if unconfirmed { "u" } else { "w" }),
+                position: u8::try_from(n).unwrap(),
+                tier: (!unconfirmed).then_some(Tier::A),
+                category: "sightseeing".into(),
+                category_label: LABELS[(n - 1) % LABELS.len()].into(),
+                headline: if unconfirmed {
+                    format!("公式待ち {n}")
+                } else {
+                    format!("週の話題 {n}")
+                },
+                primary: (!unconfirmed).then(|| item(n, "www.mlit.go.jp")),
+                publishers: 2,
+                items: vec![item(n, "www.mlit.go.jp")],
+                unconfirmed,
+            }
+        }
+
+        /// The week ending Friday 2026-12-11 21:00 JST (`run_date` given).
+        fn week_doc(run_date: NaiveDate, stories: usize, watch: usize) -> WeekDoc {
+            let cutoff = on(run_date, 21, 0);
+            WeekDoc {
+                schema: "news-week/v1".into(),
+                show_id: JPLAUNCH_SHOW.into(),
+                run_date: run_date.format("%Y-%m-%d").to_string(),
+                cutoff_at: cutoff,
+                window_start: cutoff - 7 * 86_400,
+                top_n: 7,
+                stories: (1..=stories).map(|n| story(n, false)).collect(),
+                watch: (1..=watch).map(|n| story(n, true)).collect(),
+                problems: vec![],
+            }
+        }
+
+        /// The show's defaults: keep 1 to 5, shorts 1 to 3.
+        fn defaults(shown: usize) -> Vec<Selection> {
+            (1..=u8::try_from(shown).unwrap())
+                .map(|p| Selection {
+                    position: p,
+                    kept: p <= 5,
+                    short: p <= 3,
+                    by_creator: false,
+                })
+                .collect()
+        }
+
+        /// A ranked weekly run, its stories and its default selections. The
+        /// deadline is the next morning at 09:00 JST.
+        fn add_week_run(conn: &Connection, id: &str, doc: &WeekDoc) {
+            conn.execute(
+                "INSERT OR IGNORE INTO news_shows(id, name, cadence)
+                 VALUES ('jplaunch-news', 'Jplaunch News', 'weekly')",
+                [],
+            )
+            .unwrap();
+            let run_date = NaiveDate::parse_from_str(&doc.run_date, "%Y-%m-%d").unwrap();
+            conn.execute(
+                "INSERT INTO news_runs(id, show_id, run_date, state, cutoff_at, window_start,
+                    ranked_json, created_at, pick_deadline_at)
+                 VALUES (?1, 'jplaunch-news', ?2, 'ranked', ?3, ?4, ?5, ?3, ?6)",
+                params![
+                    id,
+                    doc.run_date,
+                    doc.cutoff_at,
+                    doc.window_start,
+                    serde_json::to_string(doc).unwrap(),
+                    on(run_date.succ_opt().unwrap(), 9, 0)
+                ],
+            )
+            .unwrap();
+            for s in &doc.stories {
+                conn.execute(
+                    "INSERT INTO news_run_stories(run_id, story_key, position, tier, headline,
+                        publishers, category)
+                     VALUES (?1, ?2, ?3, 'A', ?4, ?5, ?6)",
+                    params![id, s.key, s.position, s.headline, s.publishers, s.category],
+                )
+                .unwrap();
+            }
+            let shown = doc.stories.len().min(usize::from(doc.top_n));
+            for sel in defaults(shown) {
+                conn.execute(
+                    "INSERT INTO news_run_selections(run_id, position, kept, short, changed_by,
+                        updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'default', ?5)",
+                    params![id, sel.position, sel.kept, sel.short, doc.cutoff_at],
+                )
+                .unwrap();
+            }
+        }
+
+        /// Paired, with the daily run `RUN` and this week's run `WEEK` of 7
+        /// stories and one watch story.
+        fn week_setup() -> Connection {
+            let conn = setup();
+            pair(&conn);
+            add_week_run(&conn, WEEK, &week_doc(date(), 7, 1));
+            conn
+        }
+
+        fn press(conn: &mut Connection, data: &str, now: i64) -> UpdateEffect {
+            let next: i64 = conn
+                .query_row("SELECT update_offset FROM news_telegram", [], |r| r.get(0))
+                .unwrap();
+            apply_update(conn, &desk_cfg(), &callback(next, data), now).unwrap()
+        }
+
+        fn k(n: u8) -> String {
+            format!("w:{WEEK}:{n}:k")
+        }
+
+        fn s(n: u8) -> String {
+            format!("w:{WEEK}:{n}:s")
+        }
+
+        /// `(position, kept, short, changed_by, updated_at)` of every row of `run`.
+        fn rows_of(conn: &Connection, run: &str) -> Vec<(u8, bool, bool, String, i64)> {
+            conn.prepare(
+                "SELECT position, kept, short, changed_by, updated_at FROM news_run_selections
+                 WHERE run_id = ?1 ORDER BY position",
+            )
+            .unwrap()
+            .query_map([run], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        }
+
+        /// The kept and short positions of `WEEK`.
+        fn lists(conn: &Connection) -> (Vec<u8>, Vec<u8>) {
+            let rows = rows_of(conn, WEEK);
+            (
+                rows.iter().filter(|r| r.1).map(|r| r.0).collect(),
+                rows.iter().filter(|r| r.2).map(|r| r.0).collect(),
+            )
+        }
+
+        fn said(effect: &UpdateEffect) -> &str {
+            &effect.answer().unwrap().text
+        }
+
+        fn body_text(conn: &Connection, run: &str, kind: &str) -> Option<String> {
+            conn.query_row(
+                "SELECT body FROM news_telegram_messages WHERE run_id = ?1 AND kind = ?2",
+                [run, kind],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+            .map(|body| {
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["schema"], MESSAGE_SCHEMA);
+                body["text"].as_str().unwrap().to_string()
+            })
+        }
+
+        fn closed(conn: &Connection, run: &str) -> Option<(String, i64)> {
+            conn.query_row(
+                "SELECT source, closed_at FROM news_run_selection_close WHERE run_id = ?1",
+                [run],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+        }
+
+        fn compose(doc: &WeekDoc, sel: &[Selection]) -> OutgoingMessage {
+            compose_week(&RunId(WEEK.into()), doc, &week_cfg(), sat(9, 0), sel)
+        }
+
+        #[tokio::test]
+        async fn stored_v1_body_still_sends() {
+            let db = TempDb::new(date());
+            let conn = db.open();
+            pair(&conn);
+            let body = json!({
+                "schema": "news-telegram-message/1",
+                "text": "old <b>body</b>",
+                "buttons": [["1を深掘り", format!("p:{RUN}:1")], ["2を深掘り", format!("p:{RUN}:2")]],
+            });
+            conn.execute(
+                "INSERT INTO news_telegram_messages(run_id, kind, body) VALUES (?1, 'top3', ?2)",
+                params![RUN, body.to_string()],
+            )
+            .unwrap();
+            let none = json!({"schema": "news-telegram-message/1", "text": "plain", "buttons": []});
+            conn.execute(
+                "INSERT INTO news_telegram_messages(run_id, kind, body) VALUES (?1, 'problem', ?2)",
+                params![RUN, none.to_string()],
+            )
+            .unwrap();
+            let (base, seen) =
+                stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":7}}"#.into())).await;
+            let sent = send_pending(&deps(&base), TOKEN, &db.factory(), &|| 100)
+                .await
+                .unwrap();
+            assert_eq!(sent, 2);
+            let bodies = calls(&seen, "sendMessage");
+            assert_eq!(bodies[0]["text"], "old <b>body</b>");
+            assert_eq!(
+                bodies[0]["reply_markup"]["inline_keyboard"],
+                json!([[
+                    {"text": "1を深掘り", "callback_data": format!("p:{RUN}:1")},
+                    {"text": "2を深掘り", "callback_data": format!("p:{RUN}:2")},
+                ]])
+            );
+            assert!(bodies[1].get("reply_markup").is_none(), "{}", bodies[1]);
+        }
+
+        #[tokio::test]
+        async fn stored_v2_body_sends_every_row() {
+            let db = TempDb::new(date());
+            let conn = db.open();
+            pair(&conn);
+            add_week_run(&conn, WEEK, &week_doc(date(), 3, 0));
+            queue_week(&conn, WEEK, &week_cfg()).unwrap();
+            let (base, seen) =
+                stub(|_, _| (200, r#"{"ok":true,"result":{"message_id":7}}"#.into())).await;
+            assert_eq!(
+                send_pending(&deps(&base), TOKEN, &db.factory(), &|| 100)
+                    .await
+                    .unwrap(),
+                1
+            );
+            let bodies = calls(&seen, "sendMessage");
+            assert_eq!(
+                bodies[0]["reply_markup"]["inline_keyboard"][2],
+                json!([
+                    {"text": "3 動画", "callback_data": format!("w:{WEEK}:3:k")},
+                    {"text": "3 ショート", "callback_data": format!("w:{WEEK}:3:s")},
+                ])
+            );
+            assert_eq!(
+                bodies[0]["reply_markup"]["inline_keyboard"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
+
+        #[test]
+        fn week_message_names_show_and_lists_defaults() {
+            let m = compose(&week_doc(date(), 7, 0), &defaults(7));
+            assert!(
+                m.text
+                    .starts_with("<b>Jplaunch News</b> 今週のニュース（12月11日）\n"),
+                "{}",
+                m.text
+            );
+            // Fri 21:00 JST is 06:00 CST; Sat 09:00 JST is Fri 18:00 CST.
+            assert!(
+                m.text
+                    .contains("\n締め: 12/11 06:00 CST （金 21:00 JST）\n"),
+                "{}",
+                m.text
+            );
+            assert!(
+                m.text.contains("<b>1.</b> 【観光】週の話題 1\n"),
+                "{}",
+                m.text
+            );
+            assert!(m.text.contains("<b>2.</b> 【ルール】週の話題 2\n"));
+            assert!(m.text.contains("公式: www.mlit.go.jp / 報道 2社 / A\n"));
+            let marks: Vec<&str> = m.text.lines().filter(|l| l.starts_with("動画 ")).collect();
+            assert_eq!(
+                marks,
+                [
+                    "動画 ✓  ショート ✓",
+                    "動画 ✓  ショート ✓",
+                    "動画 ✓  ショート ✓",
+                    "動画 ✓  ショート –",
+                    "動画 ✓  ショート –",
+                    "動画 –  ショート –",
+                    "動画 –  ショート –",
+                ]
+            );
+            assert!(
+                m.text.ends_with(
+                    "選択の締め切り: 12/11 18:00 CST（12月12日(土) 09:00 JST）。\
+                     選ばなければ上位5本を動画に、上位3本をショートに。"
+                ),
+                "{}",
+                m.text
+            );
+            assert!(!m.text.contains("未確認"), "{}", m.text);
+            assert!(!m.text.contains("取得できないソース"), "{}", m.text);
+            assert_eq!(m.rows.len(), 7);
+            assert!(m.rows.iter().all(|row| row.len() == 2));
+            assert_eq!(m.rows[1][0].1, format!("w:{WEEK}:2:k"));
+            assert_eq!(
+                m.rows[0],
+                [
+                    ("1 動画".to_string(), format!("w:{WEEK}:1:k")),
+                    ("1 ショート".to_string(), format!("w:{WEEK}:1:s")),
+                ]
+            );
+
+            // A story without an official source, and the creator's marks.
+            let mut doc = week_doc(date(), 7, 0);
+            doc.stories[0].primary = None;
+            doc.stories[0].tier = Some(Tier::C);
+            let mut sel = defaults(7);
+            sel[0].short = false;
+            sel[6].kept = true;
+            let m = compose(&doc, &sel);
+            assert!(
+                m.text
+                    .contains("公式: なし / 報道 2社 / C\n動画 ✓  ショート –\n")
+            );
+            assert!(m.text.contains("<b>7.</b> 【観光】週の話題 7\n公式: www.mlit.go.jp / 報道 2社 / A\n動画 ✓  ショート –"));
+        }
+
+        #[test]
+        fn week_message_shows_only_top_n() {
+            let mut doc = week_doc(date(), 9, 0);
+            doc.top_n = 7;
+            let m = compose(&doc, &defaults(7));
+            assert_eq!(m.rows.len(), 7);
+            assert!(!m.text.contains("<b>8.</b>"), "{}", m.text);
+            let empty = compose(&week_doc(date(), 0, 0), &[]);
+            assert!(empty.rows.is_empty());
+            assert!(!empty.text.contains("選択の締め切り"), "{}", empty.text);
+        }
+
+        fn units(text: &str) -> usize {
+            text.encode_utf16().count()
+        }
+
+        #[test]
+        fn week_message_stays_under_4096_units() {
+            let headline = format!("<&>{}", "長".repeat(297));
+            assert_eq!(headline.chars().count(), 300);
+            for top_n in [7u8, 9] {
+                let mut doc = week_doc(date(), usize::from(top_n), 3);
+                doc.top_n = top_n;
+                for story in doc.stories.iter_mut().chain(doc.watch.iter_mut()) {
+                    story.headline = headline.clone();
+                    if let Some(primary) = story.primary.as_mut() {
+                        primary.publisher = "<p>".repeat(100);
+                    }
+                }
+                doc.problems = (0..20)
+                    .map(|n| SourceProblem {
+                        name: format!("<{n}>{}", "源".repeat(196)),
+                        since: 0,
+                    })
+                    .collect();
+                let m = compose(&doc, &defaults(usize::from(top_n)));
+                assert!(units(&m.text) <= 4096, "{} units", units(&m.text));
+                let bare = m.text.replace("<b>", "").replace("</b>", "");
+                assert!(!bare.contains('<'), "{}", m.text);
+                assert!(!bare.contains('>'), "{}", m.text);
+                assert_eq!(
+                    m.text.matches("&lt;&amp;&gt;").count(),
+                    usize::from(top_n) + 3,
+                    "every headline is escaped"
+                );
+                assert!(m.text.contains("&lt;0&gt;"));
+                assert!(m.text.contains(" ほか15件"), "{}", m.text);
+                assert!(m.text.contains("選択の締め切り"), "the deadline survives");
+                assert_eq!(m.rows.len(), usize::from(top_n));
+            }
+        }
+
+        #[test]
+        fn watch_list_marks_unconfirmed() {
+            let m = compose(&week_doc(date(), 2, 2), &defaults(2));
+            assert!(
+                m.text.contains(
+                    "\n未確認（公式発表待ち）\n【未確認】公式待ち 1\n【未確認】公式待ち 2\n"
+                ),
+                "{}",
+                m.text
+            );
+            assert_eq!(m.rows.len(), 2, "no buttons for watch stories");
+            let data: Vec<&str> = m.rows.iter().flatten().map(|(_, d)| d.as_str()).collect();
+            assert!(data.iter().all(|d| d.contains(":1:") || d.contains(":2:")));
+        }
+
+        #[test]
+        fn parse_week_reads_only_weekly_presses() {
+            assert_eq!(
+                parse_week(&format!("w:{WEEK}:3:k")),
+                Some((WEEK, 3, SelectionField::Keep))
+            );
+            assert_eq!(
+                parse_week(&format!("w:{WEEK}:9:s")),
+                Some((WEEK, 9, SelectionField::Short))
+            );
+            for bad in [
+                format!("w:{WEEK}:0:k"),
+                format!("w:{WEEK}:01:k"),
+                format!("w:{WEEK}:10:k"),
+                format!("w:{WEEK}:1:x"),
+                format!("w:{WEEK}:1:k:"),
+                format!("w:{WEEK}:1"),
+                format!("w:{WEEK}:+1:k"),
+                format!("p:{WEEK}:1"),
+                "w:nr_AAAAAAAAAAAAAAAAAAAAAAAA:1:k".to_string(),
+                "w:nr_aaaa:1:k".to_string(),
+            ] {
+                assert_eq!(parse_week(&bad), None, "{bad}");
+            }
+        }
+
+        /// `(callback data, time, answer, kept, shorts)`.
+        type Step = (String, i64, &'static str, &'static [u8], &'static [u8]);
+
+        #[test]
+        fn toggle_keep_and_short() {
+            let mut conn = week_setup();
+            let steps: [Step; 4] = [
+                (
+                    k(6),
+                    sat(1, 0),
+                    "#6を動画に入れました。動画: 1,2,3,4,5,6 / ショート: 1,2,3",
+                    &[1, 2, 3, 4, 5, 6],
+                    &[1, 2, 3],
+                ),
+                (
+                    s(4),
+                    sat(1, 1),
+                    "#4をショートにしました。動画: 1,2,3,4,5,6 / ショート: 1,2,3,4",
+                    &[1, 2, 3, 4, 5, 6],
+                    &[1, 2, 3, 4],
+                ),
+                (
+                    s(4),
+                    sat(1, 2),
+                    "#4をショートから外しました。動画: 1,2,3,4,5,6 / ショート: 1,2,3",
+                    &[1, 2, 3, 4, 5, 6],
+                    &[1, 2, 3],
+                ),
+                (
+                    k(6),
+                    sat(1, 3),
+                    "#6を動画から外しました。動画: 1,2,3,4,5 / ショート: 1,2,3",
+                    &[1, 2, 3, 4, 5],
+                    &[1, 2, 3],
+                ),
+            ];
+            for (data, at, text, kept, short) in steps {
+                let effect = press(&mut conn, &data, at);
+                assert!(
+                    matches!(&effect, UpdateEffect::Selected { changed: true, .. }),
+                    "{effect:?}"
+                );
+                assert_eq!(said(&effect), text);
+                assert_eq!(effect.answer().unwrap().callback_query_id, "cb-x");
+                assert_eq!(lists(&conn), (kept.to_vec(), short.to_vec()), "{data}");
+            }
+            let effect = press(&mut conn, &s(5), sat(1, 4));
+            let UpdateEffect::Selected {
+                run_id,
+                position,
+                field,
+                changed,
+                ..
+            } = effect
+            else {
+                panic!("{effect:?}");
+            };
+            assert_eq!(
+                (run_id.0.as_str(), position, field, changed),
+                (WEEK, 5, SelectionField::Short, true)
+            );
+            let rows = rows_of(&conn, WEEK);
+            assert_eq!(rows[3], (4, true, false, "creator".into(), sat(1, 2)));
+            assert_eq!(rows[5], (6, false, false, "creator".into(), sat(1, 3)));
+            assert_eq!(rows[4], (5, true, true, "creator".into(), sat(1, 4)));
+            assert_eq!(rows[6], (7, false, false, "default".into(), date_cutoff()));
+            assert_eq!(rows[0].3, "default", "an untouched row stays the default");
+            // Only presses change rows: no message is edited or queued.
+            assert_eq!(body_text(&conn, WEEK, "week"), None);
+            assert_eq!(body_text(&conn, WEEK, "week-confirm"), None);
+        }
+
+        fn date_cutoff() -> i64 {
+            on(date(), 21, 0)
+        }
+
+        /// Presses `data` and checks it is refused with `text` and changes nothing.
+        fn refused(conn: &mut Connection, data: &str, text: &str) {
+            let before = rows_of(conn, WEEK);
+            let effect = press(conn, data, sat(2, 0));
+            assert!(
+                matches!(&effect, UpdateEffect::Selected { changed: false, .. }),
+                "{effect:?}"
+            );
+            assert_eq!(said(&effect), text, "{data}");
+            assert_eq!(rows_of(conn, WEEK), before, "{data} changed nothing");
+        }
+
+        #[test]
+        fn limits_refuse() {
+            let mut conn = week_setup();
+            press(&mut conn, &k(5), sat(1, 0));
+            assert_eq!(lists(&conn).0, [1, 2, 3, 4]);
+            refused(&mut conn, &k(4), "動画は4本より少なくできません。");
+            press(&mut conn, &k(5), sat(1, 0));
+            press(&mut conn, &k(6), sat(1, 0));
+            assert_eq!(lists(&conn).0, [1, 2, 3, 4, 5, 6]);
+            refused(
+                &mut conn,
+                &k(7),
+                "動画は6本までです。先にほかを外してください。",
+            );
+            press(&mut conn, &s(4), sat(1, 0));
+            press(&mut conn, &s(5), sat(1, 0));
+            assert_eq!(lists(&conn).1, [1, 2, 3, 4, 5]);
+            refused(&mut conn, &s(6), "ショートは5本までです。");
+            press(&mut conn, &s(5), sat(1, 0));
+            press(&mut conn, &s(4), sat(1, 0));
+            assert_eq!(lists(&conn).1, [1, 2, 3]);
+            refused(&mut conn, &s(3), "ショートは3本より少なくできません。");
+        }
+
+        #[test]
+        fn minimums_shrink_to_the_stories_shown() {
+            let mut conn = setup();
+            pair(&conn);
+            add_week_run(&conn, WEEK, &week_doc(date(), 2, 0));
+            assert_eq!(lists(&conn), (vec![1, 2], vec![1, 2]));
+            // Two stories: the effective minimums are two, so nothing drops.
+            refused(&mut conn, &k(1), "動画は2本より少なくできません。");
+            refused(&mut conn, &s(2), "ショートは2本より少なくできません。");
+        }
+
+        #[test]
+        fn short_implies_keep() {
+            let mut conn = week_setup();
+            let effect = press(&mut conn, &s(6), sat(1, 0));
+            assert_eq!(
+                said(&effect),
+                "#6をショートにしました。動画: 1,2,3,4,5,6 / ショート: 1,2,3,6"
+            );
+            assert_eq!(rows_of(&conn, WEEK)[5].3, "creator");
+            // The long video is full: a short that would add a seventh is refused.
+            refused(
+                &mut conn,
+                &s(7),
+                "動画は6本までです。先にほかを外してください。",
+            );
+        }
+
+        #[test]
+        fn drop_unmarks_short() {
+            let mut conn = week_setup();
+            press(&mut conn, &s(4), sat(1, 0));
+            let effect = press(&mut conn, &k(4), sat(1, 1));
+            assert_eq!(
+                said(&effect),
+                "#4を動画から外しました。動画: 1,2,3,5 / ショート: 1,2,3"
+            );
+            assert_eq!(
+                rows_of(&conn, WEEK)[3],
+                (4, false, false, "creator".into(), sat(1, 1))
+            );
+            // Dropping a short when shorts are at their minimum is refused.
+            press(&mut conn, &k(6), sat(1, 2));
+            refused(&mut conn, &k(3), "ショートは3本より少なくできません。");
+        }
+
+        #[test]
+        fn presses_after_deadline_are_refused() {
+            let mut conn = week_setup();
+            add_week_run(
+                &conn,
+                LAST_WEEK,
+                &week_doc(date() - chrono::Days::new(7), 7, 0),
+            );
+            let after = "締め切り後です。動画: 1,2,3,4,5 / ショート: 1,2,3";
+            let check = |conn: &mut Connection, data: &str, at: i64| {
+                let before = (rows_of(conn, WEEK), rows_of(conn, LAST_WEEK));
+                let effect = press(conn, data, at);
+                assert!(
+                    matches!(&effect, UpdateEffect::Refused { .. }),
+                    "{effect:?}"
+                );
+                assert_eq!(said(&effect), after, "{data}");
+                assert_eq!((rows_of(conn, WEEK), rows_of(conn, LAST_WEEK)), before);
+            };
+            // Last week's message, pressed this week.
+            check(&mut conn, &format!("w:{LAST_WEEK}:6:k"), sat(1, 0));
+            // This week's, at and after its deadline.
+            check(&mut conn, &k(6), sat(9, 0));
+            check(&mut conn, &s(1), sat(12, 0));
+            // Before the deadline but after the close.
+            let mut conn = week_setup();
+            press(&mut conn, &k(6), sat(1, 0));
+            conn.execute(
+                "INSERT INTO news_run_selection_close(run_id, source, closed_at)
+                 VALUES (?1, 'creator', ?2)",
+                params![WEEK, sat(1, 1)],
+            )
+            .unwrap();
+            let before = rows_of(&conn, WEEK);
+            let effect = press(&mut conn, &k(6), sat(1, 2));
+            assert!(
+                matches!(&effect, UpdateEffect::Refused { .. }),
+                "{effect:?}"
+            );
+            assert_eq!(
+                said(&effect),
+                "締め切り後です。動画: 1,2,3,4,5,6 / ショート: 1,2,3"
+            );
+            assert_eq!(rows_of(&conn, WEEK), before);
+        }
+
+        #[test]
+        fn unknown_weekly_position_or_run_is_not_found() {
+            let mut conn = week_setup();
+            for data in [k(8), "w:nr_cccccccccccccccccccccccc:1:k".to_string()] {
+                let effect = press(&mut conn, &data, sat(1, 0));
+                assert_eq!(said(&effect), NOT_FOUND, "{data}");
+                assert!(matches!(effect, UpdateEffect::Refused { .. }));
+            }
+            assert_eq!(lists(&conn), (vec![1, 2, 3, 4, 5], vec![1, 2, 3]));
+        }
+
+        #[test]
+        fn daily_pick_on_weekly_run_is_refused() {
+            let mut conn = week_setup();
+            let before = rows_of(&conn, WEEK);
+            let effect = press(&mut conn, &format!("p:{WEEK}:1"), sat(1, 0));
+            assert!(
+                matches!(&effect, UpdateEffect::Refused { .. }),
+                "{effect:?}"
+            );
+            assert_eq!(said(&effect), NOT_FOUND);
+            let picks: i64 = conn
+                .query_row("SELECT count(*) FROM news_run_picks", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(picks, 0);
+            assert_eq!(rows_of(&conn, WEEK), before);
+            assert_eq!(body_text(&conn, WEEK, "pick-confirm"), None);
+        }
+
+        #[test]
+        fn week_press_on_daily_run_is_refused() {
+            let mut conn = week_setup();
+            for data in [format!("w:{RUN}:1:k"), format!("w:{RUN}:2:s")] {
+                let effect = press(&mut conn, &data, jst(5, 0));
+                assert!(
+                    matches!(&effect, UpdateEffect::Refused { .. }),
+                    "{effect:?}"
+                );
+                assert_eq!(said(&effect), NOT_FOUND);
+            }
+            assert!(rows_of(&conn, RUN).is_empty());
+            assert_eq!(pick(&conn), None);
+            // The daily run still takes its own pick.
+            let effect = press(&mut conn, &format!("p:{RUN}:2"), jst(5, 0));
+            assert!(
+                matches!(&effect, UpdateEffect::Picked { position: 2, .. }),
+                "{effect:?}"
+            );
+        }
+
+        #[test]
+        fn week_deadline_closes_with_defaults() {
+            let mut conn = week_setup();
+            let cfg = week_cfg();
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(8, 59)).unwrap(),
+                None
+            );
+            assert_eq!(closed(&conn, WEEK), None);
+            let run = apply_week_deadline(&mut conn, &cfg, sat(9, 0)).unwrap();
+            assert_eq!(run, Some(RunId(WEEK.into())));
+            assert_eq!(closed(&conn, WEEK), Some(("deadline".into(), sat(9, 0))));
+            let text = body_text(&conn, WEEK, "week-confirm").unwrap();
+            assert_eq!(
+                text,
+                "<b>Jplaunch News</b>\n\
+                 締め切りになりました。（既定: 上位5本・上位3本）\n\
+                 動画:\n\
+                 #1 週の話題 1\n\
+                 #2 週の話題 2\n\
+                 #3 週の話題 3\n\
+                 #4 週の話題 4\n\
+                 #5 週の話題 5\n\
+                 ショート: #1, #2, #3"
+            );
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(9, 1)).unwrap(),
+                None
+            );
+            // The daily deadline leaves the weekly run alone, and the reverse.
+            assert_eq!(apply_deadline(&mut conn, &cfg, sat(9, 2)).unwrap(), None);
+            let effect = press(&mut conn, &k(6), sat(9, 3));
+            assert!(matches!(effect, UpdateEffect::Refused { .. }));
+        }
+
+        #[test]
+        fn week_deadline_handles_one_run_per_call() {
+            let mut conn = week_setup();
+            add_week_run(
+                &conn,
+                LAST_WEEK,
+                &week_doc(date() - chrono::Days::new(7), 7, 0),
+            );
+            let cfg = week_cfg();
+            let first = apply_week_deadline(&mut conn, &cfg, sat(9, 0)).unwrap();
+            assert_eq!(first, Some(RunId(WEEK.into())), "the newest first");
+            assert_eq!(closed(&conn, LAST_WEEK), None);
+            let second = apply_week_deadline(&mut conn, &cfg, sat(9, 1)).unwrap();
+            assert_eq!(second, Some(RunId(LAST_WEEK.into())));
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(9, 2)).unwrap(),
+                None
+            );
+        }
+
+        #[test]
+        fn week_deadline_after_presses_is_the_creators() {
+            let mut conn = week_setup();
+            press(&mut conn, &k(6), sat(8, 0));
+            press(&mut conn, &s(6), sat(8, 1));
+            let run = apply_week_deadline(&mut conn, &week_cfg(), sat(9, 0)).unwrap();
+            assert_eq!(run, Some(RunId(WEEK.into())));
+            assert_eq!(closed(&conn, WEEK), Some(("creator".into(), sat(9, 0))));
+            let text = body_text(&conn, WEEK, "week-confirm").unwrap();
+            assert!(
+                text.starts_with("<b>Jplaunch News</b>\n締め切りになりました。（あなたの選択）\n"),
+                "{text}"
+            );
+            assert!(text.contains("\n#6 週の話題 6\n"), "{text}");
+            assert!(text.ends_with("\nショート: #1, #2, #3, #6"), "{text}");
+            assert!(!text.contains("既定"), "{text}");
+        }
+
+        #[test]
+        fn stranger_cannot_toggle() {
+            let mut conn = week_setup();
+            let before = rows_of(&conn, WEEK);
+            let update = parse_update(&json!({"update_id": 9, "callback_query": {
+                "id": "cb-stranger", "data": k(6),
+                "message": {"message_id": 1, "chat": {"id": 31_415_926, "type": "private"}}}}))
+            .unwrap();
+            let effect = apply_update(&mut conn, &desk_cfg(), &update, sat(1, 0)).unwrap();
+            assert_eq!(effect, UpdateEffect::Stranger);
+            assert_eq!(rows_of(&conn, WEEK), before);
+            assert!(!dump(&conn).contains("cb-stranger"));
+        }
+
+        #[test]
+        fn every_message_names_its_show() {
+            let mut conn = week_setup();
+            queue_top3(&conn, RUN, &cfg()).unwrap();
+            queue_problem(&conn, RUN, &cfg(), "a < b").unwrap();
+            queue_week(&conn, WEEK, &week_cfg()).unwrap();
+            queue_week(&conn, WEEK, &week_cfg()).unwrap();
+            let weeks: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM news_telegram_messages WHERE kind = 'week'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(weeks, 1, "queued once");
+            press(&mut conn, &format!("p:{RUN}:2"), jst(5, 0));
+            assert!(
+                apply_week_deadline(&mut conn, &week_cfg(), sat(9, 0))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                body_text(&conn, RUN, "top3")
+                    .unwrap()
+                    .starts_with("<b>AI news</b> ")
+            );
+            assert_eq!(
+                body_text(&conn, RUN, "problem").unwrap(),
+                "AI news\na &lt; b"
+            );
+            assert_eq!(
+                body_text(&conn, RUN, "pick-confirm").unwrap(),
+                "<b>AI news</b>\n<b>#2を深掘りします。</b>\nStory 2"
+            );
+            assert!(
+                body_text(&conn, WEEK, "week")
+                    .unwrap()
+                    .starts_with("<b>Jplaunch News</b> 今週のニュース")
+            );
+            assert!(
+                body_text(&conn, WEEK, "week-confirm")
+                    .unwrap()
+                    .starts_with("<b>Jplaunch News</b>\n")
+            );
+            // The deadline pick names the show too.
+            let mut conn = setup();
+            apply_deadline(&mut conn, &cfg(), six()).unwrap();
+            assert_eq!(
+                body_text(&conn, RUN, "pick-confirm").unwrap(),
+                "<b>AI news</b>\n締め切りになりました。<b>#1を深掘りします。</b>\nStory 1"
+            );
+            // A show name is escaped like the rest of a problem notice.
+            let mut odd = cfg();
+            odd.show_name = "A<B>".into();
+            let conn = setup();
+            queue_problem(&conn, RUN, &odd, "x").unwrap();
+            assert_eq!(body_text(&conn, RUN, "problem").unwrap(), "A&lt;B&gt;\nx");
+        }
+
+        #[test]
+        fn queue_week_needs_a_ranked_weekly_run() {
+            let conn = week_setup();
+            assert!(queue_week(&conn, RUN, &week_cfg()).is_err(), "a daily run");
+            assert!(queue_week(&conn, "nr_dddddddddddddddddddddddd", &week_cfg()).is_err());
+            // The message shows the run's own selections.
+            conn.execute(
+                "UPDATE news_run_selections SET kept = 1, changed_by = 'creator'
+                 WHERE run_id = ?1 AND position = 7",
+                [WEEK],
+            )
+            .unwrap();
+            queue_week(&conn, WEEK, &week_cfg()).unwrap();
+            let text = body_text(&conn, WEEK, "week").unwrap();
+            let marks: Vec<&str> = text.lines().filter(|l| l.starts_with("動画 ")).collect();
+            assert_eq!(marks[6], "動画 ✓  ショート –");
+            assert!(
+                text.contains("\n未確認（公式発表待ち）\n【未確認】公式待ち 1\n"),
+                "{text}"
+            );
+        }
     }
 }

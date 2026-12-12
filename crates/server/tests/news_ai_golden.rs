@@ -133,11 +133,16 @@ fn stored_doc(conn: &Connection, run: &RunId) -> (RankedDoc, i64) {
 fn day_output(conn: &Connection, run: &RunId, cfg: &NewsConfig) -> Value {
     let (doc, deadline) = stored_doc(conn, run);
     let message = telegram::compose_top3(run, &doc, cfg, deadline);
+    assert_eq!(
+        message.rows.len(),
+        1,
+        "the AI message has one row of buttons"
+    );
     json!({
         "ranked": serde_json::to_value(&doc).unwrap(),
         "message": {
             "text": message.text,
-            "buttons": message.buttons.iter().map(|(label, data)| json!({"label": label, "data": data})).collect::<Vec<_>>(),
+            "buttons": message.rows[0].iter().map(|(label, data)| json!({"label": label, "data": data})).collect::<Vec<_>>(),
         },
     })
 }

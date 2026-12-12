@@ -415,7 +415,11 @@ async fn daily_run_end_to_end() {
         top3.starts_with("<b>E2E news</b> 今日の3本（12/11(金)）"),
         "{top3}"
     );
-    assert!(sent[1].contains("#2を深掘りします。"), "{}", sent[1]);
+    assert!(
+        sent[1].starts_with("<b>E2E news</b>\n<b>#2を深掘りします。</b>"),
+        "{}",
+        sent[1]
+    );
     assert!(sent[1].contains("Claude 5 is here"));
 
     let ranked: String = desk
@@ -522,7 +526,7 @@ async fn a_late_start_records_a_missed_run_and_says_so() {
     assert_eq!(
         desk.sent(),
         [
-            "12/11(金) の締め（04:00 JST）にサーバーが動いていませんでした。今日のランキングはありません。"
+            "E2E news\n12/11(金) の締め（04:00 JST）にサーバーが動いていませんでした。今日のランキングはありません。"
         ]
     );
     assert_eq!(desk.tick(jst(12, 6)).await.cutoff, None);
@@ -662,7 +666,13 @@ async fn disabled_config_makes_no_requests() {
         jst(13, 0),
     )
     .unwrap();
-    telegram::queue_problem(&desk.conn(), &run.0, "queued while off").unwrap();
+    telegram::queue_problem(
+        &desk.conn(),
+        &run.0,
+        &NewsConfig::disabled_default(),
+        "queued while off",
+    )
+    .unwrap();
     desk.stub
         .lock()
         .unwrap()
@@ -762,7 +772,13 @@ async fn status_and_preview_endpoints() {
         at,
     )
     .unwrap();
-    telegram::queue_problem(&desk.conn(), &missed.0, "missed").unwrap();
+    telegram::queue_problem(
+        &desk.conn(),
+        &missed.0,
+        &NewsConfig::disabled_default(),
+        "missed",
+    )
+    .unwrap();
     let report = desk.tick(at).await;
     assert_eq!((report.polled, report.cutoff), (3, None), "{report:?}");
 

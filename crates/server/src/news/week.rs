@@ -12,7 +12,7 @@ use super::rank::{
     self, Candidate, ItemRef, MAX_STORIES, Prepared, RunId, SourceProblem, Tier, item_ref, tier,
 };
 use super::schedule::pick_deadline;
-use super::shows::{CategorySpec, PublisherRule, RankingSpec, ShowDef, SpreadSpec};
+use super::shows::{CategorySpec, PublisherRule, RankingSpec, SelectionSpec, ShowDef, SpreadSpec};
 
 pub const SCHEMA: &str = "news-week/v1";
 /// At most this many unconfirmed stories are listed.
@@ -411,6 +411,91 @@ pub fn selections(conn: &Connection, run_id: &str) -> Result<Vec<Selection>, New
         });
     }
     Ok(out)
+}
+
+/// Which mark a weekly button changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionField {
+    /// In or out of the long video.
+    Keep,
+    /// A short or not.
+    Short,
+}
+
+/// What a press did to a run's selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Toggle {
+    /// Every row of the run after the press.
+    Changed(Vec<Selection>),
+    /// Why the press was refused. Nothing changed.
+    Refused(String),
+}
+
+/// Flips one mark of the story at `position` within the show's limits and
+/// stores the rows it changed as the creator's. The minimums are at most the
+/// number of stories shown. A short is always kept, so marking a dropped
+/// story as a short also keeps it, and dropping a short also unmarks it; when
+/// that second change breaks a limit, the press is refused and nothing
+/// changes. Deadlines are the caller's.
+pub fn toggle(
+    conn: &Connection,
+    run_id: &str,
+    position: u8,
+    field: SelectionField,
+    limits: &SelectionSpec,
+    now: i64,
+) -> Result<Toggle, NewsError> {
+    let mut rows = selections(conn, run_id)?;
+    let Some(at) = rows.iter().position(|s| s.position == position) else {
+        return Ok(Toggle::Refused(super::telegram::NOT_FOUND.to_string()));
+    };
+    let shown = u8::try_from(rows.len()).unwrap_or(u8::MAX);
+    let keep_min = limits.keep_min.min(shown);
+    let shorts_min = limits.shorts_min.min(shown);
+    let count =
+        |rows: &[Selection], f: fn(&Selection) -> bool| rows.iter().filter(|s| f(s)).count();
+    let kept = count(&rows, |s| s.kept);
+    let shorts = count(&rows, |s| s.short);
+    let row = rows[at];
+    let (new_kept, new_short) = match field {
+        SelectionField::Keep if row.kept => (false, false),
+        SelectionField::Keep => (true, false),
+        SelectionField::Short if row.short => (true, false),
+        SelectionField::Short => (true, true),
+    };
+    let after = |total: usize, was: bool, now: bool| total - usize::from(was) + usize::from(now);
+    let kept_after = after(kept, row.kept, new_kept);
+    let shorts_after = after(shorts, row.short, new_short);
+    let refusal = if kept_after > kept && kept_after > usize::from(limits.keep_max) {
+        Some(format!(
+            "動画は{}本までです。先にほかを外してください。",
+            limits.keep_max
+        ))
+    } else if kept_after < kept && kept_after < usize::from(keep_min) {
+        Some(format!("動画は{keep_min}本より少なくできません。"))
+    } else if shorts_after > shorts && shorts_after > usize::from(limits.shorts_max) {
+        Some(format!("ショートは{}本までです。", limits.shorts_max))
+    } else if shorts_after < shorts && shorts_after < usize::from(shorts_min) {
+        Some(format!("ショートは{shorts_min}本より少なくできません。"))
+    } else {
+        None
+    };
+    if let Some(text) = refusal {
+        return Ok(Toggle::Refused(text));
+    }
+    conn.execute(
+        "UPDATE news_run_selections SET kept = ?3, short = ?4, changed_by = 'creator',
+            updated_at = ?5
+         WHERE run_id = ?1 AND position = ?2",
+        params![run_id, position, new_kept, new_short, now],
+    )?;
+    rows[at] = Selection {
+        position,
+        kept: new_kept,
+        short: new_short,
+        by_creator: true,
+    };
+    Ok(Toggle::Changed(rows))
 }
 
 #[cfg(test)]
