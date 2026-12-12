@@ -54,6 +54,14 @@ fn anchor_text(anchor: &Handle) -> String {
         .collect()
 }
 
+/// Whether `path` is the prefix or lies below it, by whole path segments.
+fn path_under(path: &str, prefix: &str) -> bool {
+    match path.strip_prefix(prefix) {
+        None => false,
+        Some(rest) => rest.is_empty() || prefix.ends_with('/') || rest.starts_with('/'),
+    }
+}
+
 /// The links of a news-list page that lie under `prefix`, in document order.
 /// A link is resolved against `base` and canonicalized; it must share the
 /// prefix's scheme, host and port and start with its path. The listing page
@@ -65,8 +73,8 @@ pub fn listing_links(html: &str, base: &Url, prefix: &Url) -> Vec<(Url, String)>
         return Vec::new();
     };
     let page = canonical_url(base.as_str());
-    // Links are canonical (no `www.`), so the prefix's host is too; its path
-    // stays as written so `/news/` does not also match `/newsletter`.
+    // Links are canonical (no `www.`), so the prefix's host is too. The path
+    // match is by segment: `/news` matches `/news` and `/news/x`, not `/newsletter`.
     let Some(prefix_host) =
         canonical_url(prefix.as_str()).and_then(|p| p.host_str().map(str::to_owned))
     else {
@@ -89,7 +97,7 @@ pub fn listing_links(html: &str, base: &Url, prefix: &Url) -> Vec<(Url, String)>
                 && url.scheme() == prefix.scheme()
                 && url.host_str() == Some(prefix_host.as_str())
                 && url.port_or_known_default() == prefix.port_or_known_default()
-                && url.path().starts_with(prefix.path())
+                && path_under(url.path(), prefix.path())
                 && page.as_ref() != Some(&url)
             {
                 let text = anchor_text(&node);
@@ -142,8 +150,14 @@ pub async fn poll_page(
                 "robots.txt disallows the page".to_string(),
             ));
         }
+        // The server answered robots.txt with a 5xx, so it is reachable and
+        // the page may not be read. Like capture, defer without recording a
+        // failure: the source waits one idle interval and is asked again.
         Robots::Unavailable { .. } => {
-            fail("robots-unavailable")?;
+            conn_factory()?.execute(
+                "UPDATE news_sources SET next_poll_at = ?2 + 60 * poll_idle_minutes WHERE id = ?1",
+                params![src.id, now],
+            )?;
             return Err(NewsError::Invalid("robots.txt is unavailable".to_string()));
         }
     }
@@ -296,6 +310,19 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn prefix_matches_whole_segments() {
+        let base = Url::parse("https://example.go.jp/news").unwrap();
+        let prefix = Url::parse("https://example.go.jp/news").unwrap();
+        let html =
+            r#"<a href="/newsletter">Letter</a><a href="/news/x">In</a><a href="/news">Same</a>"#;
+        let found: Vec<String> = listing_links(html, &base, &prefix)
+            .into_iter()
+            .map(|(url, _)| url.path().to_string())
+            .collect();
+        assert_eq!(found, ["/news/x"]);
     }
 
     #[test]

@@ -215,3 +215,47 @@ async fn robots_disallow_fails_without_fetching_the_page() {
     assert_eq!(w.source_error(), (1, Some("robots-blocked".to_string())));
     assert_eq!(w.count("news_page_links"), 0);
 }
+
+#[tokio::test]
+async fn a_304_keeps_the_validators_and_the_next_request_sends_them() {
+    let mut w = Watch::new().await;
+    w.set_page(listing(&[("/kankocho/news/a.html", "First")]));
+    w.stub
+        .lock()
+        .unwrap()
+        .etags
+        .insert(PATH.into(), "\"v1\"".into());
+    w.poll(1_000).await.unwrap();
+    let etag = |w: &Watch| -> Option<String> {
+        w.conn()
+            .query_row("SELECT etag FROM news_sources", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(etag(&w).as_deref(), Some("\"v1\""));
+    let out = w.poll(100_000).await.unwrap();
+    assert!(out.not_modified);
+    assert_eq!(etag(&w).as_deref(), Some("\"v1\""), "a 304 keeps the etag");
+    assert_eq!(w.source_error(), (0, None));
+    let out = w.poll(200_000).await.unwrap();
+    assert!(out.not_modified);
+    let sent = w.stub.lock().unwrap().sent_validators.clone();
+    assert_eq!(sent[0], None);
+    assert_eq!(sent[1].as_deref(), Some("\"v1\""));
+    assert_eq!(sent[2].as_deref(), Some("\"v1\""));
+}
+
+#[tokio::test]
+async fn a_robots_server_error_defers_without_a_failure() {
+    let mut w = Watch::new().await;
+    w.set_page(listing(&[("/kankocho/news/a.html", "First")]));
+    // 5xx on robots.txt: down the path through the stub's down set.
+    w.stub.lock().unwrap().down.insert("/robots.txt".into());
+    assert!(w.poll(1_000).await.is_err());
+    assert_eq!(w.requests(PATH), 0);
+    assert_eq!(w.source_error(), (0, None), "no failure is recorded");
+    let next: i64 = w
+        .conn()
+        .query_row("SELECT next_poll_at FROM news_sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(next, 1_000 + 360 * 60, "deferred, not stuck due");
+}

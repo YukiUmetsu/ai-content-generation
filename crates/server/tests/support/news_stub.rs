@@ -22,6 +22,10 @@ pub struct Stub {
     pub down: HashSet<String>,
     /// The robots.txt text; absent means everything is allowed.
     pub robots: Option<String>,
+    /// An ETag per page path; a matching If-None-Match gets a 304.
+    pub etags: HashMap<String, String>,
+    /// The If-None-Match header of each page request, in order.
+    pub sent_validators: Vec<Option<String>>,
     /// Hacker News search replies by the queried URL.
     pub hn: HashMap<String, String>,
     pub sent: Vec<Value>,
@@ -38,6 +42,11 @@ pub fn reply(content_type: &'static str, body: String) -> Response {
 pub async fn serve(State(stub): State<Shared>, request: axum::extract::Request) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
+    let if_none_match = request
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body = request
         .into_body()
         .collect()
@@ -66,6 +75,9 @@ pub async fn serve(State(stub): State<Shared>, request: axum::extract::Request) 
             json!({"ok": true, "result": result}).to_string(),
         );
     }
+    if path == "/robots.txt" && stub.down.contains(&path) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
+    }
     if path == "/robots.txt" {
         let text = stub
             .robots
@@ -90,8 +102,22 @@ pub async fn serve(State(stub): State<Shared>, request: axum::extract::Request) 
     if let Some(feed) = stub.feeds.get(&path) {
         return reply("application/rss+xml", feed.clone());
     }
-    if let Some(page) = stub.pages.get(&path) {
-        return reply("text/html; charset=utf-8", page.clone());
+    if let Some(page) = stub.pages.get(&path).cloned() {
+        stub.sent_validators.push(if_none_match.clone());
+        if let Some(etag) = stub.etags.get(&path) {
+            if if_none_match.as_deref() == Some(etag.as_str()) {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+            return (
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::ETAG, etag.as_str()),
+                ],
+                page,
+            )
+                .into_response();
+        }
+        return reply("text/html; charset=utf-8", page);
     }
     (StatusCode::NOT_FOUND, "missing").into_response()
 }

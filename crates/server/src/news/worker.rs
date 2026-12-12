@@ -860,6 +860,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_sources_count_toward_the_offline_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("news.db");
+        let mut conn = crate::db::open(&path).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        // Feeds and pages interleaved, all on a dead port.
+        let specs: Vec<_> = ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|id| {
+                let mut spec = dead_source(id);
+                if matches!(id, "b" | "d" | "f") {
+                    spec.kind = sources::SourceKind::PageWatch;
+                    spec.link_prefix = Some(spec.url.clone());
+                }
+                spec
+            })
+            .collect();
+        sources::seed_ai(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
+        drop(conn);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let dead = url::Url::parse("http://127.0.0.1:1/").unwrap();
+        let deps = NewsDeps::for_testing(dead.clone(), dead).unwrap();
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let mut report = TickReport::off(1_000);
+        poll_feeds(
+            &runtime,
+            &factory,
+            &deps,
+            &DeskConfig::disabled_default(),
+            1_000,
+            &mut report,
+        )
+        .await;
+        assert_eq!((report.polled, report.poll_failures), (3, 3));
+        let kinds: Vec<(String, Option<String>)> = factory()
+            .unwrap()
+            .prepare("SELECT id, last_error_kind FROM news_sources ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (id, kind) in &kinds {
+            let asked = matches!(id.as_str(), "a" | "b" | "c");
+            assert_eq!(kind.as_deref(), asked.then_some("network"), "{id}");
+        }
+    }
+
+    #[tokio::test]
     async fn three_network_failures_in_a_row_end_the_ticks_polls() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("news.db");
