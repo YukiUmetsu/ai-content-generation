@@ -463,15 +463,33 @@ mod tests {
         bad("news-desk-config/v2", "news-desk-config/v3");
     }
 
+    /// V2 with one source added to the Jplaunch show: an AI source's id and
+    /// the given URL.
+    fn v2_with_shared_add(url: &str) -> String {
+        let ai = &shows::builtin_show(AI_SHOW).unwrap().sources[0];
+        let mut value: serde_json::Value = serde_json::from_str(V2).unwrap();
+        value["shows"][JPLAUNCH_SHOW]["sources"] = serde_json::json!({
+            "add": [{
+                "id": ai.id, "name": ai.name, "url": url, "role": "official",
+                "language": ai.language, "capturePages": ai.capture_pages,
+                "pollActiveMinutes": ai.poll_active_minutes,
+                "pollIdleMinutes": ai.poll_idle_minutes
+            }]
+        });
+        value.to_string()
+    }
+
     #[test]
     fn added_source_must_match_a_shared_one() {
-        // Re-adding an AI source id with another URL is fine inside one show.
-        let first = &shows::builtin_show(AI_SHOW).unwrap().sources[0];
-        let add = format!(
-            "\"add\": [{{\"id\":\"{}\",\"name\":\"n\",\"url\":\"https://other.example/f\",\"role\":\"official\",\"language\":\"en\",\"capturePages\":true,\"pollActiveMinutes\":10,\"pollIdleMinutes\":60}}]",
-            first.id
+        let ai = &shows::builtin_show(AI_SHOW).unwrap().sources[0];
+        // The same fetch definition in both shows is one source: accepted.
+        assert!(load_text(&v2_with_shared_add(&ai.url)).is_ok());
+        // The same id with another URL would be two different fetches.
+        let err = load_text(&v2_with_shared_add("https://other.example/f")).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid(m) if m.contains(&ai.id)),
+            "{err}"
         );
-        assert!(load_text(&V2.replace("\"add\": []", &add)).is_ok());
     }
 
     #[test]

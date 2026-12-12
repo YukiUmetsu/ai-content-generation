@@ -141,7 +141,6 @@ fn failure_text(kind: Option<&str>) -> &'static str {
     }
 }
 
-/// The next cutoff at or after `now`, in JST and the creator's zone.
 /// The AI show's settings; the status API still reports only that show.
 fn ai_show(desk: DeskConfig) -> NewsConfig {
     desk.show(AI_SHOW)
@@ -149,6 +148,7 @@ fn ai_show(desk: DeskConfig) -> NewsConfig {
         .unwrap_or_else(NewsConfig::disabled_default)
 }
 
+/// The next cutoff at or after `now`, in JST and the creator's zone.
 fn next_cutoff(cfg: &NewsConfig, now: i64) -> NextCutoff {
     let today = jst_date(now);
     let mut at = cutoff_at(today, cfg.cutoff_jst);
