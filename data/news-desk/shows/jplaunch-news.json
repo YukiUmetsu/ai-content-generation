@@ -1,0 +1,157 @@
+{
+  "schema": "news-show/v1",
+  "id": "jplaunch-news",
+  "name": "Jplaunch News",
+  "cadence": "weekly",
+  "messageLanguage": "ja",
+  "roles": [
+    "official",
+    "transport",
+    "issuer",
+    "trade_press",
+    "english_press",
+    "anime_press",
+    "release_wire",
+    "safety"
+  ],
+  "signals": [],
+  "cluster": {
+    "japaneseTerms": true,
+    "stopTerms": []
+  },
+  "primaryDomains": [
+    "go.jp",
+    "lg.jp",
+    "westjr.co.jp",
+    "seibu-group.co.jp",
+    "tokyometro.jp"
+  ],
+  "ranking": {
+    "officialRoles": [
+      "official",
+      "transport",
+      "issuer",
+      "safety"
+    ],
+    "publisherRoles": [
+      "trade_press",
+      "english_press",
+      "anime_press"
+    ],
+    "coverageRoles": [],
+    "tierAPublishers": 1,
+    "tierCMinPublishers": 2,
+    "signalTierAPerHour": null,
+    "recencyAnyItem": true
+  },
+  "categories": [
+    {
+      "id": "travel_rules",
+      "label": "ルール",
+      "keywords": [
+        "免税",
+        "JESTA",
+        "ビザ",
+        "査証",
+        "入国",
+        "宿泊税",
+        "出国税",
+        "Visit Japan Web",
+        "visa",
+        "tax-free"
+      ],
+      "requiresPrimary": true
+    },
+    {
+      "id": "seasonal",
+      "label": "季節",
+      "keywords": [
+        "桜",
+        "紅葉",
+        "開花",
+        "見頃",
+        "花火",
+        "イルミネーション",
+        "cherry blossom",
+        "autumn leaves"
+      ]
+    },
+    {
+      "id": "anime",
+      "label": "アニメ",
+      "keywords": [
+        "アニメ",
+        "劇場版",
+        "声優",
+        "anime"
+      ],
+      "roles": [
+        "anime_press"
+      ],
+      "withoutPrimary": {
+        "roles": [
+          "anime_press"
+        ],
+        "atLeast": 2
+      }
+    },
+    {
+      "id": "transport",
+      "label": "交通",
+      "keywords": [
+        "新幹線",
+        "運賃",
+        "運休",
+        "ダイヤ改正",
+        "Suica",
+        "ICカード",
+        "JR Pass"
+      ],
+      "roles": [
+        "transport"
+      ]
+    },
+    {
+      "id": "sightseeing",
+      "label": "観光",
+      "keywords": [
+        "観光",
+        "開業",
+        "新施設",
+        "美術館",
+        "世界遺産",
+        "ライトアップ",
+        "テーマパーク",
+        "sightseeing"
+      ]
+    },
+    {
+      "id": "other",
+      "label": "その他"
+    }
+  ],
+  "spread": {
+    "top": 7,
+    "maxPerCategory": 3,
+    "mustInclude": [
+      "travel_rules",
+      "sightseeing"
+    ],
+    "within": 5
+  },
+  "selection": {
+    "keepDefault": 5,
+    "keepMin": 4,
+    "keepMax": 6,
+    "shortsDefault": 3,
+    "shortsMin": 3,
+    "shortsMax": 5
+  },
+  "defaults": {
+    "cutoffWeekday": "fri",
+    "cutoffJst": "21:00",
+    "pickDeadlineJst": "09:00",
+    "topN": 7
+  },
+  "sources": []
+}

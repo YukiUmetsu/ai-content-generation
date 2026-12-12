@@ -429,11 +429,7 @@ fn prepare(conn: &Connection, cfg: &NewsConfig, cutoff: i64) -> Result<Prepared,
     let window_start = window_start(conn, cutoff)?;
     let items = load_items(conn, cutoff.saturating_sub(LOOKBACK_SECONDS), cutoff)?;
     let prev_shown = load_prev_shown(conn, cutoff, cfg.top_n)?;
-    let stop: BTreeSet<String> = sources::defaults()
-        .cluster_stop_terms
-        .iter()
-        .cloned()
-        .collect();
+    let stop: BTreeSet<String> = cfg.def.cluster.stop_terms.iter().cloned().collect();
     let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
     ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
     let mut candidates: Vec<Candidate> = cluster(&ordered, &stop, LOOKBACK_SECONDS)
@@ -868,7 +864,7 @@ mod tests {
             id: id.into(),
             name: format!("Source {id}"),
             url: format!("https://{id}.example/feed"),
-            lens: lens.into(),
+            role: lens.into(),
             language: "en".into(),
             capture_pages: false,
             poll_active_minutes: 10,
@@ -877,6 +873,9 @@ mod tests {
             standalone: true,
             unconfirmed: false,
             note: None,
+            kind: crate::news::sources::SourceKind::Feed,
+            link_prefix: None,
+            keywords: Vec::new(),
         }
     }
 

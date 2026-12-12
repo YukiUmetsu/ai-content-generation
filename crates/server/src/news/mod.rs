@@ -8,6 +8,7 @@ pub mod rank;
 pub mod robots;
 pub mod safe_http;
 pub mod schedule;
+pub mod shows;
 pub mod signals;
 pub mod sources;
 pub mod telegram;

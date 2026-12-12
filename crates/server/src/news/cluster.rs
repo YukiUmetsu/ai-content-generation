@@ -318,7 +318,6 @@ pub fn cluster(items: &[ClusterItem], stop: &BTreeSet<String>, window_secs: i64)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::news::sources;
 
     const WINDOW: i64 = 72 * 3600;
 
@@ -327,8 +326,10 @@ mod tests {
     }
 
     fn real_stop() -> BTreeSet<String> {
-        sources::defaults()
-            .cluster_stop_terms
+        crate::news::shows::builtin_show(crate::news::shows::AI_SHOW)
+            .unwrap()
+            .cluster
+            .stop_terms
             .iter()
             .map(|t| t.to_lowercase())
             .collect()
@@ -500,8 +501,10 @@ mod tests {
     }
 
     fn raw_stop() -> BTreeSet<String> {
-        sources::defaults()
-            .cluster_stop_terms
+        crate::news::shows::builtin_show(crate::news::shows::AI_SHOW)
+            .unwrap()
+            .cluster
+            .stop_terms
             .iter()
             .cloned()
             .collect()

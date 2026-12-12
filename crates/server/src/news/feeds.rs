@@ -261,7 +261,7 @@ mod tests {
             id: "s1".into(),
             name: "Source".into(),
             url: url.into(),
-            lens: "official".into(),
+            role: "official".into(),
             language: "en".into(),
             capture_pages: true,
             poll_active_minutes: 10,
@@ -270,6 +270,9 @@ mod tests {
             standalone: true,
             unconfirmed: false,
             note: None,
+            kind: crate::news::sources::SourceKind::Feed,
+            link_prefix: None,
+            keywords: Vec::new(),
         }
     }
 

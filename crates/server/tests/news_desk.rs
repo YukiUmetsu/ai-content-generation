@@ -182,11 +182,13 @@ impl Desk {
     }
 
     fn write_config(&self, enabled: bool, add: &[Value]) {
-        let disable: Vec<&str> = sources::defaults()
-            .sources
-            .iter()
-            .map(|s| s.id.as_str())
-            .collect();
+        let disable: Vec<&str> =
+            contentgen_server::news::shows::builtin_show(contentgen_server::news::shows::AI_SHOW)
+                .unwrap()
+                .sources
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect();
         let config = json!({
             "schema": "news-desk-config/v1",
             "enabled": enabled,

@@ -25,7 +25,7 @@ Setting `"enabled": true` is your approval for these external calls:
 
 | Where | Why |
 |---|---|
-| The feeds in [`default_sources.json`](../crates/server/src/news/default_sources.json), plus any you add | Read headlines and links |
+| The feeds in [`jp-ai-news.json`](../data/news-desk/shows/jp-ai-news.json), plus any you add | Read headlines and links |
 | Article pages from those feeds, and each site's `robots.txt` | Keep the source text and its links |
 | `hn.algolia.com` | Hacker News points for each candidate at the cutoff |
 | `api.telegram.org` | Send the messages and read your button presses |
@@ -56,7 +56,7 @@ The file is `news-desk/config.json` next to the database. With the default datab
 - `creatorTimeZone` is used only to show times. Messages show your local time and JST.
 - A file that cannot be read keeps the desk off. `pnpm news status` shows the error.
 
-**Sources.** `disable` lists ids from `default_sources.json` to stop polling. `add` lists new sources.
+**Sources.** `disable` lists ids from `data/news-desk/shows/jp-ai-news.json` to stop polling. `add` lists new sources.
 
 An `add` entry with the id of a default **replaces that whole source**. It does not merge with the default. Restate every field you want to keep. If you leave out `standalone` or `unconfirmed`, they fall back to `true` and `false`. For example, replacing `testingcatalog` without `"unconfirmed": true` would make its leak reports look confirmed.
 

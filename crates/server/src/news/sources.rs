@@ -1,7 +1,6 @@
 //! Source list, seeding and the polling schedule.
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use chrono::{NaiveTime, Timelike};
 use rusqlite::{Connection, params};
@@ -15,11 +14,22 @@ pub struct SourceSpec {
     pub id: String,
     pub name: String,
     pub url: String,
-    pub lens: String,
+    /// This show's role for the source. `lens` is the #163 spelling.
+    #[serde(alias = "lens")]
+    pub role: String,
     pub language: String,
     pub capture_pages: bool,
     pub poll_active_minutes: i64,
     pub poll_idle_minutes: i64,
+    #[serde(default)]
+    pub kind: SourceKind,
+    /// A watched page lists links; only those under this prefix (on the
+    /// page's own host) are followed.
+    #[serde(default)]
+    pub link_prefix: Option<String>,
+    /// Words that put a watched page's link text in this show's scope.
+    #[serde(default)]
+    pub keywords: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// False for a feed whose items back up a story but never make one alone.
@@ -34,6 +44,16 @@ pub struct SourceSpec {
     pub note: Option<String>,
 }
 
+/// How a source is read. JSON `feed` | `pageWatch`; SQL spelling is the
+/// storage layer's concern.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceKind {
+    #[default]
+    Feed,
+    PageWatch,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -45,23 +65,6 @@ pub struct SourceOverrides {
     pub disable: Vec<String>,
     #[serde(default)]
     pub add: Vec<SourceSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DefaultSources {
-    pub sources: Vec<SourceSpec>,
-    pub primary_domains: Vec<String>,
-    pub cluster_stop_terms: Vec<String>,
-}
-
-/// The built-in list, parsed once from the embedded JSON.
-pub fn defaults() -> &'static DefaultSources {
-    static DEFAULTS: OnceLock<DefaultSources> = OnceLock::new();
-    DEFAULTS.get_or_init(|| {
-        serde_json::from_str(include_str!("default_sources.json"))
-            .expect("default_sources.json is valid")
-    })
 }
 
 const MAX_BACKOFF_SECONDS: i64 = 12 * 3600;
@@ -116,7 +119,7 @@ pub fn seed(
                 spec.id,
                 spec.name,
                 spec.url,
-                spec.lens,
+                spec.role,
                 spec.language,
                 spec.capture_pages,
                 spec.enabled && !disabled.contains(spec.id.as_str()),
@@ -251,6 +254,10 @@ mod tests {
     use super::*;
     use crate::db;
 
+    fn ai() -> &'static crate::news::shows::ShowDef {
+        crate::news::shows::builtin_show(crate::news::shows::AI_SHOW).unwrap()
+    }
+
     fn conn() -> Connection {
         let mut conn = db::open_in_memory().unwrap();
         db::migrate(&mut conn).unwrap();
@@ -262,11 +269,14 @@ mod tests {
             id: id.into(),
             name: format!("Source {id}"),
             url: format!("https://{id}.example/feed"),
-            lens: "official".into(),
+            role: "official".into(),
             language: "en".into(),
             capture_pages: true,
             poll_active_minutes: 10,
             poll_idle_minutes: 60,
+            kind: SourceKind::Feed,
+            link_prefix: None,
+            keywords: Vec::new(),
             enabled: true,
             standalone: true,
             unconfirmed: false,
@@ -276,7 +286,7 @@ mod tests {
 
     #[test]
     fn default_sources_parse_and_ids_are_unique() {
-        let d = defaults();
+        let d = ai();
         let mut ids: Vec<_> = d.sources.iter().map(|s| s.id.as_str()).collect();
         let total = ids.len();
         ids.sort_unstable();
@@ -284,7 +294,7 @@ mod tests {
         assert_eq!(ids.len(), total);
         assert!(total >= 45);
         for s in &d.sources {
-            let (active, idle) = if s.lens == "official" || s.unconfirmed {
+            let (active, idle) = if s.role == "official" || s.unconfirmed {
                 (10, 60)
             } else {
                 (30, 120)
@@ -303,7 +313,7 @@ mod tests {
             );
         }
         assert!(d.primary_domains.contains(&"openai.com".to_string()));
-        assert!(d.cluster_stop_terms.contains(&"ceo".to_string()));
+        assert!(d.cluster.stop_terms.contains(&"ceo".to_string()));
         // Every default row satisfies the table CHECKs.
         let mut c = conn();
         seed(&mut c, &d.sources, &SourceOverrides::default()).unwrap();
@@ -315,7 +325,7 @@ mod tests {
 
     #[test]
     fn default_sources_mark_roles() {
-        let find = |id: &str| defaults().sources.iter().find(|s| s.id == id).unwrap();
+        let find = |id: &str| ai().sources.iter().find(|s| s.id == id).unwrap();
         assert!(!find("claude-code-releases").standalone);
         assert!(find("testingcatalog").unconfirmed);
         assert!(find("testingcatalog").standalone);
@@ -357,10 +367,10 @@ mod tests {
 
     #[test]
     fn every_default_url_is_https_unless_disabled() {
-        for s in &defaults().sources {
+        for s in &ai().sources {
             assert!(!s.enabled || s.url.starts_with("https://"), "{}", s.id);
         }
-        let disabled: Vec<_> = defaults().sources.iter().filter(|s| !s.enabled).collect();
+        let disabled: Vec<_> = ai().sources.iter().filter(|s| !s.enabled).collect();
         assert_eq!(disabled.len(), 1);
         assert!(disabled[0].note.is_some());
     }
@@ -432,7 +442,7 @@ mod tests {
     fn due_puts_official_sources_first() {
         let mut c = conn();
         let press = |id: &str| SourceSpec {
-            lens: "us_press".into(),
+            role: "us_press".into(),
             ..spec(id)
         };
         seed(

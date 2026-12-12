@@ -15,8 +15,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::config::NewsConfig;
+use super::config::{DeskConfig, NewsConfig};
 use super::schedule::{creator_local, cutoff_at, jst_date};
+use super::shows::AI_SHOW;
 use super::worker::{TelegramPoll, TickReport};
 use super::{NewsError, rank, sources, telegram};
 use crate::error::ApiError;
@@ -141,6 +142,13 @@ fn failure_text(kind: Option<&str>) -> &'static str {
 }
 
 /// The next cutoff at or after `now`, in JST and the creator's zone.
+/// The AI show's settings; the status API still reports only that show.
+fn ai_show(desk: DeskConfig) -> NewsConfig {
+    desk.show(AI_SHOW)
+        .cloned()
+        .unwrap_or_else(NewsConfig::disabled_default)
+}
+
 fn next_cutoff(cfg: &NewsConfig, now: i64) -> NextCutoff {
     let today = jst_date(now);
     let mut at = cutoff_at(today, cfg.cutoff_jst);
@@ -233,7 +241,7 @@ fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
 async fn status(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
     let at = now();
     let (cfg, config_error) = match state.news().config() {
-        Ok(cfg) => (cfg, None),
+        Ok(desk) => (ai_show(desk), None),
         Err(err) => (NewsConfig::disabled_default(), Some(err.to_string())),
     };
     let last_tick = state.news().last_tick();
@@ -289,7 +297,10 @@ async fn pairing(
             message: "Pairing requires X-Contentgen-News: local-only".into(),
         });
     }
-    let enabled = state.news().config().is_ok_and(|cfg| cfg.enabled);
+    let enabled = state
+        .news()
+        .config()
+        .is_ok_and(|desk| ai_show(desk).enabled);
     let at = now();
     let code = with_db(state, move |conn| {
         let paired: bool = conn
@@ -382,9 +393,13 @@ async fn latest_run(State(state): State<AppState>) -> Result<Json<LatestRun>, Ap
 /// What a cutoff now would rank. Reads the database only: no Hacker News,
 /// no feed, no write.
 async fn preview(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let cfg = state.news().config().map_err(|err| ApiError::Unavailable {
-        message: err.to_string(),
-    })?;
+    let cfg = state
+        .news()
+        .config()
+        .map(ai_show)
+        .map_err(|err| ApiError::Unavailable {
+            message: err.to_string(),
+        })?;
     let at = now();
     let doc = with_db(state, move |conn| {
         rank::preview(conn, &cfg, at).map_err(|_| unavailable())

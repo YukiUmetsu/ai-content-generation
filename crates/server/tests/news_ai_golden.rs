@@ -13,6 +13,7 @@ use contentgen_server::news::config::NewsConfig;
 use contentgen_server::news::feeds::{self, ParsedEntry};
 use contentgen_server::news::rank::{self, RankedDoc, RunId};
 use contentgen_server::news::schedule::{cutoff_at, pick_deadline};
+use contentgen_server::news::shows::{self, AI_SHOW};
 use contentgen_server::news::{NewsDeps, NewsError, sources, telegram};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -50,7 +51,7 @@ fn day_base(day: u32) -> i64 {
 }
 
 fn store_day(conn: &mut Connection, items: &[Item], day: u32) {
-    let defaults = sources::defaults();
+    let defaults = shows::builtin_show(AI_SHOW).unwrap();
     for item in items.iter().filter(|i| i.day == day) {
         let spec = defaults
             .sources
@@ -151,7 +152,7 @@ async fn ai_show_output_is_frozen() {
     db::migrate(&mut conn).unwrap();
     sources::seed(
         &mut conn,
-        &sources::defaults().sources,
+        &shows::builtin_show(AI_SHOW).unwrap().sources,
         &sources::SourceOverrides::default(),
     )
     .unwrap();

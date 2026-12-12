@@ -19,9 +19,10 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use super::config::{self, NewsConfig};
+use super::config::{self, DeskConfig, NewsConfig};
 use super::robots::RobotsCache;
 use super::schedule::{self, CutoffAction};
+use super::shows::AI_SHOW;
 use super::{NewsDeps, NewsError, capture, feeds, rank, sources, telegram};
 use crate::credentials::{CredentialError, ProviderCredentials, ProviderId};
 use crate::db::DbError;
@@ -126,7 +127,7 @@ impl NewsRuntime {
 
     /// The config as the worker reads it. A missing file is the disabled
     /// default.
-    pub fn config(&self) -> Result<NewsConfig, NewsError> {
+    pub fn config(&self) -> Result<DeskConfig, NewsError> {
         config::load(&self.config_path).map_err(|e| NewsError::Config(e.to_string()))
     }
 
@@ -284,7 +285,11 @@ fn open(state: &AppState) -> Result<Connection, NewsError> {
 /// so a dead feed never blocks the cutoff.
 pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickReport, NewsError> {
     let runtime = state.news();
-    let cfg = runtime.config()?;
+    let desk = runtime.config()?;
+    let cfg = desk
+        .show(AI_SHOW)
+        .cloned()
+        .expect("the AI show is built in");
     let mut report = TickReport::off(now);
     if !cfg.enabled {
         // A late run waiting when the desk was turned off does not resume
@@ -307,8 +312,8 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     };
     let factory = || open(state);
 
-    if let Err(err) = factory()
-        .and_then(|mut conn| sources::seed(&mut conn, &sources::defaults().sources, &cfg.sources))
+    if let Err(err) =
+        factory().and_then(|mut conn| sources::seed(&mut conn, &cfg.def.sources, &cfg.sources))
     {
         report.failed("seed", &err);
     }
@@ -345,8 +350,10 @@ async fn poll_feeds(
         Ok(due) => due,
         Err(err) => return report.failed("poll", &err),
     };
-    let active = sources::in_active_window(now, cfg.active_window_jst);
-    let primary = &sources::defaults().primary_domains;
+    let active = cfg
+        .active_window_jst
+        .is_some_and(|window| sources::in_active_window(now, window));
+    let primary = &cfg.def.primary_domains;
     let mut network_streak = 0;
     for source in due {
         // The machine is likely offline (a Wi-Fi drop, a wake from sleep):
@@ -568,7 +575,11 @@ async fn poll_step(
     timeout_secs: u64,
     clock: &impl Fn() -> i64,
 ) -> Result<PollStep, NewsError> {
-    let cfg = state.news().config()?;
+    let desk = state.news().config()?;
+    let cfg = desk
+        .show(AI_SHOW)
+        .cloned()
+        .expect("the AI show is built in");
     if !cfg.enabled {
         return Ok(PollStep::Disabled);
     }
@@ -731,7 +742,7 @@ mod tests {
             name: format!("Source {id}"),
             // Port 1 on loopback refuses the connection: a `network` failure.
             url: format!("http://127.0.0.1:1/{id}"),
-            lens: "official".into(),
+            role: "official".into(),
             language: "en".into(),
             capture_pages: false,
             poll_active_minutes: 10,
@@ -740,6 +751,9 @@ mod tests {
             standalone: true,
             unconfirmed: false,
             note: None,
+            kind: crate::news::sources::SourceKind::Feed,
+            link_prefix: None,
+            keywords: Vec::new(),
         }
     }
 
@@ -1224,7 +1238,7 @@ mod tests {
     fn a_missing_config_reads_as_off() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = NewsRuntime::new(dir.path().join("news-desk").join("config.json"));
-        assert!(!runtime.config().unwrap().enabled);
+        assert!(!runtime.config().unwrap().show(AI_SHOW).unwrap().enabled);
         std::fs::create_dir_all(dir.path().join("news-desk")).unwrap();
         std::fs::write(runtime.config_path(), "{not json").unwrap();
         let err = runtime.config().unwrap_err();
