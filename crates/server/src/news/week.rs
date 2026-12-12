@@ -36,14 +36,27 @@ pub enum Verdict {
     Drop,
 }
 
+/// Whether `keyword` is in `title`. An ASCII keyword matches whole words,
+/// ignoring ASCII case: `visa` is in "New visa rules" and "e-visa" but not
+/// in "advisable". A neighbour that is not an ASCII letter or digit, such as
+/// a space, `-` or a Japanese character, ends a word. Any other keyword
+/// (Japanese has no spaces) matches anywhere in the title.
 fn keyword_in(title: &str, keyword: &str) -> bool {
-    if keyword.is_ascii() {
-        title
-            .to_ascii_lowercase()
-            .contains(&keyword.to_ascii_lowercase())
-    } else {
-        title.contains(keyword)
+    if !keyword.is_ascii() {
+        return title.contains(keyword);
     }
+    if keyword.is_empty() {
+        return false;
+    }
+    // ASCII lowercasing keeps every byte offset, so the offsets below index
+    // `title` too; a byte of a multi-byte character is never alphanumeric.
+    let (title, keyword) = (title.to_ascii_lowercase(), keyword.to_ascii_lowercase());
+    let bytes = title.as_bytes();
+    let outside_word = |at: Option<&u8>| at.is_none_or(|b| !b.is_ascii_alphanumeric());
+    title.match_indices(&keyword).any(|(start, found)| {
+        let before = start.checked_sub(1).and_then(|i| bytes.get(i));
+        outside_word(before) && outside_word(bytes.get(start + found.len()))
+    })
 }
 
 /// The first category with a keyword in any item's title, else the first
@@ -593,6 +606,36 @@ mod tests {
             false,
         )]);
         assert_eq!(category(&c, def()).id, "transport");
+    }
+
+    #[test]
+    fn ascii_keywords_match_whole_words() {
+        assert!(!keyword_in("It is advisable to book early", "visa"));
+        assert!(!keyword_in("Visas, visitors and more", "visa"));
+        assert!(!keyword_in("Superanime week", "anime"));
+        assert!(keyword_in("New VISA rules for visitors", "visa"));
+        assert!(keyword_in("e-visa: apply online", "visa"));
+        assert!(keyword_in("Changes to tax-free shopping", "tax-free"));
+        assert!(keyword_in("JR Pass価格改定", "JR Pass"));
+        assert!(keyword_in("新しいvisa制度", "visa"));
+        assert!(keyword_in("Visit Japan Web", "Visit Japan Web"));
+        // The second occurrence counts when the first is inside a word.
+        assert!(keyword_in("advisable visa", "visa"));
+        let c = cand(vec![item(
+            "a",
+            "It is advisable to book early",
+            "trade_press",
+            "a.example",
+            false,
+        )]);
+        assert_ne!(category(&c, def()).id, "travel_rules");
+    }
+
+    #[test]
+    fn non_ascii_keywords_match_inside_text() {
+        assert!(keyword_in("訪日客の免税制度を見直し", "免税"));
+        assert!(keyword_in("桜の開花予想", "開花"));
+        assert!(!keyword_in("桜の開花予想", "紅葉"));
     }
 
     #[test]
