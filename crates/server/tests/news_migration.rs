@@ -676,3 +676,61 @@ fn old_pick_button_on_a_run_from_27_works_as_before() {
     assert!(matches!(weekly, UpdateEffect::Refused { .. }), "{weekly:?}");
     assert_eq!(answer(&weekly), "この候補は見つかりません。");
 }
+
+#[test]
+fn upgrade_from_30_stores_the_prefix_beside_page_links() {
+    let mut conn = database_at(30);
+    conn.execute_batch(
+        "INSERT INTO news_sources(id,name,url,kind,link_prefix,language,poll_active_minutes,poll_idle_minutes)
+            VALUES('p','Page','https://example.go.jp/list/','page_watch','https://example.go.jp/news/','ja',360,360);
+         INSERT INTO news_sources(id,name,url,kind,language,poll_active_minutes,poll_idle_minutes)
+            VALUES('own','Own','https://example.go.jp/own/','page_watch','ja',360,360);
+         INSERT INTO news_page_links(source_id,url,first_seen_at) VALUES('p','https://example.go.jp/news/a',10);
+         INSERT INTO news_page_links(source_id,url,first_seen_at) VALUES('own','https://example.go.jp/own/b',10);",
+    )
+    .unwrap();
+
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 30);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let rows: Vec<(String, String, Option<String>, i64)> = conn
+        .prepare("SELECT source_id, url, link_prefix, first_seen_at FROM news_page_links ORDER BY source_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "own".into(),
+                "https://example.go.jp/own/b".into(),
+                Some("https://example.go.jp/own/".into()),
+                10
+            ),
+            (
+                "p".into(),
+                "https://example.go.jp/news/a".into(),
+                Some("https://example.go.jp/news/".into()),
+                10
+            ),
+        ],
+        "the links keep the prefix they were taken with: the source's, else its page"
+    );
+    conn.execute(
+        "INSERT INTO news_page_links(source_id,url,first_seen_at,link_prefix)
+         VALUES('p','https://example.go.jp/news/c',20,'https://example.go.jp/news/')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO news_page_links(source_id,url,first_seen_at,link_prefix)
+             VALUES('p','https://example.go.jp/news/d',20,'  ')",
+            [],
+        )
+        .is_err(),
+        "a stored prefix is never blank"
+    );
+}

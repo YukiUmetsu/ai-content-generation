@@ -272,11 +272,13 @@ Some official offices (観光庁, 出入国在留管理庁, 国税庁, 外務省
 - The first read records the links already listed. They are not news.
 - A link that appears later, under the page's own prefix, becomes an item. Its text is stored as plain text.
 - A removed link changes nothing.
+- A relisting is not news. When more than half of the listed links are new in one read (a redesign, a new URL scheme, older notices moving into view), or the source's `linkPrefix` differs from the one the stored links were read with, the desk stores what the page lists now as a new baseline and makes no item.
 
-Two problems appear in 「取得できないソース」 and `pnpm news status` after 3 failures in a row:
+These problems are recorded as the source's failure kind. They appear in 「取得できないソース」 and `pnpm news status` after 3 failures in a row:
 
 - `no-links`: the page loaded but listed no link under its prefix, usually because the site changed its layout. Check the page and the source's `linkPrefix`.
 - `robots-blocked`: the site's `robots.txt` now disallows the page, so it is not read.
+- `relisted`: the page was stored as a new baseline, as above. That read counts as one failed poll in the last tick (`pollFailures`); the next normal read clears it, so it reaches 「取得できないソース」 only if the page keeps relisting. A notice that appeared in the same read as a relisting is not reported, so check the page by hand after a redesign or a `linkPrefix` edit.
 
 When `robots.txt` answers with a server error, the page is tried again 6 hours later and no failure is counted.
 

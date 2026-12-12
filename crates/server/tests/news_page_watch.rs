@@ -259,3 +259,121 @@ async fn a_robots_server_error_defers_without_a_failure() {
         .unwrap();
     assert_eq!(next, 1_000 + 360 * 60, "deferred, not stuck due");
 }
+
+fn numbered(range: std::ops::Range<usize>, dir: &str) -> Vec<(String, String)> {
+    range
+        .map(|n| {
+            (
+                format!("/kankocho/{dir}/{n}.html"),
+                format!("Notice {dir} {n}"),
+            )
+        })
+        .collect()
+}
+
+fn listing_of(links: &[(String, String)]) -> String {
+    let refs: Vec<(&str, &str)> = links
+        .iter()
+        .map(|(h, t)| (h.as_str(), t.as_str()))
+        .collect();
+    listing(&refs)
+}
+
+impl Watch {
+    fn links(&self) -> Vec<(String, Option<String>)> {
+        self.conn()
+            .prepare("SELECT url, link_prefix FROM news_page_links ORDER BY url")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn next_poll(&self) -> i64 {
+        self.conn()
+            .query_row("SELECT next_poll_at FROM news_sources", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_relisted_page_is_a_new_baseline_without_items() {
+    let mut w = Watch::new().await;
+    w.set_page(listing_of(&numbered(0..6, "news")));
+    w.poll(1_000).await.unwrap();
+    // A redesign: every notice moves to a new address at once.
+    let moved = numbered(0..6, "news/2026");
+    w.set_page(listing_of(&moved));
+    let err = w.poll(100_000).await.unwrap_err();
+    assert!(matches!(err, NewsError::Invalid(_)), "{err:?}");
+    assert_eq!(w.count("news_items"), 0, "old notices are not news");
+    assert_eq!(w.source_error(), (1, Some("relisted".to_string())));
+    let stored: Vec<String> = w.links().into_iter().map(|(url, _)| url).collect();
+    assert_eq!(stored.len(), 6, "{stored:?}");
+    assert!(
+        stored.iter().all(|u| u.contains("/news/2026/")),
+        "{stored:?}"
+    );
+    // From the new baseline, a new notice is news again.
+    let mut next = moved.clone();
+    next.insert(
+        0,
+        ("/kankocho/news/2026/new.html".into(), "New notice".into()),
+    );
+    w.set_page(listing_of(&next));
+    assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 1);
+    assert_eq!(w.source_error(), (0, None));
+}
+
+#[tokio::test]
+async fn a_change_of_one_or_two_links_still_makes_items() {
+    let mut w = Watch::new().await;
+    let mut page = numbered(0..4, "news");
+    w.set_page(listing_of(&page));
+    w.poll(1_000).await.unwrap();
+    page.insert(0, ("/kankocho/news/a.html".into(), "Visa rules".into()));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(100_000).await.unwrap().new_items, 1);
+    page.insert(0, ("/kankocho/news/b.html".into(), "Tax-free".into()));
+    page.insert(0, ("/kankocho/news/c.html".into(), "JR Pass".into()));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(200_000).await.unwrap().new_items, 2);
+    assert_eq!(w.count("news_items"), 3);
+    assert_eq!(w.source_error(), (0, None));
+}
+
+#[tokio::test]
+async fn a_changed_link_prefix_is_a_new_baseline() {
+    let mut w = Watch::new().await;
+    let page = numbered(0..4, "news");
+    w.set_page(listing_of(&page));
+    w.poll(1_000).await.unwrap();
+    let old_prefix = w.links()[0].1.clone().expect("the prefix is stored");
+    assert!(old_prefix.ends_with("/kankocho/news/"), "{old_prefix}");
+    // The creator widens the prefix; the page also shows one new notice.
+    let wider = old_prefix.trim_end_matches("news/").to_string();
+    w.conn()
+        .execute("UPDATE news_sources SET link_prefix = ?1", [&wider])
+        .unwrap();
+    let mut next = page.clone();
+    next.insert(0, ("/kankocho/news/new.html".into(), "New notice".into()));
+    w.set_page(listing_of(&next));
+    assert!(w.poll(100_000).await.is_err());
+    assert_eq!(w.count("news_items"), 0);
+    assert_eq!(w.source_error(), (1, Some("relisted".to_string())));
+    let links = w.links();
+    assert_eq!(links.len(), 5, "{links:?}");
+    assert!(
+        links
+            .iter()
+            .all(|(_, p)| p.as_deref() == Some(wider.as_str()))
+    );
+    // With the prefix unchanged, the next new notice is an item.
+    next.insert(
+        0,
+        ("/kankocho/news/later.html".into(), "Later notice".into()),
+    );
+    w.set_page(listing_of(&next));
+    assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 1);
+}

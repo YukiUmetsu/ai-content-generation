@@ -172,6 +172,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0030_news_page_links",
         sql: include_str!("../../../migrations/0030_news_page_links.sql"),
     },
+    Migration {
+        version: 31,
+        name: "0031_news_page_link_prefix",
+        sql: include_str!("../../../migrations/0031_news_page_link_prefix.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

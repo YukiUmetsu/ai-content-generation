@@ -1141,7 +1141,7 @@ Not added:
   - the weekly schedule in JST and CST (Fri 21:00 JST = Fri 06:00 CST; Sat 09:00 JST = Fri 18:00 CST);
   - the buttons, their limits and the defaults;
   - the 【未確認】 list;
-  - watched pages and their `no-links` and `robots-blocked` problems;
+  - watched pages and their `no-links`, `robots-blocked` and `relisted` problems;
   - a missed week being reported only when the show had been polling that week;
   - `pnpm news status --show jplaunch-news`.
 - [ ] **Step 6: Run all the checks**
