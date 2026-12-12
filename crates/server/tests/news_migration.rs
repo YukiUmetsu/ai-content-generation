@@ -587,3 +587,92 @@ fn upgrade_from_29_adds_page_links() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// A daily run #163 stored (schema 27) takes its old `p:` buttons after the
+/// upgrade as before: a pick before the deadline, refused after it, and a
+/// weekly press on it is not found.
+#[test]
+fn old_pick_button_on_a_run_from_27_works_as_before() {
+    use contentgen_server::news::config::DeskConfig;
+    use contentgen_server::news::telegram::{Update, UpdateEffect, apply_update};
+    use serde_json::json;
+
+    let mut conn = database_at(27);
+    let run = "nr_0123456789abcdef01234567";
+    // 2026-12-10 04:00 JST and its 06:00 JST deadline.
+    let (cutoff, deadline) = (1_796_842_800_i64, 1_796_850_000_i64);
+    let story = |n: u8| {
+        json!({
+            "key": format!("k{n}"), "position": n, "tier": "A",
+            "headline": format!("Story {n}"),
+            "primary": {"id": format!("i{n}"), "title": format!("Title {n}"),
+                        "url": format!("https://lab.example/{n}"), "publisher": "lab.example"},
+            "usPublishers": 2, "hnPointsPerHour": null, "jpCoverage": [],
+            "items": [{"id": format!("i{n}"), "title": format!("Title {n}"),
+                       "url": format!("https://lab.example/{n}"), "publisher": "lab.example"}],
+        })
+    };
+    // #163's document: no `unconfirmed` on its stories.
+    let doc = json!({
+        "schema": "news-top3/v1", "jstDate": "2026-12-10", "cutoffAt": cutoff, "topN": 3,
+        "stories": [story(1), story(2), story(3)], "jpCoverageGap": null, "problems": [],
+    });
+    conn.execute(
+        "INSERT INTO news_daily_runs(id,jst_date,state,cutoff_at,window_start,ranked_json,created_at,pick_deadline_at)
+         VALUES(?1,'2026-12-10','ranked',?2,?3,?4,?2,?5)",
+        rusqlite::params![run, cutoff, cutoff - 86_400, doc.to_string(), deadline],
+    )
+    .unwrap();
+    db::migrate(&mut conn).unwrap();
+    conn.execute("UPDATE news_telegram SET chat_id = 4242 WHERE id = 1", [])
+        .unwrap();
+
+    let desk = DeskConfig::disabled_default();
+    let mut next_id = 1;
+    let mut press = |conn: &mut rusqlite::Connection, data: String, now: i64| {
+        let update: Update = serde_json::from_value(json!({
+            "update_id": next_id, "callback_query": {"id": format!("cb-{next_id}"), "data": data,
+            "message": {"message_id": 1, "chat": {"id": 4242, "type": "private"}}}}))
+        .unwrap();
+        next_id += 1;
+        apply_update(conn, &desk, &update, now).unwrap()
+    };
+    let answer = |effect: &UpdateEffect| effect.answer().unwrap().text.clone();
+
+    let picked = press(&mut conn, format!("p:{run}:2"), deadline - 60);
+    assert!(
+        matches!(
+            picked,
+            UpdateEffect::Picked {
+                position: 2,
+                changed: true,
+                ..
+            }
+        ),
+        "{picked:?}"
+    );
+    assert_eq!(answer(&picked), "#2を深掘りします。");
+    let pick: (i64, String) = conn
+        .query_row(
+            "SELECT position, source FROM news_run_picks WHERE run_id = ?1",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pick, (2, "creator".into()));
+    let confirm: String = conn
+        .query_row(
+            "SELECT body FROM news_telegram_messages WHERE run_id = ?1 AND kind = 'pick-confirm'",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(confirm.contains("#2を深掘りします。"), "{confirm}");
+
+    let late = press(&mut conn, format!("p:{run}:3"), deadline);
+    assert!(matches!(late, UpdateEffect::Refused { .. }), "{late:?}");
+    assert_eq!(answer(&late), "締め切り後です。#2で進めています。");
+    let weekly = press(&mut conn, format!("w:{run}:1:k"), deadline - 30);
+    assert!(matches!(weekly, UpdateEffect::Refused { .. }), "{weekly:?}");
+    assert_eq!(answer(&weekly), "この候補は見つかりません。");
+}
