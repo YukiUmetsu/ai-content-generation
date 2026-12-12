@@ -3,10 +3,12 @@
 //! link into an item. Anchor text is untrusted data and is stored as text.
 //!
 //! A relisting is not news: when the configured prefix differs from the one
-//! the stored links were taken with, or more than `RELIST_PERCENT` percent of
-//! the listed links are new at once (a redesign, a new URL scheme, links
-//! past `MAX_LINKS` moving into view), the poll stores what is listed as a
-//! new baseline, makes no item and records the failure kind `relisted`.
+//! the stored links were taken with, or the page dropped almost all of its
+//! previous listing while most of what it lists is new (a redesign, a new
+//! URL scheme), the poll stores what is listed as a new baseline, makes no
+//! item and records when on the source (`page_relisted_at`). That is not a
+//! failure: the poll succeeds. A burst of real notices keeps most of the
+//! previous listing in view, so it still makes items.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -26,9 +28,12 @@ use super::urls::canonical_url;
 
 const MAX_LINKS: usize = 200;
 /// A poll whose new links are more than this percentage of the links the
-/// page lists is a relisting. A news list adds one or two notices between
-/// polls; a page that lists ten adds well under half.
+/// page lists may be a relisting.
 const RELIST_PERCENT: usize = 50;
+/// ...and is one only when under this percentage of the previous listing is
+/// still listed. Six notices arriving at once on a ten-link list still leave
+/// four of the old ten; a redesign leaves none.
+const RELIST_RETAINED_PERCENT: usize = 20;
 const TEXT_MAX_CHARS: usize = 300;
 const MAX_DEPTH: u32 = 1_000;
 const PARSE_BUDGET: Duration = Duration::from_secs(2);
@@ -121,13 +126,17 @@ pub fn listing_links(html: &str, base: &Url, prefix: &Url) -> Vec<(Url, String)>
     links
 }
 
-/// Whether `fresh` new links out of `listed` are a relisting rather than
-/// news: more than `RELIST_PERCENT` percent of the page.
-fn is_relisting(fresh: usize, listed: usize) -> bool {
+/// Whether a listing of `listed` links, `fresh` of them new, that keeps
+/// `retained` of the `previous` listing's links is a relisting rather than
+/// news: more than `RELIST_PERCENT` percent of it is new and under
+/// `RELIST_RETAINED_PERCENT` percent of the previous listing is still there.
+fn is_relisting(fresh: usize, listed: usize, retained: usize, previous: usize) -> bool {
     fresh.saturating_mul(100) > listed.saturating_mul(RELIST_PERCENT)
+        && retained.saturating_mul(100) < previous.saturating_mul(RELIST_RETAINED_PERCENT)
 }
 
-/// Records `links` as seen under `prefix`; a link already stored is kept.
+/// Records `links` as listed at `now` under `prefix`. A new link is stored;
+/// a link already stored keeps its first sighting and prefix.
 fn store_links<'a>(
     conn: &Connection,
     source_id: &str,
@@ -136,8 +145,9 @@ fn store_links<'a>(
     now: i64,
 ) -> Result<(), NewsError> {
     let mut insert = conn.prepare(
-        "INSERT OR IGNORE INTO news_page_links(source_id, url, first_seen_at, link_prefix)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO news_page_links(source_id, url, first_seen_at, link_prefix, last_listed_at)
+         VALUES (?1, ?2, ?3, ?4, ?3)
+         ON CONFLICT(source_id, url) DO UPDATE SET last_listed_at = excluded.last_listed_at",
     )?;
     for (url, _) in links {
         insert.execute(params![source_id, url.as_str(), now, prefix])?;
@@ -240,37 +250,62 @@ pub async fn poll_page(
     }
 
     let mut conn = conn_factory()?;
-    let (known, prefixes): (HashSet<String>, HashSet<Option<String>>) = {
-        let mut statement =
-            conn.prepare("SELECT url, link_prefix FROM news_page_links WHERE source_id = ?1")?;
-        statement
-            .query_map([&src.id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<(String, Option<String>)>, _>>()?
-            .into_iter()
-            .unzip()
-    };
+    let stored: Vec<(String, Option<String>, i64)> = conn
+        .prepare(
+            "SELECT url, link_prefix, last_listed_at FROM news_page_links WHERE source_id = ?1",
+        )?
+        .query_map([&src.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let known: HashSet<&str> = stored.iter().map(|(url, ..)| url.as_str()).collect();
     let baseline = known.is_empty();
     let fresh: Vec<&(Url, String)> = links
         .iter()
         .filter(|(url, _)| !known.contains(url.as_str()))
         .collect();
+    // The previous listing: the links the last read listed. Older links
+    // that dropped off the page do not count, so the stored set's growth
+    // never makes a burst of notices look like a redesign.
+    let last_listed = stored.iter().map(|(.., at)| *at).max().unwrap_or(0);
+    let previous: HashSet<&str> = stored
+        .iter()
+        .filter(|(.., at)| *at == last_listed)
+        .map(|(url, ..)| url.as_str())
+        .collect();
+    let retained = links
+        .iter()
+        .filter(|(url, _)| previous.contains(url.as_str()))
+        .count();
     // A link stored with no prefix, or another one, was taken under rules
     // that no longer hold.
-    let prefix_changed = prefixes
-        .iter()
-        .any(|stored| stored.as_deref().and_then(|p| Url::parse(p).ok()).as_ref() != Some(&prefix));
-    if !baseline && (prefix_changed || is_relisting(fresh.len(), links.len())) {
+    let prefix_changed = stored.iter().any(|(_, stored, _)| {
+        stored.as_deref().and_then(|p| Url::parse(p).ok()).as_ref() != Some(&prefix)
+    });
+    if !baseline
+        && (prefix_changed || is_relisting(fresh.len(), links.len(), retained, previous.len()))
+    {
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM news_page_links WHERE source_id = ?1",
             [&src.id],
         )?;
         store_links(&tx, &src.id, links.iter(), prefix.as_str(), now)?;
-        sources::record_failure(&tx, &src.id, now, "relisted", active)?;
+        tx.execute(
+            "UPDATE news_sources SET page_relisted_at = ?2 WHERE id = ?1",
+            params![src.id, now],
+        )?;
+        sources::record_ok(
+            &tx,
+            &src.id,
+            now,
+            etag.as_deref(),
+            last_modified.as_deref(),
+            active,
+        )?;
         tx.commit()?;
-        return Err(NewsError::Invalid(
-            "the page relisted its links: stored as a new baseline".to_string(),
-        ));
+        return Ok(PollOutcome {
+            new_items: 0,
+            not_modified: false,
+        });
     }
     // Items go in first: they are idempotent, so a crash before the link rows
     // are written only repeats this step instead of losing a story.
@@ -300,7 +335,7 @@ pub async fn poll_page(
     };
     {
         let tx = conn.transaction()?;
-        store_links(&tx, &src.id, fresh.into_iter(), prefix.as_str(), now)?;
+        store_links(&tx, &src.id, links.iter(), prefix.as_str(), now)?;
         tx.commit()?;
     }
     sources::record_ok(

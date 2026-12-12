@@ -295,6 +295,15 @@ impl Watch {
             .query_row("SELECT next_poll_at FROM news_sources", [], |r| r.get(0))
             .unwrap()
     }
+
+    /// When the page last re-baselined, if ever.
+    fn relisted_at(&self) -> Option<i64> {
+        self.conn()
+            .query_row("SELECT page_relisted_at FROM news_sources", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
 }
 
 #[tokio::test]
@@ -305,10 +314,12 @@ async fn a_relisted_page_is_a_new_baseline_without_items() {
     // A redesign: every notice moves to a new address at once.
     let moved = numbered(0..6, "news/2026");
     w.set_page(listing_of(&moved));
-    let err = w.poll(100_000).await.unwrap_err();
-    assert!(matches!(err, NewsError::Invalid(_)), "{err:?}");
+    let outcome = w.poll(100_000).await.unwrap();
+    assert_eq!(outcome.new_items, 0);
     assert_eq!(w.count("news_items"), 0, "old notices are not news");
-    assert_eq!(w.source_error(), (1, Some("relisted".to_string())));
+    // A relisting is not a failure: it is recorded apart and stays.
+    assert_eq!(w.source_error(), (0, None));
+    assert_eq!(w.relisted_at(), Some(100_000));
     let stored: Vec<String> = w.links().into_iter().map(|(url, _)| url).collect();
     assert_eq!(stored.len(), 6, "{stored:?}");
     assert!(
@@ -324,6 +335,71 @@ async fn a_relisted_page_is_a_new_baseline_without_items() {
     w.set_page(listing_of(&next));
     assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 1);
     assert_eq!(w.source_error(), (0, None));
+    assert_eq!(w.relisted_at(), Some(100_000), "a normal poll keeps it");
+}
+
+#[tokio::test]
+async fn a_burst_of_notices_on_a_short_list_makes_items() {
+    // NTA lists about ten notices; six arrive while the Mac is off, so the
+    // page shows six new and the four newest old ones.
+    let mut w = Watch::new().await;
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    let mut page = numbered(10..16, "news");
+    page.extend(numbered(6..10, "news"));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(100_000).await.unwrap().new_items, 6);
+    assert_eq!(w.count("news_items"), 6);
+    assert_eq!(w.source_error(), (0, None));
+    assert_eq!(w.relisted_at(), None);
+}
+
+#[tokio::test]
+async fn six_new_notices_beside_ten_old_make_six_items() {
+    let mut w = Watch::new().await;
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    let mut page = numbered(10..16, "news");
+    page.extend(numbered(0..10, "news"));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(100_000).await.unwrap().new_items, 6);
+    assert_eq!(w.count("news_items"), 6);
+    assert_eq!(w.relisted_at(), None);
+}
+
+#[tokio::test]
+async fn a_burst_after_months_of_polls_still_makes_items() {
+    // The stored set grows past the ten links the page lists; the rule
+    // compares with the last listing, so old links never erode it.
+    let mut w = Watch::new().await;
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    for start in (2..=40).step_by(2) {
+        w.set_page(listing_of(&numbered(start..start + 10, "news")));
+        assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 2);
+    }
+    assert_eq!(w.links().len(), 50);
+    // Six new notices and the four newest of the last listing.
+    let mut page = numbered(50..56, "news");
+    page.extend(numbered(46..50, "news"));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 6);
+    assert_eq!(w.relisted_at(), None);
+}
+
+#[tokio::test]
+async fn a_redesign_that_drops_every_old_link_is_a_new_baseline() {
+    let mut w = Watch::new().await;
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    w.set_page(listing_of(&numbered(0..30, "news/2026")));
+    assert_eq!(w.poll(100_000).await.unwrap().new_items, 0);
+    assert_eq!(w.count("news_items"), 0);
+    assert_eq!(w.source_error(), (0, None));
+    assert_eq!(w.relisted_at(), Some(100_000));
+    let stored = w.links();
+    assert_eq!(stored.len(), 30, "{stored:?}");
+    assert!(stored.iter().all(|(u, _)| u.contains("/news/2026/")));
 }
 
 #[tokio::test]
@@ -359,9 +435,10 @@ async fn a_changed_link_prefix_is_a_new_baseline() {
     let mut next = page.clone();
     next.insert(0, ("/kankocho/news/new.html".into(), "New notice".into()));
     w.set_page(listing_of(&next));
-    assert!(w.poll(100_000).await.is_err());
+    assert_eq!(w.poll(100_000).await.unwrap().new_items, 0);
     assert_eq!(w.count("news_items"), 0);
-    assert_eq!(w.source_error(), (1, Some("relisted".to_string())));
+    assert_eq!(w.source_error(), (0, None));
+    assert_eq!(w.relisted_at(), Some(100_000));
     let links = w.links();
     assert_eq!(links.len(), 5, "{links:?}");
     assert!(

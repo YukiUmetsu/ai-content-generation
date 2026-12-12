@@ -734,3 +734,71 @@ fn upgrade_from_30_stores_the_prefix_beside_page_links() {
         "a stored prefix is never blank"
     );
 }
+
+#[test]
+fn upgrade_from_31_marks_the_stored_links_as_the_last_listing() {
+    let mut conn = database_at(31);
+    conn.execute_batch(
+        "INSERT INTO news_sources(id,name,url,kind,language,poll_active_minutes,poll_idle_minutes,
+                                  consecutive_failures,last_error_kind)
+            VALUES('p','Page','https://example.go.jp/news/','page_watch','ja',360,360,1,'relisted');
+         INSERT INTO news_sources(id,name,url,kind,language,poll_active_minutes,poll_idle_minutes)
+            VALUES('q','Quiet','https://example.go.jp/q/','page_watch','ja',360,360);
+         INSERT INTO news_page_links(source_id,url,first_seen_at,link_prefix)
+            VALUES('p','https://example.go.jp/news/a',10,'https://example.go.jp/news/'),
+                  ('p','https://example.go.jp/news/b',30,'https://example.go.jp/news/'),
+                  ('q','https://example.go.jp/q/c',20,'https://example.go.jp/q/');",
+    )
+    .unwrap();
+
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 31);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let rows: Vec<(String, String, i64, i64)> = conn
+        .prepare(
+            "SELECT source_id, url, first_seen_at, last_listed_at FROM news_page_links
+             ORDER BY source_id, url",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("p".into(), "https://example.go.jp/news/a".into(), 10, 30),
+            ("p".into(), "https://example.go.jp/news/b".into(), 30, 30),
+            ("q".into(), "https://example.go.jp/q/c".into(), 20, 20),
+        ],
+        "every stored link of a source counts as its last listing"
+    );
+    let sources: Vec<(String, Option<i64>, i64, Option<String>)> = conn
+        .prepare(
+            "SELECT id, page_relisted_at, consecutive_failures, last_error_kind
+             FROM news_sources ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        sources,
+        [
+            ("p".into(), None, 1, Some("relisted".into())),
+            ("q".into(), None, 0, None),
+        ],
+        "no relisting time is invented; the old kind clears on the next poll"
+    );
+    let never: i64 = conn
+        .query_row(
+            "INSERT INTO news_page_links(source_id,url,first_seen_at,link_prefix)
+             VALUES('q','https://example.go.jp/q/d',40,'https://example.go.jp/q/')
+             RETURNING last_listed_at",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(never, 0, "a row that says nothing was never listed");
+}
