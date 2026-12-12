@@ -3,15 +3,12 @@
 //! leaves the machine. Primary items link to real domains (only those count
 //! as primary) from sources that never capture pages, so no fetch goes there.
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{Method, Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{Method, Request, StatusCode};
 use chrono::{NaiveDate, NaiveTime};
 use contentgen_server::credentials::ProviderId;
 use contentgen_server::news::config::NewsConfig;
@@ -24,7 +21,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use url::Url;
 
-const TOKEN: &str = "123456:E2E-token_value-0123456789abcdefABCDEF";
+mod support;
+use support::news_stub::{Shared, TOKEN, page, rss, serve};
+
 const OWNER: i64 = 4242;
 const GPT6: &str = "https://openai.com/index/introducing-gpt-6";
 const INJECTION_XML: &str =
@@ -39,101 +38,6 @@ fn day() -> NaiveDate {
 /// Epoch seconds of `h:m` JST on 2026-12-11.
 fn jst(h: u32, m: u32) -> i64 {
     cutoff_at(day(), NaiveTime::from_hms_opt(h, m, 0).unwrap())
-}
-
-// ---- the stub ----
-
-#[derive(Default)]
-struct Stub {
-    requests: usize,
-    by_path: HashMap<String, usize>,
-    feeds: HashMap<String, String>,
-    pages: HashMap<String, String>,
-    down: HashSet<String>,
-    /// Hacker News search replies by the queried URL.
-    hn: HashMap<String, String>,
-    sent: Vec<Value>,
-    answered: Vec<Value>,
-    updates: VecDeque<Value>,
-}
-
-type Shared = Arc<Mutex<Stub>>;
-
-fn reply(content_type: &'static str, body: String) -> Response {
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
-}
-
-async fn serve(State(stub): State<Shared>, request: axum::extract::Request) -> Response {
-    let path = request.uri().path().to_string();
-    let query = request.uri().query().unwrap_or_default().to_string();
-    let body = request
-        .into_body()
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_default();
-    let mut stub = stub.lock().unwrap();
-    stub.requests += 1;
-    *stub.by_path.entry(path.clone()).or_default() += 1;
-    if let Some(method) = path.strip_prefix(&format!("/bot{TOKEN}/")) {
-        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-        let result = match method {
-            "sendMessage" => {
-                stub.sent.push(body);
-                json!({"message_id": stub.sent.len()})
-            }
-            "getUpdates" => stub.updates.pop_front().unwrap_or_else(|| json!([])),
-            "answerCallbackQuery" => {
-                stub.answered.push(body);
-                json!(true)
-            }
-            _ => return StatusCode::NOT_FOUND.into_response(),
-        };
-        return reply(
-            "application/json",
-            json!({"ok": true, "result": result}).to_string(),
-        );
-    }
-    if path == "/robots.txt" {
-        return reply("text/plain", "User-agent: *\nAllow: /\n".into());
-    }
-    if path == "/api/v1/search" {
-        let wanted = url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "query")
-            .map(|(_, value)| value.into_owned())
-            .unwrap_or_default();
-        let hits = stub.hn.get(&wanted).cloned();
-        return reply(
-            "application/json",
-            hits.unwrap_or_else(|| r#"{"hits":[]}"#.into()),
-        );
-    }
-    if stub.down.contains(&path) {
-        return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
-    }
-    if let Some(feed) = stub.feeds.get(&path) {
-        return reply("application/rss+xml", feed.clone());
-    }
-    if let Some(page) = stub.pages.get(&path) {
-        return reply("text/html; charset=utf-8", page.clone());
-    }
-    (StatusCode::NOT_FOUND, "missing").into_response()
-}
-
-fn rss(items: &[(&str, &str)]) -> String {
-    let items: String = items
-        .iter()
-        .map(|(title, link)| format!("<item><title>{title}</title><link>{link}</link></item>"))
-        .collect();
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Feed</title><link>https://example.com/</link><description>fixture</description>{items}</channel></rss>"#
-    )
-}
-
-fn page(paragraph: &str) -> String {
-    format!(
-        "<!doctype html><html lang=\"en\"><head><title>Article</title></head><body><article><p>{paragraph}</p></article></body></html>"
-    )
 }
 
 // ---- the desk ----
