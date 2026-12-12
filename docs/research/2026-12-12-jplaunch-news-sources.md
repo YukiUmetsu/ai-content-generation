@@ -85,3 +85,84 @@ Also verified but excluded by their terms (§1): every `news.yahoo.co.jp/rss/...
 ## 4. Not checked
 
 Terms of the Japan Times, Anime News Network, Crunchyroll and SoraNews24, and whether each ministry and city uses the government standard terms (政府標準利用規約). Check these before a source becomes a default.
+
+## 5. Re-check for J1 (2026-12-12)
+
+**Method:** each default feed was fetched again with the desk's user agent (`ContentGenNews/1.0 (+local)`), following redirects. "Items" is the count of `item`/`entry` elements; "newest" is the first date field in the feed (JST day, rounded). Terms and robots.txt pages were read for the sources whose terms were unchecked. Fetched text was treated as data.
+
+### 5.1 Feeds
+
+All answered HTTP 200 with an XML body except where noted.
+
+| id | content type | items | newest | decision |
+|---|---|---|---|---|
+| jnto-news-ja | text/xml | 15 | 12-11 | on |
+| jnto-news-en | text/xml | 15 | 12-10 | on |
+| digital-agency | application/rss+xml | 30 | 12-11 | on, keyword-filtered |
+| jma-xml-extra | text/xml | 210 | 12-13 | off by default (safety) |
+| jma-xml-eqvol | text/xml | 17 | 12-13 | off by default (safety) |
+| mlit-whatsnew | application/xml | 15 | 12-11 | on, keyword-filtered |
+| kantei | application/octet-stream | 25 | 12-12 | on, keyword-filtered |
+| egov-pubcomment | application/xml | 22 | 12-12 | on, keyword-filtered |
+| tokyo-gov-press | text/xml | 59 | 12-11 | on, keyword-filtered |
+| kyoto-city | application/xml | 29 | 12-13 | on, keyword-filtered |
+| osaka-city-press | application/xml | 100 | 12-13 | on, keyword-filtered |
+| osaka-city-events | application/xml | 35 | 12-08 | on |
+| jrwest-press | text/xml | 30 | 12-11 | on |
+| tokyometro-news | text/xml | 20 | 12-11 | **off**: feed answers 200 now, but robots.txt is 403 (Akamai Access Denied) and the survey's terms read "use at your own responsibility" |
+| seibu-news | none | none | none | **off**: `www.seiburailway.jp` did not resolve (DNS) in three tries; it worked on the survey date |
+| traicy | application/rss+xml | 30 | 12-12 | on |
+| mynavi-train | application/xml | 50 | 12-13 | on, headline-only lead |
+| travel-watch | application/xml | 15 | 12-12 | on |
+| travelvoice | application/rss+xml | 10 | 12-13 | on |
+| yamatogokoro | application/rss+xml | 12 | 12-11 | on |
+| honichi | application/xml | 11 | 12-11 | on |
+| kankokeizai | application/rss+xml | 20 | 12-12 | on |
+| mynavi-cashless | application/xml | 50 | 12-10 | on, headline-only lead |
+| nippon-ja | text/xml | 20 | 12-12 | on |
+| japantimes | application/rss+xml | 30 | 12-13 | on (terms, below) |
+| nippon-en | text/xml | 20 | 12-12 | on |
+| soranews24 | application/rss+xml | 20 | 12-12 | **off**: no terms found |
+| tokyo-weekender | application/rss+xml | 10 | 12-11 | on |
+| timeout-tokyo | application/rss+xml | 100 | 12-11 | on |
+| tokyo-cheapo | application/rss+xml | 30 | 12-11 | on |
+| unseen-japan | application/rss+xml | 10 | 12-12 | on |
+| animeanime | application/rss+xml | 50 | 12-12 | on |
+| mantanweb | application/rss+xml | 50 | 12-13 | on, headline-only lead |
+| mynavi-anime | application/xml | 50 | 12-13 | on, headline-only lead |
+| ann-news | application/rss+xml | 40 | 12-12 | on (terms, below) |
+| crunchyroll-news | application/xml | 50 | 12-12 | **off**: terms unclear |
+| anime-corner | application/rss+xml | 25 | 12-12 | on |
+| prtimes-all | application/xml | 200 | 12-13 | on, headline-only lead |
+| atpress | text/html | 100 | 12-13 | **off**: terms give no right to other users |
+| kyodo-prwire | application/xml | 24 | 12-12 | **off**: non-commercial use only |
+
+Dates are the feed's own build or item stamps, some in UTC; none is more than five days old except Osaka events (12-08), low volume as before.
+
+### 5.2 Terms read in J1
+
+- **The Japan Times** (`/about-us/link-policy/`): "If you would like to post a brief excerpt of an article ... please limit the number of excerpted words to 20 percent of the original article", with "Clear attribution" and "A clickable link back". Decision: on; the desk stores a short summary and the link. robots.txt blocks `/rss` and `/rssFeed/*` but not `/feed/`.
+- **Anime News Network** (copyright page): "Cutting and pasting an entire article is not permitted." and "quoting an excerpt of an article is permitted", with "Link to the source". robots.txt allows `/news/`. Decision: on, excerpt and link only.
+- **Crunchyroll**: `/tos` renders only its title without JavaScript, so no clause could be read; the news endpoint is not linked from the site and its API host's robots.txt answers 403. Decision: off, "terms unclear".
+- **SoraNews24**: `/terms/` and `/privacy-policy/` are 404; the about page has no reuse text; robots.txt allows crawling. No permission found. Decision: off.
+- **@Press** (`/term_use/`): art. 27 "会員は、本サービスで得た情報を権利者の許諾なく複製・転載・再配布してはなりません。" Art. 26 grants reuse only to the operator and its distribution partners. Nothing covers other users. Decision: off.
+- **共同通信PRワイヤー** (`/corp/site_policy/`): general users "自らの非商業的な目的のためにのみ" may use content; press registrants may reproduce it but not build a database. Decision: off (the show may be commercial).
+- **観光庁** (`/kankocho/site-policy.html`): 公共データ利用規約 (PDL1.0), source credit required. **出入国在留管理庁** (`/isa/copyright/index2.html`): PDL1.0, source credit required. **国税庁** (`/chuijiko/copy.htm`): PDL1.0, source credit required. All three allow the use. 政府標準利用規約 itself is not named; PDL1.0 is its compatible predecessor.
+- **外務省**: robots.txt and every page return 403 (Access Denied) to our client, so neither its rules nor its terms could be read.
+- **東京都** (`/policy`): the site policy lists prohibited acts (disrupting the site, harming others, illegal acts) and no reuse limit, and points to a page for RSS publication ("RSSの公開について"). On.
+- **京都市** (`/main/site_policy/0000000005.html`): copying or reuse is barred "「私的使用のための複製」や「引用」など著作権法上認められた場合を除き"; headlines, a short summary and a link are quotation. On.
+- **大阪市** (`/main/site_policy/0000000160.html`): data it holds is CC-BY unless marked otherwise. On.
+- **tenki.jp** (`/docs/rule/`): bars copying and use "私的利用の範囲を超えて" without approval; its listing `/forecaster/` is allowed by robots.txt. Not added.
+
+### 5.3 Page-watch listings
+
+Saved under `fixtures/news/page-watch/`; link counts are `listing_links` results, pinned by tests in `page_watch.rs`.
+
+| authority | watched page | linkPrefix | robots.txt | links |
+|---|---|---|---|---|
+| 観光庁 | `https://www.mlit.go.jp/kankocho/` (the 報道発表 index lists only years; the home page lists the newest items) | `/kankocho/` | 404, no rules | 69 |
+| 出入国在留管理庁 | `https://www.moj.go.jp/isa/publications/newslist/index.html` | `/isa/` | blocks only `/isa/kouji/kouji2/` | 142 |
+| 国税庁 | `https://www.nta.go.jp/information/news/index.htm` (Shift_JIS) | `/` | blocks only `service_publication` paths | 107 |
+| 外務省 | `https://www.mofa.go.jp/mofaj/toko/visa/index.html` | `/mofaj/toko/visa/` | 403 | not fetched |
+
+The first poll of a watched page records every listed link as a baseline, so navigation links never become items. Each watch has a keyword list so that later link text is read only when it is in scope. 外務省 is added disabled; its URL and prefix are unverified.

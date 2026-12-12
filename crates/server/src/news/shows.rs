@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(shows[1].cadence, CadenceSpec::Weekly);
         assert_eq!(shows[1].defaults.cutoff_weekday, Some(Weekday::Fri));
         assert_eq!(shows[1].categories.last().unwrap().id, "other");
-        assert!(shows[1].sources.is_empty());
+        assert!(!shows[1].sources.is_empty());
     }
 
     #[test]
@@ -573,5 +573,185 @@ mod tests {
             parse(&value.to_string()),
             Err(ShowError::Invalid(_))
         ));
+    }
+
+    fn jp_sources() -> &'static [SourceSpec] {
+        &builtin_show(JPLAUNCH_SHOW).unwrap().sources
+    }
+
+    fn jp_source(id: &str) -> &'static SourceSpec {
+        jp_sources()
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("no source {id}"))
+    }
+
+    fn category_keywords(id: &str) -> Vec<String> {
+        let def = builtin_show(JPLAUNCH_SHOW).unwrap();
+        def.categories
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .keywords
+            .clone()
+    }
+
+    #[test]
+    fn jplaunch_has_no_excluded_providers() {
+        assert!(!jp_sources().is_empty());
+        for source in jp_sources() {
+            let host = host_of(&source.url).unwrap();
+            for banned in ["yahoo.co.jp", "nhk.or.jp", "nhk.jp", "jiji.com"] {
+                assert!(
+                    host != banned && !host.ends_with(&format!(".{banned}")),
+                    "{} uses {host}",
+                    source.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headline_only_sources_never_capture() {
+        let mut checked = 0;
+        for source in jp_sources() {
+            if source.id.starts_with("prtimes-")
+                || source.id.starts_with("mynavi-")
+                || source.id == "mantanweb"
+            {
+                checked += 1;
+                assert!(!source.standalone, "{}", source.id);
+                assert!(!source.capture_pages, "{}", source.id);
+            }
+        }
+        assert!(checked >= 5, "only {checked} headline-only sources");
+    }
+
+    #[test]
+    fn travel_rules_keywords_cover_the_spec() {
+        let words = category_keywords("travel_rules");
+        for want in ["免税", "JESTA", "ビザ", "入国"] {
+            assert!(words.iter().any(|w| w == want), "{want}");
+        }
+    }
+
+    #[test]
+    fn seasonal_keywords_cover_the_spec() {
+        let words = category_keywords("seasonal");
+        for want in ["桜", "紅葉", "開花"] {
+            assert!(words.iter().any(|w| w == want), "{want}");
+        }
+    }
+
+    #[test]
+    fn official_sources_poll_every_two_hours() {
+        let mut checked = 0;
+        for source in jp_sources() {
+            if source.role == "official" && source.kind == SourceKind::Feed {
+                checked += 1;
+                assert_eq!(source.poll_active_minutes, 120, "{}", source.id);
+                assert_eq!(source.poll_idle_minutes, 120, "{}", source.id);
+            }
+        }
+        assert!(checked >= 10, "only {checked} official feeds");
+    }
+
+    #[test]
+    fn others_poll_every_three_to_six_hours() {
+        let mut checked = 0;
+        for source in jp_sources() {
+            if matches!(
+                source.role.as_str(),
+                "trade_press" | "english_press" | "anime_press" | "release_wire"
+            ) {
+                checked += 1;
+                for minutes in [source.poll_active_minutes, source.poll_idle_minutes] {
+                    assert!((180..=360).contains(&minutes), "{}", source.id);
+                }
+            }
+        }
+        assert!(checked >= 15, "only {checked} press sources");
+    }
+
+    #[test]
+    fn page_watch_polls_every_six_hours() {
+        let watches: Vec<_> = jp_sources()
+            .iter()
+            .filter(|s| s.kind == SourceKind::PageWatch)
+            .collect();
+        assert_eq!(watches.len(), 4);
+        for source in watches {
+            assert_eq!(source.poll_active_minutes, 360, "{}", source.id);
+            assert_eq!(source.poll_idle_minutes, 360, "{}", source.id);
+            assert_eq!(source.role, "official", "{}", source.id);
+        }
+    }
+
+    #[test]
+    fn safety_sources_are_off_by_default() {
+        let safety: Vec<_> = jp_sources().iter().filter(|s| s.role == "safety").collect();
+        assert!(!safety.is_empty());
+        assert!(safety.iter().all(|s| !s.enabled));
+    }
+
+    #[test]
+    fn every_disabled_source_says_why() {
+        for source in jp_sources().iter().filter(|s| !s.enabled) {
+            let note = source.note.as_deref().unwrap_or("");
+            assert!(note.chars().count() >= 10, "{} has no note", source.id);
+        }
+    }
+
+    #[test]
+    fn stop_terms_include_the_generic_news_words() {
+        let def = builtin_show(JPLAUNCH_SHOW).unwrap();
+        assert!(def.cluster.japanese_terms);
+        for want in ["発表", "開始", "開催", "決定", "お知らせ", "ニュース"] {
+            assert!(def.cluster.stop_terms.iter().any(|t| t == want), "{want}");
+        }
+    }
+
+    #[test]
+    fn mixed_official_feeds_are_keyword_filtered() {
+        for id in [
+            "digital-agency",
+            "egov-pubcomment",
+            "kantei",
+            "mlit-whatsnew",
+            "tokyo-gov-press",
+            "kyoto-city",
+            "osaka-city-press",
+        ] {
+            let source = jp_source(id);
+            for want in ["訪日", "インバウンド", "観光", "外国人", "免税"] {
+                assert!(source.keywords.iter().any(|k| k == want), "{id}: {want}");
+            }
+        }
+        assert!(jp_source("jnto-news-ja").keywords.is_empty());
+    }
+
+    #[test]
+    fn page_watches_are_the_authorities() {
+        for id in ["kankocho-news", "isa-news", "nta-news"] {
+            let source = jp_source(id);
+            assert_eq!(source.kind, SourceKind::PageWatch);
+            assert!(source.enabled, "{id}");
+            assert!(source.standalone && source.capture_pages, "{id}");
+        }
+        let mofa = jp_source("mofa-visa-news");
+        assert!(!mofa.enabled);
+    }
+
+    #[test]
+    fn shared_ids_do_not_collide_with_the_ai_show() {
+        let ai: HashSet<&str> = builtin_show(AI_SHOW)
+            .unwrap()
+            .sources
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        for source in jp_sources() {
+            assert!(!ai.contains(source.id.as_str()), "{}", source.id);
+        }
     }
 }

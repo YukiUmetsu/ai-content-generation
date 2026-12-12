@@ -343,4 +343,53 @@ mod tests {
         assert_eq!(found.len(), 200);
         assert_eq!(found[0].1, "n0");
     }
+
+    /// Saved listing pages of the authorities (2026-12-12). A layout change
+    /// that loses every link fails here before it silently stops a watch.
+    fn fixture_links(file: &str, page: &str, prefix: &str) -> Vec<(Url, String)> {
+        let path = format!(
+            "{}/../../fixtures/news/page-watch/{file}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(path).unwrap();
+        let html = decode_page(&bytes, Some("text/html"));
+        listing_links(
+            &html,
+            &Url::parse(page).unwrap(),
+            &Url::parse(prefix).unwrap(),
+        )
+    }
+
+    #[test]
+    fn kankocho_listing_fixture_has_links() {
+        let links = fixture_links(
+            "kankocho.html",
+            "https://www.mlit.go.jp/kankocho/",
+            "https://www.mlit.go.jp/kankocho/",
+        );
+        assert!(links.len() >= 20, "{}", links.len());
+        assert!(links.iter().any(|(u, _)| u.path().contains("news")));
+    }
+
+    #[test]
+    fn isa_listing_fixture_has_links() {
+        let links = fixture_links(
+            "isa.html",
+            "https://www.moj.go.jp/isa/publications/newslist/index.html",
+            "https://www.moj.go.jp/isa/",
+        );
+        assert!(links.len() >= 20, "{}", links.len());
+        assert!(links.iter().any(|(u, _)| u.path().contains("/press/")));
+    }
+
+    #[test]
+    fn nta_listing_fixture_has_links_in_shift_jis() {
+        let links = fixture_links(
+            "nta.html",
+            "https://www.nta.go.jp/information/news/index.htm",
+            "https://www.nta.go.jp/",
+        );
+        assert!(links.len() >= 20, "{}", links.len());
+        assert!(links.iter().any(|(_, t)| t.contains("について")), "decoded");
+    }
 }
