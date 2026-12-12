@@ -12,13 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::Lens;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClusterItem {
     pub id: String,
     pub source_id: String,
-    pub lens: Lens,
+    /// The source's role for this show, a name from the show file.
+    pub role: String,
     pub canonical_url: Url,
     pub title: String,
     pub first_seen_at: i64,
@@ -339,7 +338,7 @@ mod tests {
         ClusterItem {
             id: id.into(),
             source_id: format!("src-{id}"),
-            lens: Lens::Other,
+            role: "other".into(),
             canonical_url: Url::parse(url).unwrap(),
             title: title.into(),
             first_seen_at: at,
