@@ -1,6 +1,6 @@
 //! Show definitions (`news-show/v1`): the roles, sources, ranking rules and
 //! categories of one news show. Built-in shows are compiled in from
-//! `data/news-desk/shows/*.json`; editing one needs a rebuild. Creator
+//! `shows/*.json` next to this file; editing one needs a rebuild. Creator
 //! settings live in the desk config file instead.
 
 use std::collections::{BTreeMap, HashSet};
@@ -350,14 +350,8 @@ pub fn builtin() -> &'static [Arc<ShowDef>] {
     static SHOWS: OnceLock<Vec<Arc<ShowDef>>> = OnceLock::new();
     SHOWS.get_or_init(|| {
         let files = [
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../data/news-desk/shows/jp-ai-news.json"
-            )),
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../data/news-desk/shows/jplaunch-news.json"
-            )),
+            include_str!("shows/jp-ai-news.json"),
+            include_str!("shows/jplaunch-news.json"),
         ];
         let shows: Vec<Arc<ShowDef>> = files
             .iter()
@@ -419,11 +413,11 @@ mod tests {
     }
 
     fn ai_json() -> String {
-        include_str!("../../../../data/news-desk/shows/jp-ai-news.json").to_string()
+        include_str!("shows/jp-ai-news.json").to_string()
     }
 
     fn jp_json() -> String {
-        include_str!("../../../../data/news-desk/shows/jplaunch-news.json").to_string()
+        include_str!("shows/jplaunch-news.json").to_string()
     }
 
     #[test]
