@@ -29,7 +29,7 @@ const LOOKBACK_SECONDS: i64 = 72 * HOUR;
 /// First run, with no earlier one to start the window from.
 const FIRST_WINDOW_SECONDS: i64 = 24 * HOUR;
 /// Stories ranked and stored; the first `top_n` are the creator's list.
-const MAX_STORIES: usize = 15;
+pub(crate) const MAX_STORIES: usize = 15;
 const FAILURES_BEFORE_PROBLEM: i64 = 3;
 pub const SCHEMA: &str = "news-top3/v1";
 
@@ -148,7 +148,7 @@ impl Candidate {
         }
     }
 
-    fn primary(&self) -> Option<&ClusterItem> {
+    pub(crate) fn primary(&self) -> Option<&ClusterItem> {
         self.items.iter().find(|i| i.is_primary)
     }
 
@@ -177,7 +177,7 @@ impl Candidate {
     }
 
     /// The primary item, else the first publisher's, else the first item.
-    fn headline(&self, rules: &RankingSpec) -> String {
+    pub(crate) fn headline(&self, rules: &RankingSpec) -> String {
         self.primary()
             .or_else(|| {
                 self.items
@@ -272,7 +272,7 @@ pub fn eligible(
     }
 }
 
-fn item_ref(item: &ClusterItem) -> ItemRef {
+pub(crate) fn item_ref(item: &ClusterItem) -> ItemRef {
     ItemRef {
         id: item.id.clone(),
         title: item.title.clone(),

@@ -13,6 +13,7 @@ pub mod signals;
 pub mod sources;
 pub mod telegram;
 pub mod urls;
+pub mod week;
 pub mod worker;
 
 /// The loopback-only news desk API, nested at `/api/news`.
