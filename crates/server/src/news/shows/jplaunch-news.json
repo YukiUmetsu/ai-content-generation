@@ -192,9 +192,11 @@
       "url": "https://www.jnto.go.jp/news/rss.xml",
       "role": "official",
       "language": "ja",
-      "capturePages": true,
+      "standalone": false,
+      "capturePages": false,
       "pollActiveMinutes": 120,
-      "pollIdleMinutes": 120
+      "pollIdleMinutes": 120,
+      "note": "B2B feed (procurement, recruitment, seminars, member-company releases tagged 【社名】); supports a story but never makes one alone. Checked 2026-12-12 in the first real run."
     },
     {
       "id": "jnto-news-en",

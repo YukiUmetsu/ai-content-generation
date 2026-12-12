@@ -677,6 +677,16 @@ mod tests {
     }
 
     #[test]
+    fn jnto_japanese_feed_is_a_lead_only() {
+        let source = jp_sources()
+            .iter()
+            .find(|s| s.id == "jnto-news-ja")
+            .expect("jnto-news-ja");
+        assert!(!source.standalone);
+        assert!(!source.capture_pages);
+    }
+
+    #[test]
     fn headline_only_sources_never_capture() {
         let mut checked = 0;
         for source in jp_sources() {
