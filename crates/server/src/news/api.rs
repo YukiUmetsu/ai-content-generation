@@ -303,7 +303,8 @@ fn read_status(
         "SELECT count(*) FROM news_items i
          WHERE i.first_seen_at >= ?1
            AND EXISTS (SELECT 1 FROM news_show_sources j
-                       WHERE j.source_id = i.source_id AND j.show_id = ?2)",
+                       WHERE j.source_id = i.source_id AND j.show_id = ?2
+                         AND j.enabled = 1)",
         rusqlite::params![midnight, show],
         |r| r.get(0),
     )?;

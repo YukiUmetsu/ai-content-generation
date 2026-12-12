@@ -459,7 +459,7 @@ impl Cadence { pub fn backlog_seconds(self) -> i64 }               // Daily 48 h
 - `show_ids` lists the enabled joins.
 - `backlog_seconds` is the largest `Cadence::backlog_seconds` of those shows.
 
-**What `rank::load_items` does:** it gains `show_id`, joins `news_show_sources` for that show (enabled or not, as #163 ignores the enabled flag here), reads role, standalone and unconfirmed from the join, and skips an item whose source has keywords when none of them is in its title (ASCII case-insensitive).
+**What `rank::load_items` does:** it gains `show_id`, joins `news_show_sources` for that show (only rows with `enabled = 1`: the final review ruled that spec §6, each show ranks independently, overrides #163 ignoring the flag), reads role, standalone and unconfirmed from the join, and skips an item whose source has keywords when none of them is in its title (ASCII case-insensitive).
 
 - [ ] **Step 1: Write the failing tests.**
   - `news_migration.rs`, `upgrade_from_26_moves_source_roles_to_the_ai_show`:

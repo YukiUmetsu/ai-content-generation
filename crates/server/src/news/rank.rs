@@ -332,7 +332,9 @@ pub(crate) struct Prepared {
     pub(crate) problems: Vec<SourceProblem>,
 }
 
-/// Items first seen in `[from, to)`, without backlog: an entry published
+/// Items of the sources the show has enabled, first seen in `[from, to)`:
+/// a source another show still reads is polled, but a show that turned it
+/// off does not rank it (spec §6). Without backlog: an entry published
 /// more than `backlog` seconds before it was first seen is not news (see
 /// `Cadence::backlog_seconds`: 48 h for a daily show, 7 d for a weekly one,
 /// whose Mac may have been off for days).
@@ -366,7 +368,8 @@ fn load_items(
         "SELECT i.id, i.source_id, j.role, i.canonical_url, i.title, i.first_seen_at, i.is_primary,
                 j.standalone, j.unconfirmed, j.keywords_json
          FROM news_items i
-         JOIN news_show_sources j ON j.source_id = i.source_id AND j.show_id = ?4
+         JOIN news_show_sources j
+           ON j.source_id = i.source_id AND j.show_id = ?4 AND j.enabled = 1
          WHERE i.first_seen_at >= ?1 AND i.first_seen_at < ?2
            AND (i.published_at IS NULL OR i.published_at >= i.first_seen_at - ?3)
          ORDER BY i.first_seen_at, i.id",

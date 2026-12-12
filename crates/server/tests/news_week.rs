@@ -414,6 +414,66 @@ async fn weekly_run_end_to_end() {
     assert!(!confirm.contains("#2 "), "#2 is out: {confirm}");
 }
 
+/// Spec §6: each show ranks on its own. A source one show turned off is
+/// still polled for the other, and only the other ranks and counts it.
+#[tokio::test]
+async fn a_source_off_for_one_show_ranks_only_for_the_other() {
+    let desk = Desk::new().await;
+    let mut ai_shared = desk.feed("shared", "us_press");
+    ai_shared["name"] = json!("Shared feed");
+    let mut jp_shared = desk.feed("shared", "official");
+    jp_shared["name"] = json!("Shared feed");
+    jp_shared["enabled"] = json!(false);
+    desk.set_feed("shared", &[(SHARED_TITLE, SHARED_LINK)]);
+    desk.set_feed(
+        "jp-official",
+        &[("北陸新幹線の運賃を改定", "https://www.mlit.go.jp/e2e/t1")],
+    );
+    desk.write_config(
+        true,
+        true,
+        &[ai_shared],
+        &[jp_shared, desk.feed("jp-official", "official")],
+    );
+    let thu = desk.tick(jst(THU, 12, 0)).await;
+    assert!(thu.failed_steps.is_empty(), "{thu:?}");
+    assert_eq!(desk.hits("/shared.xml"), 1, "still polled for the AI show");
+    assert_eq!(desk.count("news_items"), 2);
+
+    let loaded = config::load(&desk.config_path()).unwrap();
+    let ai_cfg = loaded.show(AI_SHOW).unwrap().clone();
+    let jp_cfg = loaded.show(JPLAUNCH_SHOW).unwrap().clone();
+    let has_shared = |stories: &Value| {
+        stories
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| item_urls(s).iter().any(|u| u == SHARED_CANONICAL))
+    };
+    let ai = rank::preview(&desk.conn(), &ai_cfg, jst(THU, 13, 0)).unwrap();
+    assert!(has_shared(&ai["stories"]), "the AI show ranks it: {ai}");
+    let jp = serde_json::to_value(
+        contentgen_server::news::week::preview(&desk.conn(), &jp_cfg, jst(THU, 13, 0)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !has_shared(&jp["stories"]) && !has_shared(&jp["watch"]),
+        "Jplaunch turned it off: {jp}"
+    );
+    assert_eq!(jp["stories"][0]["headline"], "北陸新幹線の運賃を改定", "{jp}");
+
+    // Today's item count follows the same rule.
+    let at = chrono::Utc::now().timestamp() - 1;
+    desk.conn()
+        .execute("UPDATE news_items SET first_seen_at = ?1", [at])
+        .unwrap();
+    let app = build_router(desk.state.clone());
+    let (_, ai_status) = call(&app, "/api/news/status").await;
+    assert_eq!(ai_status["itemsToday"], 1, "{ai_status}");
+    let (_, jp_status) = call(&app, "/api/news/status?show=jplaunch-news").await;
+    assert_eq!(jp_status["itemsToday"], 1, "{jp_status}");
+}
+
 #[tokio::test]
 async fn page_watch_change_reaches_the_weekly_list() {
     let desk = Desk::new().await;
