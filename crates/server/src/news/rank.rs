@@ -15,7 +15,6 @@ use url::Url;
 
 use super::cluster::{ClusterItem, ClusterOptions, Story, cluster};
 use super::config::NewsConfig;
-use super::feeds::BACKLOG_SECONDS;
 use super::schedule::{jst_date as jst_date_of, pick_deadline};
 use super::shows::{RankingSpec, ShowDef};
 use super::signals::{self, HnHit};
@@ -23,11 +22,6 @@ use super::sources;
 use super::urls::is_primary_domain;
 use super::{NewsDeps, NewsError};
 
-const HOUR: i64 = 3600;
-/// Items older than this before the cutoff are not considered.
-const LOOKBACK_SECONDS: i64 = 72 * HOUR;
-/// First run, with no earlier one to start the window from.
-const FIRST_WINDOW_SECONDS: i64 = 24 * HOUR;
 /// Stories ranked and stored; the first `top_n` are the creator's list.
 pub(crate) const MAX_STORIES: usize = 15;
 const FAILURES_BEFORE_PROBLEM: i64 = 3;
@@ -44,7 +38,7 @@ pub enum Tier {
 }
 
 impl Tier {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Tier::A => "A",
             Tier::B => "B",
@@ -338,14 +332,16 @@ pub(crate) struct Prepared {
     pub(crate) problems: Vec<SourceProblem>,
 }
 
-/// Items first seen in `[from, to)`, without backlog (see
-/// `feeds::BACKLOG_SECONDS`): an old entry seen for the first time today is
-/// not today's news.
+/// Items first seen in `[from, to)`, without backlog: an entry published
+/// more than `backlog` seconds before it was first seen is not news (see
+/// `Cadence::backlog_seconds`: 48 h for a daily show, 7 d for a weekly one,
+/// whose Mac may have been off for days).
 fn load_items(
     conn: &Connection,
     def: &ShowDef,
     from: i64,
     to: i64,
+    backlog: i64,
 ) -> Result<HashMap<String, ClusterItem>, NewsError> {
     let mut links: HashMap<String, Vec<Url>> = HashMap::new();
     {
@@ -356,7 +352,7 @@ fn load_items(
                AND (i.published_at IS NULL OR i.published_at >= i.first_seen_at - ?3)
              ORDER BY l.item_id, l.url",
         )?;
-        let rows = statement.query_map(params![from, to, BACKLOG_SECONDS], |r| {
+        let rows = statement.query_map(params![from, to, backlog], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for row in rows {
@@ -375,7 +371,7 @@ fn load_items(
            AND (i.published_at IS NULL OR i.published_at >= i.first_seen_at - ?3)
          ORDER BY i.first_seen_at, i.id",
     )?;
-    let rows = statement.query_map(params![from, to, BACKLOG_SECONDS, def.id], |r| {
+    let rows = statement.query_map(params![from, to, backlog, def.id], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -443,13 +439,14 @@ fn load_items(
     Ok(items)
 }
 
-/// Items shown in the top `top_n` of ranked runs in the last 72 h, with the
-/// cutoff of the most recent such run.
+/// Items shown in the top `top_n` of ranked runs in the last `lookback`
+/// seconds, with the cutoff of the most recent such run.
 fn load_prev_shown(
     conn: &Connection,
     show_id: &str,
     cutoff: i64,
     top_n: u8,
+    lookback: i64,
 ) -> Result<HashMap<String, i64>, NewsError> {
     let mut statement = conn.prepare(
         "SELECT si.item_id, MAX(r.cutoff_at)
@@ -461,27 +458,27 @@ fn load_prev_shown(
          GROUP BY si.item_id",
     )?;
     let rows = statement.query_map(
-        params![
-            cutoff.saturating_sub(LOOKBACK_SECONDS),
-            cutoff,
-            top_n,
-            show_id
-        ],
+        params![cutoff.saturating_sub(lookback), cutoff, top_n, show_id],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
     )?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The previous ranked run's cutoff. A missed run ranked nothing, so it does
-/// not move the window.
-fn window_start(conn: &Connection, show_id: &str, cutoff: i64) -> Result<i64, NewsError> {
+/// The previous ranked run's cutoff, or `first_window` before the cutoff. A
+/// missed run ranked nothing, so it does not move the window.
+fn window_start(
+    conn: &Connection,
+    show_id: &str,
+    cutoff: i64,
+    first_window: i64,
+) -> Result<i64, NewsError> {
     let previous: Option<i64> = conn.query_row(
         "SELECT MAX(cutoff_at) FROM news_runs
          WHERE show_id = ?1 AND state = 'ranked' AND cutoff_at < ?2",
         params![show_id, cutoff],
         |r| r.get(0),
     )?;
-    Ok(previous.unwrap_or_else(|| cutoff.saturating_sub(FIRST_WINDOW_SECONDS)))
+    Ok(previous.unwrap_or_else(|| cutoff.saturating_sub(first_window)))
 }
 
 pub(crate) fn prepare(
@@ -490,21 +487,23 @@ pub(crate) fn prepare(
     cutoff: i64,
 ) -> Result<Prepared, NewsError> {
     let rules = &cfg.def.ranking;
-    let window_start = window_start(conn, &cfg.id, cutoff)?;
+    let lookback = cfg.cadence.lookback_seconds();
+    let window_start = window_start(conn, &cfg.id, cutoff, cfg.cadence.first_window_seconds())?;
     let items = load_items(
         conn,
         &cfg.def,
-        cutoff.saturating_sub(LOOKBACK_SECONDS),
+        cutoff.saturating_sub(lookback),
         cutoff,
+        cfg.cadence.backlog_seconds(),
     )?;
-    let prev_shown = load_prev_shown(conn, &cfg.id, cutoff, cfg.top_n)?;
+    let prev_shown = load_prev_shown(conn, &cfg.id, cutoff, cfg.top_n, lookback)?;
     let stop: BTreeSet<String> = cfg.def.cluster.stop_terms.iter().cloned().collect();
     let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
     ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
     let opts = ClusterOptions {
         japanese_terms: cfg.def.cluster.japanese_terms,
     };
-    let mut candidates: Vec<Candidate> = cluster(&ordered, &stop, LOOKBACK_SECONDS, opts)
+    let mut candidates: Vec<Candidate> = cluster(&ordered, &stop, lookback, opts)
         .into_iter()
         .map(|story| Candidate::new(story, &items, rules))
         .filter(|c| eligible(c, &prev_shown, window_start, cutoff))
@@ -527,7 +526,11 @@ fn daily_candidates(prepared: &mut Prepared, rules: &RankingSpec) {
     prepared.candidates.truncate(MAX_STORIES);
 }
 
-fn existing_run(conn: &Connection, show_id: &str, date: &str) -> Result<Option<RunId>, NewsError> {
+pub(crate) fn existing_run(
+    conn: &Connection,
+    show_id: &str,
+    date: &str,
+) -> Result<Option<RunId>, NewsError> {
     Ok(conn
         .query_row(
             "SELECT id FROM news_runs WHERE show_id = ?1 AND run_date = ?2",
@@ -538,7 +541,7 @@ fn existing_run(conn: &Connection, show_id: &str, date: &str) -> Result<Option<R
         .map(RunId))
 }
 
-fn new_run_id() -> Result<String, NewsError> {
+pub(crate) fn new_run_id() -> Result<String, NewsError> {
     let mut random = [0u8; 12];
     getrandom::getrandom(&mut random)
         .map_err(|_| NewsError::Invalid("no random source".to_string()))?;
@@ -706,6 +709,7 @@ pub fn preview(
 mod tests {
     use super::*;
     use crate::db;
+    use crate::news::config::Cadence;
     use crate::news::sources::{self, SourceOverrides, SourceSpec};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -922,7 +926,15 @@ mod tests {
         );
         let primary = |show: &str, id: &str| {
             let def = builtin_show(show).unwrap();
-            load_items(&conn, def, CUTOFF - 24 * H, CUTOFF).unwrap()[id].is_primary
+            load_items(
+                &conn,
+                def,
+                CUTOFF - 24 * H,
+                CUTOFF,
+                Cadence::Daily.backlog_seconds(),
+            )
+            .unwrap()[id]
+                .is_primary
         };
         // The official role is primary for Jplaunch, whatever the host.
         assert!(primary(JPLAUNCH_SHOW, "x"));
@@ -1650,7 +1662,7 @@ mod tests {
 
     #[test]
     fn a_feed_of_month_old_entries_does_not_rank_on_its_first_poll() {
-        use crate::news::feeds::{ParsedEntry, store_entries};
+        use crate::news::feeds::{BACKLOG_SECONDS, ParsedEntry, store_entries};
         const DAY: i64 = 24 * H;
         let mut conn = setup();
         let first_poll = CUTOFF - 2 * H;
@@ -2184,8 +2196,21 @@ mod tests {
             .unwrap();
         let conn = db.open();
         let next = CUTOFF + 24 * H;
-        let window_before = window_start(&conn, "jp-ai-news", next).unwrap();
-        let shown_before = load_prev_shown(&conn, "jp-ai-news", next, 3).unwrap();
+        let window_before = window_start(
+            &conn,
+            "jp-ai-news",
+            next,
+            Cadence::Daily.first_window_seconds(),
+        )
+        .unwrap();
+        let shown_before = load_prev_shown(
+            &conn,
+            "jp-ai-news",
+            next,
+            3,
+            Cadence::Daily.lookback_seconds(),
+        )
+        .unwrap();
         assert_eq!(window_before, CUTOFF);
         assert!(!shown_before.is_empty());
 
@@ -2214,15 +2239,28 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            window_start(&conn, "jp-ai-news", next).unwrap(),
+            window_start(
+                &conn,
+                "jp-ai-news",
+                next,
+                Cadence::Daily.first_window_seconds()
+            )
+            .unwrap(),
             window_before
         );
         assert_eq!(
-            load_prev_shown(&conn, "jp-ai-news", next, 3).unwrap(),
+            load_prev_shown(
+                &conn,
+                "jp-ai-news",
+                next,
+                3,
+                Cadence::Daily.lookback_seconds()
+            )
+            .unwrap(),
             shown_before
         );
         assert_eq!(
-            window_start(&conn, "show-b", next).unwrap(),
+            window_start(&conn, "show-b", next, Cadence::Daily.first_window_seconds()).unwrap(),
             CUTOFF + 10 * H,
             "each show reads its own runs"
         );

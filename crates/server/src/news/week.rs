@@ -1,12 +1,17 @@
-//! Weekly ranking: categories, verdicts and the spread rule. Pure: no
-//! database, no network. Takes the candidates `rank::prepare` built and
-//! returns the ranked stories and the 【未確認】 watch list.
+//! The weekly show: categories, verdicts and the spread rule (pure: no
+//! database, no network), then the weekly cutoff run, which stores the
+//! ranked stories, the 【未確認】 watch list and the default selections.
 
 use chrono::NaiveDate;
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use super::NewsError;
 use super::config::NewsConfig;
-use super::rank::{Candidate, ItemRef, MAX_STORIES, Prepared, SourceProblem, Tier, item_ref, tier};
+use super::rank::{
+    self, Candidate, ItemRef, MAX_STORIES, Prepared, RunId, SourceProblem, Tier, item_ref, tier,
+};
+use super::schedule::pick_deadline;
 use super::shows::{CategorySpec, PublisherRule, RankingSpec, ShowDef, SpreadSpec};
 
 pub const SCHEMA: &str = "news-week/v1";
@@ -14,6 +19,9 @@ pub const SCHEMA: &str = "news-week/v1";
 pub const WATCH_MAX: usize = 3;
 
 const OTHER: &str = "other";
+/// The week before a cutoff in which a show must have read items for its
+/// run to count as missed.
+const WEEK_SECONDS: i64 = 7 * 24 * 3600;
 
 #[derive(Debug, Clone)]
 pub struct Classified {
@@ -129,8 +137,6 @@ pub fn spread(ranked: Vec<Classified>, spec: &SpreadSpec) -> Vec<Classified> {
 }
 
 /// Ranked stories (at most 15) and the watch list (at most 3).
-// Task 8 wires this into the weekly run; remove the allow then.
-#[allow(dead_code)]
 pub(crate) fn rank_week(
     prepared: Prepared,
     cfg: &NewsConfig,
@@ -246,6 +252,165 @@ pub fn build_week(
         watch: list(watch, false),
         problems,
     }
+}
+
+// ---- the weekly run ----
+
+/// A story's place in the long video and the shorts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub position: u8,
+    pub kept: bool,
+    pub short: bool,
+    /// False while the row is the show's default.
+    pub by_creator: bool,
+}
+
+/// Whether the show read any item in the week before `cutoff`: an item of a
+/// source joined to it (enabled or not) first seen in
+/// `[cutoff - 7 d, cutoff)`. A weekly run is recorded missed only then.
+pub fn polled_before_cutoff(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    cutoff: i64,
+) -> Result<bool, NewsError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM news_items i
+            JOIN news_show_sources j ON j.source_id = i.source_id AND j.show_id = ?1
+            WHERE i.first_seen_at >= ?2 AND i.first_seen_at < ?3)",
+        params![cfg.id, cutoff.saturating_sub(WEEK_SECONDS), cutoff],
+        |r| r.get(0),
+    )?)
+}
+
+/// Ranks the week and stores the run, its stories and the default
+/// selections in one `IMMEDIATE` transaction. No network. Idempotent per
+/// show and run date: a second call returns the first run's id. Watch
+/// stories are kept only in the stored document.
+pub fn run_week_cutoff(
+    conn: &mut Connection,
+    cfg: &NewsConfig,
+    run_date: NaiveDate,
+    cutoff_at: i64,
+    now: i64,
+) -> Result<RunId, NewsError> {
+    let limits = cfg
+        .def
+        .selection
+        .as_ref()
+        .ok_or_else(|| NewsError::Invalid(format!("{}: no selection limits", cfg.id)))?;
+    let date_text = run_date.format("%Y-%m-%d").to_string();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(id) = rank::existing_run(&tx, &cfg.id, &date_text)? {
+        return Ok(id);
+    }
+    let mut prepared = rank::prepare(&tx, cfg, cutoff_at)?;
+    let window_start = prepared.window_start;
+    let problems = std::mem::take(&mut prepared.problems);
+    let (ranked, watch) = rank_week(prepared, cfg);
+    let doc = build_week(
+        cfg,
+        run_date,
+        cutoff_at,
+        window_start,
+        &ranked,
+        &watch,
+        problems,
+    );
+    let ranked_json = serde_json::to_string(&doc)
+        .map_err(|e| NewsError::Invalid(format!("week document: {e}")))?;
+    let problems_json = serde_json::to_string(&doc.problems)
+        .map_err(|e| NewsError::Invalid(format!("problems document: {e}")))?;
+
+    let run_id = rank::new_run_id()?;
+    tx.execute(
+        "INSERT INTO news_runs
+            (id, show_id, run_date, state, cutoff_at, window_start, ranked_json, problems_json,
+             created_at, pick_deadline_at)
+         VALUES (?1, ?2, ?3, 'ranked', ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            run_id,
+            cfg.id,
+            date_text,
+            cutoff_at,
+            window_start,
+            ranked_json,
+            problems_json,
+            now,
+            pick_deadline(now, cfg, run_date),
+        ],
+    )?;
+    for (classified, story) in ranked.iter().zip(&doc.stories) {
+        let tier = story
+            .tier
+            .ok_or_else(|| NewsError::Invalid("a ranked weekly story has no tier".into()))?;
+        tx.execute(
+            "INSERT INTO news_run_stories
+                (run_id, story_key, position, tier, headline, primary_item_id,
+                 publishers, hn_points_per_hour, jp_covered, category)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, ?8)",
+            params![
+                run_id,
+                story.key,
+                story.position,
+                tier.as_str(),
+                story.headline,
+                story.primary.as_ref().map(|p| p.id.as_str()),
+                story.publishers,
+                story.category,
+            ],
+        )?;
+        for item in &classified.candidate.items {
+            tx.execute(
+                "INSERT INTO news_run_story_items(run_id, story_key, item_id) VALUES (?1, ?2, ?3)",
+                params![run_id, story.key, item.id],
+            )?;
+        }
+    }
+    let shown = doc.stories.len().min(usize::from(cfg.top_n));
+    for story in &doc.stories[..shown] {
+        let kept = story.position <= limits.keep_default;
+        // A short is always kept (the table checks it).
+        let short = kept && story.position <= limits.shorts_default;
+        tx.execute(
+            "INSERT INTO news_run_selections
+                (run_id, position, kept, short, changed_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'default', ?5)",
+            params![run_id, story.position, kept, short, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(RunId(run_id))
+}
+
+/// The run's selections by position.
+pub fn selections(conn: &Connection, run_id: &str) -> Result<Vec<Selection>, NewsError> {
+    let mut statement = conn.prepare(
+        "SELECT position, kept, short, changed_by FROM news_run_selections
+         WHERE run_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([run_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, bool>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (position, kept, short, changed_by) = row?;
+        let position = u8::try_from(position)
+            .map_err(|_| NewsError::Invalid(format!("selection position {position}")))?;
+        out.push(Selection {
+            position,
+            kept,
+            short,
+            by_creator: changed_by == "creator",
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -567,5 +732,294 @@ mod tests {
         assert!(doc.watch[0].unconfirmed);
         let json = serde_json::to_value(&doc).unwrap();
         assert!(json.get("showId").is_some() && json["stories"][0].get("categoryLabel").is_some());
+    }
+
+    // ---- the weekly run ----
+
+    mod run {
+        use super::super::*;
+        use crate::db;
+        use crate::news::rank::preview;
+        use crate::news::schedule::cutoff_at;
+        use crate::news::shows::{JPLAUNCH_SHOW, builtin_show};
+        use chrono::NaiveTime;
+        use rusqlite::{Connection, params};
+
+        fn cfg() -> NewsConfig {
+            NewsConfig::from_def(
+                builtin_show(JPLAUNCH_SHOW).unwrap(),
+                chrono_tz::America::Chicago,
+            )
+        }
+
+        fn jst(date: &str, hm: &str) -> i64 {
+            let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+            cutoff_at(d, NaiveTime::parse_from_str(hm, "%H:%M").unwrap())
+        }
+
+        fn friday() -> NaiveDate {
+            NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()
+        }
+
+        fn cutoff() -> i64 {
+            jst("2026-12-11", "21:00")
+        }
+
+        /// A migrated database with one official source joined to the
+        /// weekly show.
+        fn setup() -> Connection {
+            let mut conn = db::open_in_memory().unwrap();
+            db::migrate(&mut conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO news_shows(id,name,cadence) VALUES('jplaunch-news','Jplaunch News','weekly');
+                 INSERT INTO news_sources(id,name,url,language,capture_pages,poll_active_minutes,poll_idle_minutes)
+                    VALUES('gov','Gov','https://gov.example/feed','ja',0,120,120);
+                 INSERT INTO news_show_sources(show_id,source_id,role,standalone,unconfirmed,enabled)
+                    VALUES('jplaunch-news','gov','official',1,0,1);",
+            )
+            .unwrap();
+            conn
+        }
+
+        fn add(conn: &Connection, id: &str, title: &str, first_seen: i64, published: Option<i64>) {
+            conn.execute(
+                "INSERT INTO news_items(id,source_id,guid,canonical_url,title,first_seen_at,published_at,language)
+                 VALUES(?1,'gov',?1,?2,?3,?4,?5,'ja')",
+                params![id, format!("https://gov.example/{id}"), title, first_seen, published],
+            )
+            .unwrap();
+        }
+
+        const WORDS: [&str; 9] = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        ];
+
+        /// `n` unrelated official stories first seen on Thursday.
+        fn stories(conn: &Connection, n: usize) {
+            for (k, word) in WORDS.iter().take(n).enumerate() {
+                let at = jst("2026-12-10", "12:00") + i64::try_from(k).unwrap();
+                add(
+                    conn,
+                    &format!("i{k}"),
+                    &format!("plain {word} story"),
+                    at,
+                    None,
+                );
+            }
+        }
+
+        fn count(conn: &Connection, sql: &str) -> i64 {
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+
+        fn stored(conn: &Connection, id: &RunId) -> WeekDoc {
+            let json: String = conn
+                .query_row(
+                    "SELECT ranked_json FROM news_runs WHERE id = ?1",
+                    [&id.0],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&json).unwrap()
+        }
+
+        #[test]
+        fn weekly_run_is_once_per_show_and_date() {
+            let mut conn = setup();
+            stories(&conn, 3);
+            let now = cutoff() + 60;
+            let first = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), now).unwrap();
+            let again = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), now + 60).unwrap();
+            assert_eq!(first, again);
+            assert!(
+                first.0.starts_with("nr_") && first.0.len() == 27,
+                "{first:?}"
+            );
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_runs"), 1);
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_run_stories"), 3);
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_run_selections"), 3);
+            let (show, date, state, deadline, created): (String, String, String, i64, i64) = conn
+                .query_row(
+                    "SELECT show_id, run_date, state, pick_deadline_at, created_at FROM news_runs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (show.as_str(), date.as_str(), state.as_str()),
+                (JPLAUNCH_SHOW, "2026-12-11", "ranked")
+            );
+            assert_eq!(deadline, jst("2026-12-12", "09:00"));
+            assert_eq!(created, now);
+            let doc = stored(&conn, &first);
+            assert_eq!(doc.schema, SCHEMA);
+            assert_eq!(doc.show_id, JPLAUNCH_SHOW);
+            assert_eq!(doc.cutoff_at, cutoff());
+            // The first weekly run looks back a week.
+            assert_eq!(doc.window_start, cutoff() - 7 * 24 * 3600);
+            let row: (String, String, i64, Option<f64>, i64) = conn
+                .query_row(
+                    "SELECT tier, category, publishers, hn_points_per_hour, jp_covered
+                     FROM news_run_stories WHERE run_id = ?1 AND position = 1",
+                    [&first.0],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("B".into(), "other".into(), 0, None, 0));
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_run_story_items"), 3);
+        }
+
+        #[test]
+        fn default_selection_keeps_five_and_shorts_three() {
+            let mut conn = setup();
+            stories(&conn, 9);
+            let id = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), cutoff() + 60).unwrap();
+            assert_eq!(stored(&conn, &id).stories.len(), 9);
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_run_stories"), 9);
+            let rows = selections(&conn, &id.0).unwrap();
+            assert_eq!(rows.len(), 7);
+            for s in &rows {
+                assert_eq!(s.kept, s.position <= 5, "{s:?}");
+                assert_eq!(s.short, s.position <= 3, "{s:?}");
+                assert!(!s.by_creator);
+            }
+            let positions: Vec<u8> = rows.iter().map(|s| s.position).collect();
+            assert_eq!(positions, [1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT count(*) FROM news_run_selections WHERE changed_by = 'default'"
+                ),
+                7
+            );
+        }
+
+        #[test]
+        fn thin_week_defaults() {
+            let mut conn = setup();
+            stories(&conn, 2);
+            let id = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), cutoff() + 60).unwrap();
+            let rows = selections(&conn, &id.0).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|s| s.kept && s.short && !s.by_creator));
+        }
+
+        #[test]
+        fn empty_week_has_a_run_and_no_selections() {
+            let mut conn = setup();
+            let id = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), cutoff() + 60).unwrap();
+            assert!(stored(&conn, &id).stories.is_empty());
+            assert!(selections(&conn, &id.0).unwrap().is_empty());
+        }
+
+        #[test]
+        fn watch_stories_stay_out_of_the_stored_stories() {
+            let mut conn = setup();
+            conn.execute_batch(
+                "INSERT INTO news_sources(id,name,url,language,capture_pages,poll_active_minutes,poll_idle_minutes)
+                    VALUES('trade','Trade','https://trade.example/feed','ja',0,180,360);
+                 INSERT INTO news_show_sources(show_id,source_id,role,standalone,unconfirmed,enabled)
+                    VALUES('jplaunch-news','trade','trade_press',1,0,1);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO news_items(id,source_id,guid,canonical_url,title,first_seen_at,language)
+                 VALUES('w','trade','w','https://trade.example/w','JESTA導入へ',?1,'ja')",
+                [jst("2026-12-10", "12:00")],
+            )
+            .unwrap();
+            stories(&conn, 1);
+            let id = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), cutoff() + 60).unwrap();
+            let doc = stored(&conn, &id);
+            assert_eq!(doc.watch.len(), 1);
+            assert_eq!(doc.stories.len(), 1);
+            assert_eq!(count(&conn, "SELECT count(*) FROM news_run_stories"), 1);
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT count(*) FROM news_run_story_items WHERE item_id = 'w'"
+                ),
+                0
+            );
+            assert_eq!(selections(&conn, &id.0).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn mac_off_mid_week_items_still_count() {
+            let mut conn = setup();
+            // Published Tue 09:00 JST, first seen Thu 12:00 JST: 51 h later.
+            let seen = jst("2026-12-10", "12:00");
+            add(
+                &conn,
+                "late",
+                "plain kilo story",
+                seen,
+                Some(jst("2026-12-08", "09:00")),
+            );
+            // Published Wed 09:00: 27 h before it was seen.
+            add(
+                &conn,
+                "fresh",
+                "plain lima story",
+                seen + 1,
+                Some(jst("2026-12-09", "09:00")),
+            );
+            let id = run_week_cutoff(&mut conn, &cfg(), friday(), cutoff(), cutoff() + 60).unwrap();
+            let weekly: Vec<String> = stored(&conn, &id)
+                .stories
+                .iter()
+                .map(|s| s.headline.clone())
+                .collect();
+            assert!(
+                weekly.contains(&"plain kilo story".to_string()),
+                "{weekly:?}"
+            );
+            assert!(
+                weekly.contains(&"plain lima story".to_string()),
+                "{weekly:?}"
+            );
+            // The same show ranked daily keeps the 48 h backlog rule.
+            let mut daily = cfg();
+            daily.cadence = crate::news::config::Cadence::Daily;
+            let value = preview(&conn, &daily, jst("2026-12-10", "13:00")).unwrap();
+            let headlines: Vec<&str> = value["stories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["headline"].as_str().unwrap())
+                .collect();
+            assert_eq!(headlines, ["plain lima story"]);
+        }
+
+        #[test]
+        fn polled_counts_items_of_the_show_in_the_week_before_the_cutoff() {
+            let conn = setup();
+            assert!(!polled_before_cutoff(&conn, &cfg(), cutoff()).unwrap());
+            // Seen after the cutoff, or more than a week before: not this week.
+            add(&conn, "after", "plain after story", cutoff(), None);
+            add(
+                &conn,
+                "old",
+                "plain old story",
+                cutoff() - 7 * 24 * 3600 - 1,
+                None,
+            );
+            assert!(!polled_before_cutoff(&conn, &cfg(), cutoff()).unwrap());
+            add(
+                &conn,
+                "in",
+                "plain in story",
+                cutoff() - 7 * 24 * 3600,
+                None,
+            );
+            assert!(polled_before_cutoff(&conn, &cfg(), cutoff()).unwrap());
+            // A source the show turned off still shows that the show polled.
+            conn.execute_batch("UPDATE news_show_sources SET enabled = 0")
+                .unwrap();
+            assert!(polled_before_cutoff(&conn, &cfg(), cutoff()).unwrap());
+            // Another show's items do not count.
+            conn.execute_batch("DELETE FROM news_show_sources").unwrap();
+            assert!(!polled_before_cutoff(&conn, &cfg(), cutoff()).unwrap());
+        }
     }
 }

@@ -1,6 +1,6 @@
 use contentgen_server::db;
 
-const NEWS_TABLES: [&str; 14] = [
+const NEWS_TABLES: [&str; 16] = [
     "news_sources",
     "news_shows",
     "news_show_sources",
@@ -15,6 +15,8 @@ const NEWS_TABLES: [&str; 14] = [
     "news_run_picks",
     "news_telegram",
     "news_telegram_messages",
+    "news_run_selections",
+    "news_run_selection_close",
 ];
 
 fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
@@ -474,4 +476,74 @@ fn upgrade_from_27_moves_runs_to_the_ai_show() {
         [run],
     )
     .unwrap();
+}
+
+#[test]
+fn upgrade_from_28_adds_selections() {
+    let mut conn = database_at(28);
+    let run = "nr_0123456789abcdef01234567";
+    insert_run(&conn, run, "jp-ai-news", "2026-12-10").unwrap();
+    conn.execute(
+        "INSERT INTO news_run_stories(run_id,story_key,position,tier,headline) VALUES(?1,'k',1,'B','H')",
+        [run],
+    )
+    .unwrap();
+    assert!(!table_exists(&conn, "news_run_selections"));
+
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 28);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    assert!(table_exists(&conn, "news_run_selections"));
+    assert!(table_exists(&conn, "news_run_selection_close"));
+
+    let select = |position: i64, kept: i64, short: i64, by: &str| {
+        conn.execute(
+            "INSERT OR REPLACE INTO news_run_selections(run_id,position,kept,short,changed_by,updated_at)
+             VALUES(?1,?2,?3,?4,?5,10)",
+            rusqlite::params![run, position, kept, short, by],
+        )
+    };
+    select(1, 1, 1, "default").unwrap();
+    select(1, 1, 0, "creator").unwrap();
+    select(1, 0, 0, "creator").unwrap();
+    // A short story is always kept.
+    assert!(select(1, 0, 1, "creator").is_err());
+    assert!(select(1, 1, 1, "someone").is_err());
+    assert!(select(1, 2, 0, "default").is_err());
+    // A selection names a stored story.
+    assert!(select(2, 1, 0, "default").is_err());
+    assert!(select(16, 1, 0, "default").is_err());
+
+    conn.execute(
+        "INSERT INTO news_run_selection_close(run_id,source,closed_at) VALUES(?1,'deadline',20)",
+        [run],
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO news_run_selection_close(run_id,source,closed_at) VALUES(?1,'creator',30)",
+            [run],
+        )
+        .is_err(),
+        "one close per run"
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO news_run_selection_close(run_id,source,closed_at) VALUES('nr_ghost','deadline',20)",
+            [],
+        )
+        .is_err()
+    );
+
+    // Deleting the run removes its selections and its close.
+    conn.execute("DELETE FROM news_runs WHERE id = ?1", [run])
+        .unwrap();
+    let left: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM news_run_selections) + (SELECT count(*) FROM news_run_selection_close)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
 }

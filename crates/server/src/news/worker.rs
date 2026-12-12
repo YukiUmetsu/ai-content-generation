@@ -1,12 +1,13 @@
 //! The news desk worker. A tick each minute polls due feeds, captures pages,
-//! runs the daily JST cutoff, applies the pick deadline and sends queued
-//! Telegram messages. A second loop long-polls Telegram for pairing and
+//! runs each enabled show's JST cutoff (daily or weekly), applies the pick
+//! deadline and sends queued Telegram messages. A second loop long-polls Telegram for pairing and
 //! picks.
 //!
 //! Off means off: both loops read the config first and make no request while
 //! it is missing or says `enabled: false`. Logs name a step and an error kind
 //! only, never retrieved text, a URL or the bot token.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -19,12 +20,12 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use super::config::{self, DeskConfig, NewsConfig};
+use super::config::{self, Cadence, DeskConfig, NewsConfig};
 use super::robots::RobotsCache;
 use super::schedule::{self, CutoffAction};
 use super::shows::AI_SHOW;
 use super::sources::SourceKind;
-use super::{NewsDeps, NewsError, capture, feeds, rank, sources, telegram};
+use super::{NewsDeps, NewsError, capture, feeds, rank, sources, telegram, week};
 use crate::credentials::{CredentialError, ProviderCredentials, ProviderId};
 use crate::db::DbError;
 use crate::state::AppState;
@@ -62,9 +63,10 @@ pub struct NewsRuntime {
     token_forgotten: AtomicBool,
     /// Telegram refused the token (401) and has not accepted it since.
     unauthorized_run: AtomicBool,
-    /// The JST date of a late run that is waiting for due feeds, and when it
-    /// began waiting. Kept in memory: a restart starts the wait again.
-    late_start: Mutex<Option<(NaiveDate, i64)>>,
+    /// By show id: the run date of a late run that is waiting for due
+    /// feeds, and when it began waiting. Kept in memory: a restart starts
+    /// the wait again.
+    late_start: Mutex<HashMap<String, (NaiveDate, i64)>>,
 }
 
 impl std::fmt::Debug for NewsRuntime {
@@ -86,40 +88,48 @@ impl NewsRuntime {
             token: tokio::sync::Mutex::new(None),
             token_forgotten: AtomicBool::new(false),
             unauthorized_run: AtomicBool::new(false),
-            late_start: Mutex::new(None),
+            late_start: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The late start, even after a panic poisoned the lock: the value is a
-    /// plain pair, so it is never half-written, and losing it would let a
+    /// The late starts, even after a panic poisoned the lock: each value is
+    /// a plain pair, so it is never half-written, and losing it would let a
     /// wait run past its 15 minutes.
-    fn late_start(&self) -> std::sync::MutexGuard<'_, Option<(NaiveDate, i64)>> {
+    fn late_start(&self) -> std::sync::MutexGuard<'_, HashMap<String, (NaiveDate, i64)>> {
         self.late_start
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// When the late run for `date` began waiting, recording `now` if it
+    /// When `show`'s late run for `date` began waiting, recording `now` if it
     /// begins now.
-    fn begin_late_run(&self, date: NaiveDate, now: i64) -> i64 {
+    fn begin_late_run(&self, show: &str, date: NaiveDate, now: i64) -> i64 {
         let mut late = self.late_start();
-        match *late {
-            Some((d, started)) if d == date => started,
+        match late.get(show) {
+            Some(&(d, started)) if d == date => started,
             _ => {
-                *late = Some((date, now));
+                late.insert(show.to_string(), (date, now));
                 now
             }
         }
     }
 
-    /// Whether a late run for `date` is still within its wait at `now`.
-    fn late_run_waiting(&self, date: NaiveDate, now: i64) -> bool {
+    /// Whether `show`'s late run for `date` is still within its wait at `now`.
+    fn late_run_waiting(&self, show: &str, date: NaiveDate, now: i64) -> bool {
         self.late_start()
-            .is_some_and(|(d, started)| d == date && schedule::late_wait_open(started, now))
+            .get(show)
+            .is_some_and(|&(d, started)| d == date && schedule::late_wait_open(started, now))
     }
 
-    fn end_late_run(&self) {
-        *self.late_start() = None;
+    fn end_late_run(&self, show: &str) {
+        self.late_start().remove(show);
+    }
+
+    /// Forgets the late runs of shows not in `enabled`: a show turned off
+    /// mid-wait does not resume it when turned on again.
+    fn keep_late_runs_of(&self, enabled: &[NewsConfig]) {
+        self.late_start()
+            .retain(|show, _| enabled.iter().any(|cfg| &cfg.id == show));
     }
 
     pub fn config_path(&self) -> &Path {
@@ -238,9 +248,13 @@ pub struct TickReport {
     pub poll_failures: usize,
     pub new_items: usize,
     pub captured: usize,
-    /// `ranked` or `missed` when this tick ran today's cutoff, `draining`
-    /// while a late run waits for due feeds.
+    /// The AI show's outcome: `ranked` or `missed` when this tick ran
+    /// today's cutoff, `draining` while a late run waits for due feeds.
     pub cutoff: Option<&'static str>,
+    /// Every show's outcome, by show id, in the same words. Not in the
+    /// status JSON yet, which keeps #163's fields.
+    #[serde(skip)]
+    pub cutoffs: BTreeMap<String, &'static str>,
     pub deadline_picks: usize,
     pub sent: usize,
     /// Why queued messages were not sent: `unpaired`, `no-token`,
@@ -262,6 +276,7 @@ impl TickReport {
             new_items: 0,
             captured: 0,
             cutoff: None,
+            cutoffs: BTreeMap::new(),
             deadline_picks: 0,
             sent: 0,
             telegram: None,
@@ -271,6 +286,13 @@ impl TickReport {
 
     fn failed(&mut self, step: &str, err: &NewsError) {
         self.failed_steps.push(format!("{step}:{}", err.kind()));
+    }
+
+    fn note_cutoff(&mut self, show: &str, outcome: &'static str) {
+        if show == AI_SHOW {
+            self.cutoff = Some(outcome);
+        }
+        self.cutoffs.insert(show.to_string(), outcome);
     }
 }
 
@@ -287,15 +309,12 @@ fn open(state: &AppState) -> Result<Connection, NewsError> {
 pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickReport, NewsError> {
     let runtime = state.news();
     let desk = runtime.config()?;
-    let cfg = desk
-        .show(AI_SHOW)
-        .cloned()
-        .expect("the AI show is built in");
+    let shows: Vec<NewsConfig> = desk.enabled().cloned().collect();
     let mut report = TickReport::off(now);
-    if !cfg.enabled {
-        // A late run waiting when the desk was turned off does not resume
-        // when it is turned on again: that start begins its own wait.
-        runtime.end_late_run();
+    // A late run waiting when its show was turned off does not resume when
+    // it is turned on again: that start begins its own wait.
+    runtime.keep_late_runs_of(&shows);
+    if shows.is_empty() {
         runtime.record(&report);
         return Ok(report);
     }
@@ -324,12 +343,17 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
             Err(err) => report.failed("capture", &err),
         }
     }
-    if let Err(err) = cutoff_step(runtime, &factory, deps, &cfg, now, &mut report).await {
-        report.failed("cutoff", &err);
+    for cfg in &shows {
+        if let Err(err) = cutoff_step(runtime, &factory, deps, cfg, now, &mut report).await {
+            report.failed("cutoff", &err);
+        }
     }
-    match factory().and_then(|mut conn| telegram::apply_deadline(&mut conn, &cfg, now)) {
-        Ok(picked) => report.deadline_picks = usize::from(picked.is_some()),
-        Err(err) => report.failed("deadline", &err),
+    // The weekly deadline arrives with the weekly message.
+    for cfg in shows.iter().filter(|cfg| cfg.cadence == Cadence::Daily) {
+        match factory().and_then(|mut conn| telegram::apply_deadline(&mut conn, cfg, now)) {
+            Ok(picked) => report.deadline_picks += usize::from(picked.is_some()),
+            Err(err) => report.failed("deadline", &err),
+        }
     }
     if let Err(err) = send(state, deps, &factory, &clock, &mut report).await {
         report.failed("send", &err);
@@ -383,9 +407,9 @@ async fn poll_feeds(
     }
 }
 
-/// Runs or records today's cutoff when it is due, and makes sure today's
+/// Runs or records a show's cutoff when it is due, and makes sure its
 /// message is queued: a crash between the run and the queue heals on the
-/// next tick.
+/// next tick. A weekly ranked run queues nothing yet.
 async fn cutoff_step(
     runtime: &NewsRuntime,
     factory: &impl Fn() -> Result<Connection, NewsError>,
@@ -394,19 +418,30 @@ async fn cutoff_step(
     now: i64,
     report: &mut TickReport,
 ) -> Result<(), NewsError> {
-    let today = schedule::jst_date(now);
+    let run_date = schedule::run_date_for(now, cfg);
     let existing: Option<(String, String)> = factory()?
         .query_row(
             "SELECT id, state FROM news_runs WHERE show_id = ?1 AND run_date = ?2",
-            params![cfg.id, today.format("%Y-%m-%d").to_string()],
+            params![cfg.id, run_date.format("%Y-%m-%d").to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let mut action = schedule::cutoff_action(now, cfg, existing.as_ref().map(|(_, s)| s.as_str()));
+    let polled = match cfg.cadence {
+        Cadence::Daily => true,
+        Cadence::Weekly(_) if existing.is_some() => true,
+        Cadence::Weekly(_) => week::polled_before_cutoff(
+            &factory()?,
+            cfg,
+            schedule::cutoff_at(run_date, cfg.cutoff_jst),
+        )?,
+    };
+    let mut action =
+        schedule::cutoff_action(now, cfg, existing.as_ref().map(|(_, s)| s.as_str()), polled);
     // A late run that began waiting before the missed line still runs, but
     // only within its wait (see `schedule::late_wait_open`).
-    if let CutoffAction::Missed { run_date } = action
-        && runtime.late_run_waiting(run_date, now)
+    if existing.is_none()
+        && !matches!(action, CutoffAction::Run { .. })
+        && runtime.late_run_waiting(&cfg.id, run_date, now)
     {
         action = CutoffAction::Run {
             run_date,
@@ -423,21 +458,28 @@ async fn cutoff_step(
             // most `LATE_DRAIN_SECONDS`. A network stop ends only a tick's
             // polls, not the wait.
             if schedule::ran_late(cutoff_at, cfg, run_date) {
-                let started = runtime.begin_late_run(run_date, now);
+                let started = runtime.begin_late_run(&cfg.id, run_date, now);
                 let feeds_due = !sources::due(&factory()?, now, 1)?.is_empty();
                 if !schedule::late_wait_over(started, now, feeds_due) {
-                    report.cutoff = Some("draining");
+                    report.note_cutoff(&cfg.id, "draining");
                     return Ok(());
                 }
             }
-            let id = rank::run_cutoff(factory, deps, cfg, run_date, cutoff_at, now).await?;
-            runtime.end_late_run();
-            report.cutoff = Some("ranked");
+            let id = match cfg.cadence {
+                Cadence::Daily => {
+                    rank::run_cutoff(factory, deps, cfg, run_date, cutoff_at, now).await?
+                }
+                Cadence::Weekly(_) => {
+                    week::run_week_cutoff(&mut factory()?, cfg, run_date, cutoff_at, now)?
+                }
+            };
+            runtime.end_late_run(&cfg.id);
+            report.note_cutoff(&cfg.id, "ranked");
             Some((id.0, "ranked".to_string()))
         }
         CutoffAction::Missed { run_date } => {
             let id = rank::record_missed(&factory()?, cfg, run_date, now)?;
-            report.cutoff = Some("missed");
+            report.note_cutoff(&cfg.id, "missed");
             Some((id.0, "missed".to_string()))
         }
         CutoffAction::Wait => existing,
@@ -445,9 +487,9 @@ async fn cutoff_step(
     let Some((run_id, run_state)) = run else {
         return Ok(());
     };
-    let kind = match run_state.as_str() {
-        "ranked" => "top3",
-        "missed" => "problem",
+    let kind = match (run_state.as_str(), cfg.cadence) {
+        ("ranked", Cadence::Daily) => "top3",
+        ("missed", _) => "problem",
         _ => return Ok(()),
     };
     let conn = factory()?;
@@ -462,7 +504,7 @@ async fn cutoff_step(
     if kind == "top3" {
         telegram::queue_top3(&conn, &run_id, cfg)
     } else {
-        telegram::queue_problem(&conn, &run_id, &telegram::missed_run_text(today, cfg))
+        telegram::queue_problem(&conn, &run_id, &telegram::missed_run_text(run_date, cfg))
     }
 }
 
@@ -947,6 +989,171 @@ mod tests {
             assert_eq!(report.cutoff, expected, "at {now}");
         }
         assert_eq!(run_row(&path), None, "nothing ranked");
+    }
+
+    /// The weekly show (Fri 21:00 JST cutoff), with its row in the database.
+    fn weekly_show(path: &Path) -> NewsConfig {
+        crate::db::open(path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO news_shows(id,name,cadence) VALUES('jplaunch-news','Jplaunch News','weekly');",
+            )
+            .unwrap();
+        let def = crate::news::shows::builtin_show(crate::news::shows::JPLAUNCH_SHOW).unwrap();
+        NewsConfig::from_def(def, chrono_tz::America::Chicago)
+    }
+
+    fn jst_on(date: &str, h: u32, m: u32) -> i64 {
+        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        schedule::cutoff_at(date, chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap())
+    }
+
+    fn messages(path: &Path) -> Vec<(String, String)> {
+        crate::db::open(path)
+            .unwrap()
+            .prepare("SELECT kind, body FROM news_telegram_messages ORDER BY kind")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn weekly_show_ranks_at_its_cutoff_and_queues_nothing_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &[]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let cfg = weekly_show(&path);
+        let step = |now: i64| {
+            let (runtime, factory, deps, cfg) = (&runtime, &factory, &deps, &cfg);
+            async move {
+                let mut report = TickReport::off(now);
+                cutoff_step(runtime, factory, deps, cfg, now, &mut report)
+                    .await
+                    .unwrap();
+                report
+            }
+        };
+        let before = step(jst_on("2026-12-11", 20, 59)).await;
+        assert!(before.cutoffs.is_empty(), "{before:?}");
+        let report = step(jst_on("2026-12-11", 21, 5)).await;
+        assert_eq!(report.cutoff, None, "the AI show's field is the AI show's");
+        assert_eq!(report.cutoffs.get("jplaunch-news").copied(), Some("ranked"));
+        let row: (String, String, i64) = factory()
+            .unwrap()
+            .query_row(
+                "SELECT show_id, run_date, cutoff_at FROM news_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "jplaunch-news".into(),
+                "2026-12-11".into(),
+                jst_on("2026-12-11", 21, 0)
+            )
+        );
+        assert!(messages(&path).is_empty(), "the weekly message is Task 9's");
+        // The days after the cutoff belong to the same run: nothing repeats.
+        assert!(step(jst_on("2026-12-14", 9, 0)).await.cutoffs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn weekly_missed_is_recorded_only_after_a_week_of_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &["a"]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let cfg = weekly_show(&path);
+        let step = |now: i64| {
+            let (runtime, factory, deps, cfg) = (&runtime, &factory, &deps, &cfg);
+            async move {
+                let mut report = TickReport::off(now);
+                cutoff_step(runtime, factory, deps, cfg, now, &mut report)
+                    .await
+                    .unwrap();
+                report.cutoffs.get("jplaunch-news").copied()
+            }
+        };
+        // Turned on Saturday morning after the line, having read nothing.
+        assert_eq!(step(jst_on("2026-12-12", 9, 30)).await, None);
+        assert_eq!(
+            factory()
+                .unwrap()
+                .query_row("SELECT count(*) FROM news_runs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // Had it polled that week (source `a` joined to it), the week is missed.
+        factory()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO news_show_sources(show_id,source_id,role,standalone,unconfirmed,enabled)
+                    VALUES('jplaunch-news','a','official',1,0,1);
+                 INSERT INTO news_items(id,source_id,guid,canonical_url,title,first_seen_at,language)
+                    VALUES('ni','a','ni','https://a.example/1','plain story',{},'en');",
+                jst_on("2026-12-10", 12, 0)
+            ))
+            .unwrap();
+        assert_eq!(step(jst_on("2026-12-12", 9, 31)).await, Some("missed"));
+        assert_eq!(step(jst_on("2026-12-12", 9, 32)).await, None, "once");
+        let queued = messages(&path);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, "problem");
+        assert!(queued[0].1.contains("12/11(金)"), "{}", queued[0].1);
+        assert!(
+            queued[0].1.contains("今週のランキングはありません"),
+            "{}",
+            queued[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn late_starts_are_kept_per_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, deps) = due_desk(dir.path(), &["a"]);
+        let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
+        let runtime = NewsRuntime::new(dir.path().join("unused.json"));
+        let daily = NewsConfig::disabled_default();
+        let weekly = weekly_show(&path);
+        // Saturday 05:00 JST: the AI show's 04:00 cutoff and the weekly
+        // show's Friday 21:00 cutoff are both late, and a feed is due.
+        let mut outcomes = Vec::new();
+        for now in [jst_on("2026-12-12", 5, 0), jst_on("2026-12-12", 5, 15)] {
+            let mut report = TickReport::off(now);
+            for cfg in [&daily, &weekly] {
+                cutoff_step(&runtime, &factory, &deps, cfg, now, &mut report)
+                    .await
+                    .unwrap();
+            }
+            outcomes.push(report.cutoffs);
+        }
+        let both = |outcome: &'static str| {
+            BTreeMap::from([
+                ("jp-ai-news".to_string(), outcome),
+                ("jplaunch-news".to_string(), outcome),
+            ])
+        };
+        // Each show's wait began at 05:00 and ends 15 minutes later.
+        assert_eq!(outcomes, [both("draining"), both("ranked")]);
+        assert!(runtime.late_start().is_empty());
+    }
+
+    #[test]
+    fn turning_a_show_off_forgets_only_its_late_start() {
+        let runtime = NewsRuntime::new(PathBuf::from("unused.json"));
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        runtime.begin_late_run("jp-ai-news", date, 1);
+        runtime.begin_late_run("jplaunch-news", date, 2);
+        runtime.keep_late_runs_of(&[NewsConfig::disabled_default()]);
+        let left: Vec<String> = runtime.late_start().keys().cloned().collect();
+        assert_eq!(left, ["jp-ai-news"]);
+        runtime.keep_late_runs_of(&[]);
+        assert!(runtime.late_start().is_empty());
     }
 
     #[tokio::test]

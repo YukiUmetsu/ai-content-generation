@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::config::NewsConfig;
+use super::config::{Cadence, NewsConfig};
 use super::rank::{RankedDoc, RunId};
 use super::schedule::{creator_local, creator_time, cutoff_at, ran_late};
 use super::{NewsDeps, NewsError};
@@ -459,10 +459,14 @@ pub fn compose_top3(
 }
 
 /// The problem text for a run whose cutoff passed with the server off.
-pub fn missed_run_text(jst_date: NaiveDate, cfg: &NewsConfig) -> String {
+pub fn missed_run_text(run_date: NaiveDate, cfg: &NewsConfig) -> String {
+    let period = match cfg.cadence {
+        Cadence::Daily => "今日",
+        Cadence::Weekly(_) => "今週",
+    };
     format!(
-        "{} の締め（{} JST）にサーバーが動いていませんでした。今日のランキングはありません。",
-        jp_date(jst_date),
+        "{} の締め（{} JST）にサーバーが動いていませんでした。{period}のランキングはありません。",
+        jp_date(run_date),
         cfg.cutoff_jst.format("%H:%M")
     )
 }

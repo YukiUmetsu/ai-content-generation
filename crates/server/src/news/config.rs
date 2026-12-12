@@ -39,6 +39,32 @@ impl Cadence {
             Cadence::Weekly(_) => 7 * 24 * 3600,
         }
     }
+
+    /// How long after the cutoff a start still runs it (late) rather than
+    /// recording it missed.
+    pub fn late_start_seconds(self) -> i64 {
+        match self {
+            Cadence::Daily => 8 * 3600,
+            Cadence::Weekly(_) => 12 * 3600,
+        }
+    }
+
+    /// The window of a show's first run, with no earlier run to start from.
+    pub fn first_window_seconds(self) -> i64 {
+        match self {
+            Cadence::Daily => 24 * 3600,
+            Cadence::Weekly(_) => 7 * 24 * 3600,
+        }
+    }
+
+    /// Items first seen longer than this before the cutoff are not read, and
+    /// stories shown that long ago no longer count as shown.
+    pub fn lookback_seconds(self) -> i64 {
+        match self {
+            Cadence::Daily => 72 * 3600,
+            Cadence::Weekly(_) => 10 * 24 * 3600,
+        }
+    }
 }
 
 /// One show's settings: the show file's defaults with the creator's changes.
