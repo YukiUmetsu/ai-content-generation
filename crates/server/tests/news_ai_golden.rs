@@ -13,7 +13,7 @@ use contentgen_server::news::config::{DeskConfig, NewsConfig};
 use contentgen_server::news::feeds::{self, ParsedEntry};
 use contentgen_server::news::rank::{self, RankedDoc, RunId};
 use contentgen_server::news::schedule::{cutoff_at, pick_deadline};
-use contentgen_server::news::shows::{self, AI_SHOW};
+use contentgen_server::news::shows::{self, AI_SHOW, JPLAUNCH_SHOW};
 use contentgen_server::news::{NewsDeps, NewsError, sources, telegram};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -147,8 +147,9 @@ fn day_output(conn: &Connection, run: &RunId, cfg: &NewsConfig) -> Value {
     })
 }
 
-#[tokio::test]
-async fn ai_show_output_is_frozen() {
+/// The AI show's output for the fixture items, normalized, with the shows
+/// of `desk` seeded.
+async fn ai_output(desk: DeskConfig) -> Value {
     let items: Vec<Item> =
         serde_json::from_str(&std::fs::read_to_string(dir().join("items.json")).unwrap()).unwrap();
 
@@ -156,9 +157,6 @@ async fn ai_show_output_is_frozen() {
     let path = tmp.path().join("golden.sqlite3");
     let mut conn = db::open(&path).unwrap();
     db::migrate(&mut conn).unwrap();
-    let mut desk = DeskConfig::disabled_default();
-    desk.shows.retain(|show| show.id == AI_SHOW);
-    desk.shows[0].enabled = true;
     sources::seed(&mut conn, &desk).unwrap();
     let factory = || -> Result<Connection, NewsError> { Ok(db::open(&path).unwrap()) };
 
@@ -201,15 +199,41 @@ async fn ai_show_output_is_frozen() {
         "preview": preview,
     });
     normalize(&mut actual, &runs);
-    let mut text = serde_json::to_string_pretty(&actual).unwrap();
-    text.push('\n');
+    actual
+}
 
-    let expected_path = dir().join("expected.json");
+fn expected() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(dir().join("expected.json")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn ai_show_output_is_frozen() {
+    let mut desk = DeskConfig::disabled_default();
+    desk.shows.retain(|show| show.id == AI_SHOW);
+    desk.shows[0].enabled = true;
+    let actual = ai_output(desk).await;
+
     if std::env::var_os("NEWS_GOLDEN_WRITE").is_some_and(|v| v == "1") {
-        std::fs::write(&expected_path, &text).unwrap();
+        let mut text = serde_json::to_string_pretty(&actual).unwrap();
+        text.push('\n');
+        std::fs::write(dir().join("expected.json"), &text).unwrap();
         return;
     }
-    let expected: Value =
-        serde_json::from_str(&std::fs::read_to_string(&expected_path).unwrap()).unwrap();
-    assert_eq!(actual, expected, "AI show output changed");
+    assert_eq!(actual, expected(), "AI show output changed");
+}
+
+/// Seeding the weekly show beside it, on, changes nothing of the AI show.
+#[tokio::test]
+async fn ai_show_output_is_the_same_with_jplaunch_on() {
+    let mut desk = DeskConfig::disabled_default();
+    assert_eq!(desk.shows.len(), 2, "both built-in shows are seeded");
+    for show in &mut desk.shows {
+        show.enabled = true;
+    }
+    assert!(desk.shows.iter().any(|show| show.id == JPLAUNCH_SHOW));
+    assert_eq!(
+        ai_output(desk).await,
+        expected(),
+        "AI show output changed with Jplaunch on"
+    );
 }
