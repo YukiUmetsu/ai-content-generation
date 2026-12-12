@@ -8,7 +8,7 @@ const NEWS_TABLES: [&str; 14] = [
     "news_item_links",
     "news_items_fts",
     "evidence_passages_trigram_fts",
-    "news_daily_runs",
+    "news_runs",
     "news_run_stories",
     "news_run_story_items",
     "news_signals",
@@ -27,11 +27,30 @@ fn table_exists(conn: &rusqlite::Connection, name: &str) -> bool {
         == 1
 }
 
-fn insert_run(conn: &rusqlite::Connection, id: &str, jst_date: &str) -> rusqlite::Result<usize> {
+/// A run as schema 22..=27 stored it, keyed by its JST date alone.
+fn insert_old_run(
+    conn: &rusqlite::Connection,
+    id: &str,
+    jst_date: &str,
+) -> rusqlite::Result<usize> {
     conn.execute(
         "INSERT INTO news_daily_runs(id,jst_date,state,cutoff_at,window_start,ranked_json,created_at)
          VALUES(?1,?2,'ranked',100,50,'[]',100)",
         rusqlite::params![id, jst_date],
+    )
+}
+
+/// A run of `show` on `run_date` in the current schema.
+fn insert_run(
+    conn: &rusqlite::Connection,
+    id: &str,
+    show: &str,
+    run_date: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO news_runs(id,show_id,run_date,state,cutoff_at,window_start,ranked_json,created_at)
+         VALUES(?1,?2,?3,'ranked',100,50,'[]',100)",
+        rusqlite::params![id, show, run_date],
     )
 }
 
@@ -113,12 +132,22 @@ fn upgrade_from_21_keeps_existing_evidence_searchable() {
 }
 
 #[test]
-fn news_run_jst_date_is_unique() {
+fn news_run_date_is_unique_per_show() {
     let mut conn = db::open_in_memory().unwrap();
     db::migrate(&mut conn).unwrap();
-    insert_run(&conn, "run-1", "2026-12-10").unwrap();
-    assert!(insert_run(&conn, "run-2", "2026-12-10").is_err());
-    insert_run(&conn, "run-3", "2026-12-11").unwrap();
+    insert_run(&conn, "run-1", "jp-ai-news", "2026-12-10").unwrap();
+    assert!(insert_run(&conn, "run-2", "jp-ai-news", "2026-12-10").is_err());
+    insert_run(&conn, "run-3", "jp-ai-news", "2026-12-11").unwrap();
+    assert!(
+        insert_run(&conn, "run-4", "jplaunch-news", "2026-12-11").is_err(),
+        "a run needs its show to exist"
+    );
+    conn.execute(
+        "INSERT INTO news_shows(id, name, cadence) VALUES ('jplaunch-news', 'Jplaunch News', 'weekly')",
+        [],
+    )
+    .unwrap();
+    insert_run(&conn, "run-4", "jplaunch-news", "2026-12-11").unwrap();
 }
 
 #[test]
@@ -167,7 +196,7 @@ fn upgrade_from_23_defaults_source_roles() {
 #[test]
 fn upgrade_from_24_keeps_queued_messages_due_now() {
     let mut conn = database_at(24);
-    insert_run(&conn, "run-1", "2026-12-10").unwrap();
+    insert_old_run(&conn, "run-1", "2026-12-10").unwrap();
     conn.execute(
         "INSERT INTO news_telegram_messages(run_id, kind, body, attempts, last_error)
          VALUES ('run-1', 'top3', '{}', 1, 'network')",
@@ -203,13 +232,13 @@ fn upgrade_from_24_keeps_queued_messages_due_now() {
 #[test]
 fn upgrade_from_25_reads_old_runs_with_the_configured_deadline() {
     let mut conn = database_at(25);
-    insert_run(&conn, "run-1", "2026-12-10").unwrap();
+    insert_old_run(&conn, "run-1", "2026-12-10").unwrap();
     let report = db::migrate(&mut conn).unwrap();
     assert_eq!(report.from_version, 25);
     assert_eq!(report.to_version, db::MIGRATION_VERSION);
     let deadline: Option<i64> = conn
         .query_row(
-            "SELECT pick_deadline_at FROM news_daily_runs WHERE id = 'run-1'",
+            "SELECT pick_deadline_at FROM news_runs WHERE id = 'run-1'",
             [],
             |row| row.get(0),
         )
@@ -219,7 +248,7 @@ fn upgrade_from_25_reads_old_runs_with_the_configured_deadline() {
         "NULL: the configured deadline on the run's date"
     );
     conn.execute(
-        "UPDATE news_daily_runs SET pick_deadline_at = 7200 WHERE id = 'run-1'",
+        "UPDATE news_runs SET pick_deadline_at = 7200 WHERE id = 'run-1'",
         [],
     )
     .unwrap();
@@ -294,4 +323,155 @@ fn upgrade_from_26_moves_source_roles_to_the_ai_show() {
         )
         .unwrap();
     assert_eq!(source, "old", "the item still references its source");
+}
+
+#[test]
+fn upgrade_from_27_moves_runs_to_the_ai_show() {
+    let mut conn = database_at(27);
+    conn.execute(
+        "INSERT INTO news_sources(id,name,url,language,capture_pages,enabled,poll_active_minutes,poll_idle_minutes)
+         VALUES('src','Src','https://src.example/feed','en',1,1,10,60)",
+        [],
+    )
+    .unwrap();
+    for n in 1..=2 {
+        conn.execute(
+            "INSERT INTO news_items(id,source_id,guid,canonical_url,title,first_seen_at,language,capture_state)
+             VALUES(?1,'src',?1,?2,'T',1,'en','skipped')",
+            rusqlite::params![format!("ni_{n}"), format!("https://src.example/{n}")],
+        )
+        .unwrap();
+    }
+    let run = "nr_0123456789abcdef01234567";
+    insert_old_run(&conn, run, "2026-12-10").unwrap();
+    conn.execute(
+        "UPDATE news_daily_runs SET pick_deadline_at = 9000, problems_json = '[1]' WHERE id = ?1",
+        [run],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO news_run_stories(run_id,story_key,position,tier,headline,primary_item_id,us_publishers,hn_points_per_hour,jp_covered)
+         VALUES(?1,'k',1,'A','Headline','ni_1',2,3.5,1)",
+        [run],
+    )
+    .unwrap();
+    for n in 1..=2 {
+        conn.execute(
+            "INSERT INTO news_run_story_items(run_id,story_key,item_id) VALUES(?1,'k',?2)",
+            rusqlite::params![run, format!("ni_{n}")],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO news_run_picks(run_id,position,source,picked_at) VALUES(?1,2,'creator',500)",
+        [run],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO news_telegram_messages(run_id,kind,body,state,attempts,telegram_message_id,sent_at,next_attempt_at,last_error_kind)
+         VALUES(?1,'top3','{}','sent',1,77,600,700,'network')",
+        [run],
+    )
+    .unwrap();
+
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 27);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+
+    let r: (String, String, String, i64, Option<i64>, String) = conn
+        .query_row(
+            "SELECT show_id, run_date, state, cutoff_at, pick_deadline_at, problems_json
+             FROM news_runs WHERE id = ?1",
+            [run],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        r,
+        (
+            "jp-ai-news".into(),
+            "2026-12-10".into(),
+            "ranked".into(),
+            100,
+            Some(9000),
+            "[1]".into()
+        )
+    );
+    let s: (i64, Option<String>, String, f64, i64) = conn
+        .query_row(
+            "SELECT publishers, category, headline, hn_points_per_hour, jp_covered
+             FROM news_run_stories WHERE run_id = ?1 AND story_key = 'k'",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(s, (2, None, "Headline".into(), 3.5, 1));
+    let items: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM news_run_story_items WHERE run_id = ?1 AND story_key = 'k'",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(items, 2);
+    let pick: (i64, String) = conn
+        .query_row(
+            "SELECT position, source FROM news_run_picks WHERE run_id = ?1",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pick, (2, "creator".into()));
+    let m: (i64, String, i64, i64, String) = conn
+        .query_row(
+            "SELECT telegram_message_id, state, sent_at, next_attempt_at, last_error_kind
+             FROM news_telegram_messages WHERE run_id = ?1 AND kind = 'top3'",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(m, (77, "sent".into(), 600, 700, "network".into()));
+    assert!(!table_exists(&conn, "news_daily_runs"));
+    for gone in [
+        "news_run_stories_v28",
+        "news_run_story_items_v28",
+        "news_run_picks_v28",
+        "news_telegram_messages_v28",
+    ] {
+        assert!(!table_exists(&conn, gone), "{gone} was renamed");
+    }
+    // The renames rewrote the foreign keys to the final names.
+    for (table, parent) in [
+        ("news_run_stories", "news_runs"),
+        ("news_run_story_items", "news_run_stories"),
+        ("news_run_picks", "news_runs"),
+        ("news_telegram_messages", "news_runs"),
+    ] {
+        let parents: Vec<String> = conn
+            .prepare(&format!("PRAGMA foreign_key_list({table})"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(2))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            parents.contains(&parent.to_string()),
+            "{table}: {parents:?}"
+        );
+    }
+    // A new weekly message kind is accepted.
+    conn.execute(
+        "INSERT INTO news_telegram_messages(run_id,kind,body) VALUES(?1,'week','{}')",
+        [run],
+    )
+    .unwrap();
 }

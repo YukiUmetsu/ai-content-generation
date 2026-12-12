@@ -199,8 +199,9 @@ fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
     )?;
     let last_run = conn
         .query_row(
-            "SELECT jst_date, state FROM news_daily_runs ORDER BY jst_date DESC LIMIT 1",
-            [],
+            "SELECT run_date, state FROM news_runs WHERE show_id = ?1
+             ORDER BY run_date DESC LIMIT 1",
+            [AI_SHOW],
             |r| {
                 Ok(LastRun {
                     jst_date: r.get(0)?,
@@ -213,20 +214,23 @@ fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
         .format("%Y-%m-%d")
         .to_string();
     let mut statement = conn.prepare(
-        "SELECT m.kind, r.jst_date, m.last_error_kind
-         FROM news_telegram_messages m JOIN news_daily_runs r ON r.id = m.run_id
-         WHERE m.state = 'failed' AND r.jst_date >= ?1
-         ORDER BY r.jst_date DESC, m.rowid DESC
+        "SELECT m.kind, r.run_date, m.last_error_kind
+         FROM news_telegram_messages m JOIN news_runs r ON r.id = m.run_id
+         WHERE r.show_id = ?3 AND m.state = 'failed' AND r.run_date >= ?1
+         ORDER BY r.run_date DESC, m.rowid DESC
          LIMIT ?2",
     )?;
     let telegram_failing = statement
-        .query_map(rusqlite::params![since, FAILING_LIMIT as i64], |r| {
-            Ok(FailingMessage {
-                kind: r.get(0)?,
-                jst_date: r.get(1)?,
-                last_error: failure_text(r.get::<_, Option<String>>(2)?.as_deref()),
-            })
-        })?
+        .query_map(
+            rusqlite::params![since, FAILING_LIMIT as i64, AI_SHOW],
+            |r| {
+                Ok(FailingMessage {
+                    kind: r.get(0)?,
+                    jst_date: r.get(1)?,
+                    last_error: failure_text(r.get::<_, Option<String>>(2)?.as_deref()),
+                })
+            },
+        )?
         .collect::<Result<_, _>>()?;
     Ok(Stored {
         paired,
@@ -351,9 +355,9 @@ async fn latest_run(State(state): State<AppState>) -> Result<Json<LatestRun>, Ap
     let run = with_db(state, |conn| {
         let row: Option<(String, String, String, String)> = conn
             .query_row(
-                "SELECT id, jst_date, state, ranked_json FROM news_daily_runs
-                 ORDER BY jst_date DESC LIMIT 1",
-                [],
+                "SELECT id, run_date, state, ranked_json FROM news_runs
+                 WHERE show_id = ?1 ORDER BY run_date DESC LIMIT 1",
+                [AI_SHOW],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()

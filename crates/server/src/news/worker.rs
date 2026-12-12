@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -397,46 +397,46 @@ async fn cutoff_step(
     let today = schedule::jst_date(now);
     let existing: Option<(String, String)> = factory()?
         .query_row(
-            "SELECT id, state FROM news_daily_runs WHERE jst_date = ?1",
-            [today.format("%Y-%m-%d").to_string()],
+            "SELECT id, state FROM news_runs WHERE show_id = ?1 AND run_date = ?2",
+            params![cfg.id, today.format("%Y-%m-%d").to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     let mut action = schedule::cutoff_action(now, cfg, existing.as_ref().map(|(_, s)| s.as_str()));
     // A late run that began waiting before the missed line still runs, but
     // only within its wait (see `schedule::late_wait_open`).
-    if let CutoffAction::Missed { jst_date } = action
-        && runtime.late_run_waiting(jst_date, now)
+    if let CutoffAction::Missed { run_date } = action
+        && runtime.late_run_waiting(run_date, now)
     {
         action = CutoffAction::Run {
-            jst_date,
+            run_date,
             cutoff_at: now.saturating_add(1),
         };
     }
     let run = match action {
         CutoffAction::Run {
-            jst_date,
+            run_date,
             cutoff_at,
         } => {
             // A late run first drains the feeds that are due, over as many
             // ticks as that takes (a tick polls at most `MAX_POLLS`), for at
             // most `LATE_DRAIN_SECONDS`. A network stop ends only a tick's
             // polls, not the wait.
-            if schedule::ran_late(cutoff_at, cfg, jst_date) {
-                let started = runtime.begin_late_run(jst_date, now);
+            if schedule::ran_late(cutoff_at, cfg, run_date) {
+                let started = runtime.begin_late_run(run_date, now);
                 let feeds_due = !sources::due(&factory()?, now, 1)?.is_empty();
                 if !schedule::late_wait_over(started, now, feeds_due) {
                     report.cutoff = Some("draining");
                     return Ok(());
                 }
             }
-            let id = rank::run_cutoff(factory, deps, cfg, jst_date, cutoff_at, now).await?;
+            let id = rank::run_cutoff(factory, deps, cfg, run_date, cutoff_at, now).await?;
             runtime.end_late_run();
             report.cutoff = Some("ranked");
             Some((id.0, "ranked".to_string()))
         }
-        CutoffAction::Missed { jst_date } => {
-            let id = rank::record_missed(&factory()?, jst_date, now)?;
+        CutoffAction::Missed { run_date } => {
+            let id = rank::record_missed(&factory()?, cfg, run_date, now)?;
             report.cutoff = Some("missed");
             Some((id.0, "missed".to_string()))
         }
@@ -818,7 +818,7 @@ mod tests {
         crate::db::open(path)
             .unwrap()
             .query_row(
-                "SELECT cutoff_at, created_at FROM news_daily_runs WHERE state = 'ranked'",
+                "SELECT cutoff_at, created_at FROM news_runs WHERE state = 'ranked'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

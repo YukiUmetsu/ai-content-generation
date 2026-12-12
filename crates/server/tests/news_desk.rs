@@ -14,6 +14,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{NaiveDate, NaiveTime};
 use contentgen_server::credentials::ProviderId;
+use contentgen_server::news::config::NewsConfig;
 use contentgen_server::news::schedule::{cutoff_at, jst_date};
 use contentgen_server::news::worker::{self, PollStep, TickReport};
 use contentgen_server::news::{NewsDeps, rank, sources, telegram};
@@ -344,10 +345,10 @@ async fn daily_run_end_to_end() {
     assert_eq!(cutoff.cutoff, Some("ranked"), "{cutoff:?}");
     assert_eq!(cutoff.sent, 0);
     assert_eq!(cutoff.telegram, Some("unpaired"), "queued until paired");
-    assert_eq!(desk.count("news_daily_runs"), 1);
+    assert_eq!(desk.count("news_runs"), 1);
     let run_id: String = desk
         .conn()
-        .query_row("SELECT id FROM news_daily_runs", [], |r| r.get(0))
+        .query_row("SELECT id FROM news_runs", [], |r| r.get(0))
         .unwrap();
 
     // The creator pairs and picks #2, through the long-poll step.
@@ -383,7 +384,7 @@ async fn daily_run_end_to_end() {
         Some((2, "creator".into())),
         "the deadline keeps #2"
     );
-    assert_eq!(desk.count("news_daily_runs"), 1, "one run");
+    assert_eq!(desk.count("news_runs"), 1, "one run");
 
     let sent = desk.sent();
     assert_eq!(sent.len(), 2);
@@ -419,7 +420,7 @@ async fn daily_run_end_to_end() {
 
     let ranked: String = desk
         .conn()
-        .query_row("SELECT ranked_json FROM news_daily_runs", [], |r| r.get(0))
+        .query_row("SELECT ranked_json FROM news_runs", [], |r| r.get(0))
         .unwrap();
     let ranked: Value = serde_json::from_str(&ranked).unwrap();
     let urls: Vec<&str> = ranked["stories"][0]["items"]
@@ -491,7 +492,7 @@ async fn a_lost_daily_message_is_queued_again() {
         .unwrap();
     let report = desk.tick(jst(4, 6)).await;
     assert_eq!(report.cutoff, None, "the run is not repeated");
-    assert_eq!(desk.count("news_daily_runs"), 1);
+    assert_eq!(desk.count("news_runs"), 1);
     let kinds: String = desk
         .conn()
         .query_row(
@@ -515,7 +516,7 @@ async fn a_late_start_records_a_missed_run_and_says_so() {
     assert_eq!(report.sent, 1);
     let state: String = desk
         .conn()
-        .query_row("SELECT state FROM news_daily_runs", [], |r| r.get(0))
+        .query_row("SELECT state FROM news_runs", [], |r| r.get(0))
         .unwrap();
     assert_eq!(state, "missed");
     assert_eq!(
@@ -540,7 +541,7 @@ async fn a_late_start_ranks_what_it_polls_in_that_tick() {
     assert_eq!(report.cutoff, Some("ranked"), "{report:?}");
     let cutoff: i64 = desk
         .conn()
-        .query_row("SELECT cutoff_at FROM news_daily_runs", [], |r| r.get(0))
+        .query_row("SELECT cutoff_at FROM news_runs", [], |r| r.get(0))
         .unwrap();
     assert_eq!(cutoff, jst(5, 10) + 1, "the window ends at the run time");
     let sent = desk.sent();
@@ -590,7 +591,7 @@ async fn a_late_start_drains_every_due_feed_before_it_ranks() {
     let first = desk.tick(jst(5, 10)).await;
     assert_eq!((first.polled, first.new_items), (8, 8), "{first:?}");
     assert_eq!(first.cutoff, Some("draining"), "{first:?}");
-    assert_eq!(desk.count("news_daily_runs"), 0);
+    assert_eq!(desk.count("news_runs"), 0);
     assert!(desk.sent().is_empty());
     for n in 6..12 {
         assert_eq!(
@@ -606,11 +607,9 @@ async fn a_late_start_drains_every_due_feed_before_it_ranks() {
     assert_eq!(second.cutoff, Some("ranked"), "{second:?}");
     let (cutoff, created): (i64, i64) = desk
         .conn()
-        .query_row(
-            "SELECT cutoff_at, created_at FROM news_daily_runs",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row("SELECT cutoff_at, created_at FROM news_runs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .unwrap();
     assert_eq!((cutoff, created), (jst(5, 11) + 1, jst(5, 11)));
     assert_eq!(
@@ -626,7 +625,7 @@ async fn a_late_start_drains_every_due_feed_before_it_ranks() {
         sent[0]
     );
     assert_eq!(desk.tick(jst(5, 12)).await.cutoff, None, "once");
-    assert_eq!(desk.count("news_daily_runs"), 1);
+    assert_eq!(desk.count("news_runs"), 1);
 }
 
 #[tokio::test]
@@ -656,7 +655,13 @@ async fn disabled_config_makes_no_requests() {
     let desk = Desk::new().await;
     let add = desk.stock_news();
     desk.pair();
-    let run = rank::record_missed(&desk.conn(), day(), jst(13, 0)).unwrap();
+    let run = rank::record_missed(
+        &desk.conn(),
+        &NewsConfig::disabled_default(),
+        day(),
+        jst(13, 0),
+    )
+    .unwrap();
     telegram::queue_problem(&desk.conn(), &run.0, "queued while off").unwrap();
     desk.stub
         .lock()
@@ -750,7 +755,13 @@ async fn status_and_preview_endpoints() {
 
     // A day already marked missed, so this tick only polls and captures.
     let at = chrono::Utc::now().timestamp() - 1;
-    let missed = rank::record_missed(&desk.conn(), jst_date(at), at).unwrap();
+    let missed = rank::record_missed(
+        &desk.conn(),
+        &NewsConfig::disabled_default(),
+        jst_date(at),
+        at,
+    )
+    .unwrap();
     telegram::queue_problem(&desk.conn(), &missed.0, "missed").unwrap();
     let report = desk.tick(at).await;
     assert_eq!((report.polled, report.cutoff), (3, None), "{report:?}");
@@ -792,7 +803,7 @@ async fn status_and_preview_endpoints() {
         .collect();
     assert_eq!(headlines[..2], ["Introducing GPT-6", "Claude 5 is here"]);
     assert_eq!(desk.requests(), before, "preview makes no request");
-    assert_eq!(desk.count("news_daily_runs"), 1, "preview writes nothing");
+    assert_eq!(desk.count("news_runs"), 1, "preview writes nothing");
     assert_eq!(desk.count("news_signals"), 0);
 
     let (status, latest) = call(&app, Method::GET, "/api/news/runs/latest", false).await;

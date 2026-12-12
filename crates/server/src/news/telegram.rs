@@ -502,9 +502,9 @@ fn load_ranked(
 ) -> Result<Option<StoredRun>, NewsError> {
     let row: Option<(String, Option<i64>)> = conn
         .query_row(
-            "SELECT ranked_json, pick_deadline_at FROM news_daily_runs
-             WHERE id = ?1 AND state = 'ranked'",
-            [run_id],
+            "SELECT ranked_json, pick_deadline_at FROM news_runs
+             WHERE id = ?1 AND show_id = ?2 AND state = 'ranked'",
+            params![run_id, cfg.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -700,12 +700,12 @@ pub fn apply_deadline(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let unpicked: Vec<String> = {
         let mut statement = tx.prepare(
-            "SELECT r.id FROM news_daily_runs r
-             WHERE r.state = 'ranked'
+            "SELECT r.id FROM news_runs r
+             WHERE r.show_id = ?1 AND r.state = 'ranked'
                AND NOT EXISTS (SELECT 1 FROM news_run_picks p WHERE p.run_id = r.id)
-             ORDER BY r.jst_date DESC",
+             ORDER BY r.run_date DESC",
         )?;
-        let rows = statement.query_map([], |r| r.get(0))?;
+        let rows = statement.query_map([&cfg.id], |r| r.get(0))?;
         rows.collect::<Result<_, _>>()?
     };
     for run_id in unpicked {
@@ -1057,8 +1057,8 @@ mod tests {
 
     fn add_run(conn: &Connection, id: &str, doc: &RankedDoc) {
         conn.execute(
-            "INSERT INTO news_daily_runs(id, jst_date, state, cutoff_at, window_start, ranked_json, created_at)
-             VALUES (?1, ?2, 'ranked', ?3, ?3, ?4, ?3)",
+            "INSERT INTO news_runs(id, show_id, run_date, state, cutoff_at, window_start, ranked_json, created_at)
+             VALUES (?1, 'jp-ai-news', ?2, 'ranked', ?3, ?3, ?4, ?3)",
             params![id, doc.jst_date, doc.cutoff_at, serde_json::to_string(doc).unwrap()],
         )
         .unwrap();
@@ -1362,7 +1362,7 @@ mod tests {
         let mut conn = setup();
         pair(&conn);
         conn.execute(
-            "UPDATE news_daily_runs SET pick_deadline_at = ?1 WHERE id = ?2",
+            "UPDATE news_runs SET pick_deadline_at = ?1 WHERE id = ?2",
             params![jst(9, 0), RUN],
         )
         .unwrap();

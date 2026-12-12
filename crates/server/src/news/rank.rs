@@ -419,19 +419,26 @@ fn load_items(
 /// cutoff of the most recent such run.
 fn load_prev_shown(
     conn: &Connection,
+    show_id: &str,
     cutoff: i64,
     top_n: u8,
 ) -> Result<HashMap<String, i64>, NewsError> {
     let mut statement = conn.prepare(
         "SELECT si.item_id, MAX(r.cutoff_at)
-         FROM news_daily_runs r
+         FROM news_runs r
          JOIN news_run_stories s ON s.run_id = r.id
          JOIN news_run_story_items si ON si.run_id = s.run_id AND si.story_key = s.story_key
-         WHERE r.state = 'ranked' AND r.cutoff_at >= ?1 AND r.cutoff_at < ?2 AND s.position <= ?3
+         WHERE r.show_id = ?4 AND r.state = 'ranked' AND r.cutoff_at >= ?1 AND r.cutoff_at < ?2
+           AND s.position <= ?3
          GROUP BY si.item_id",
     )?;
     let rows = statement.query_map(
-        params![cutoff.saturating_sub(LOOKBACK_SECONDS), cutoff, top_n],
+        params![
+            cutoff.saturating_sub(LOOKBACK_SECONDS),
+            cutoff,
+            top_n,
+            show_id
+        ],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
     )?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -439,24 +446,25 @@ fn load_prev_shown(
 
 /// The previous ranked run's cutoff. A missed run ranked nothing, so it does
 /// not move the window.
-fn window_start(conn: &Connection, cutoff: i64) -> Result<i64, NewsError> {
+fn window_start(conn: &Connection, show_id: &str, cutoff: i64) -> Result<i64, NewsError> {
     let previous: Option<i64> = conn.query_row(
-        "SELECT MAX(cutoff_at) FROM news_daily_runs WHERE state = 'ranked' AND cutoff_at < ?1",
-        [cutoff],
+        "SELECT MAX(cutoff_at) FROM news_runs
+         WHERE show_id = ?1 AND state = 'ranked' AND cutoff_at < ?2",
+        params![show_id, cutoff],
         |r| r.get(0),
     )?;
     Ok(previous.unwrap_or_else(|| cutoff.saturating_sub(FIRST_WINDOW_SECONDS)))
 }
 
 fn prepare(conn: &Connection, cfg: &NewsConfig, cutoff: i64) -> Result<Prepared, NewsError> {
-    let window_start = window_start(conn, cutoff)?;
+    let window_start = window_start(conn, &cfg.id, cutoff)?;
     let items = load_items(
         conn,
         &cfg.id,
         cutoff.saturating_sub(LOOKBACK_SECONDS),
         cutoff,
     )?;
-    let prev_shown = load_prev_shown(conn, cutoff, cfg.top_n)?;
+    let prev_shown = load_prev_shown(conn, &cfg.id, cutoff, cfg.top_n)?;
     let stop: BTreeSet<String> = cfg.def.cluster.stop_terms.iter().cloned().collect();
     let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
     ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
@@ -478,11 +486,11 @@ fn prepare(conn: &Connection, cfg: &NewsConfig, cutoff: i64) -> Result<Prepared,
     })
 }
 
-fn existing_run(conn: &Connection, date: &str) -> Result<Option<RunId>, NewsError> {
+fn existing_run(conn: &Connection, show_id: &str, date: &str) -> Result<Option<RunId>, NewsError> {
     Ok(conn
         .query_row(
-            "SELECT id FROM news_daily_runs WHERE jst_date = ?1",
-            [date],
+            "SELECT id FROM news_runs WHERE show_id = ?1 AND run_date = ?2",
+            params![show_id, date],
             |r| r.get::<_, String>(0),
         )
         .optional()?
@@ -507,14 +515,14 @@ pub async fn run_cutoff(
     conn_factory: &impl Fn() -> Result<Connection, NewsError>,
     deps: &NewsDeps,
     cfg: &NewsConfig,
-    jst_date: NaiveDate,
+    run_date: NaiveDate,
     cutoff_at: i64,
     now: i64,
 ) -> Result<RunId, NewsError> {
-    let date_text = jst_date.format("%Y-%m-%d").to_string();
+    let date_text = run_date.format("%Y-%m-%d").to_string();
     let mut prepared = {
         let conn = conn_factory()?;
-        if let Some(id) = existing_run(&conn, &date_text)? {
+        if let Some(id) = existing_run(&conn, &cfg.id, &date_text)? {
             return Ok(id);
         }
         prepare(&conn, cfg, cutoff_at)?
@@ -536,7 +544,7 @@ pub async fn run_cutoff(
     }
     order(&mut prepared.candidates);
     let doc = build_doc(
-        jst_date,
+        run_date,
         cutoff_at,
         cfg.top_n,
         &prepared.candidates,
@@ -550,24 +558,25 @@ pub async fn run_cutoff(
     let mut conn = conn_factory()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Another worker may have finished while HN was being asked.
-    if let Some(id) = existing_run(&tx, &date_text)? {
+    if let Some(id) = existing_run(&tx, &cfg.id, &date_text)? {
         return Ok(id);
     }
     let run_id = new_run_id()?;
     tx.execute(
-        "INSERT INTO news_daily_runs
-            (id, jst_date, state, cutoff_at, window_start, ranked_json, problems_json, created_at,
-             pick_deadline_at)
-         VALUES (?1, ?2, 'ranked', ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO news_runs
+            (id, show_id, run_date, state, cutoff_at, window_start, ranked_json, problems_json,
+             created_at, pick_deadline_at)
+         VALUES (?1, ?2, ?3, 'ranked', ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             run_id,
+            cfg.id,
             date_text,
             cutoff_at,
             prepared.window_start,
             ranked_json,
             problems_json,
             now,
-            pick_deadline(now, cfg, jst_date),
+            pick_deadline(now, cfg, run_date),
         ],
     )?;
     for (item_id, hit) in &hits {
@@ -577,7 +586,7 @@ pub async fn run_cutoff(
         tx.execute(
             "INSERT INTO news_run_stories
                 (run_id, story_key, position, tier, headline, primary_item_id,
-                 us_publishers, hn_points_per_hour, jp_covered)
+                 publishers, hn_points_per_hour, jp_covered)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 run_id,
@@ -604,17 +613,23 @@ pub async fn run_cutoff(
 
 /// Records that the cutoff window passed with no run. Idempotent per date.
 /// Nothing was ranked, so `cutoff_at` and `window_start` are the time noticed.
-pub fn record_missed(conn: &Connection, jst_date: NaiveDate, now: i64) -> Result<RunId, NewsError> {
-    let date_text = jst_date.format("%Y-%m-%d").to_string();
-    if let Some(id) = existing_run(conn, &date_text)? {
+pub fn record_missed(
+    conn: &Connection,
+    cfg: &NewsConfig,
+    run_date: NaiveDate,
+    now: i64,
+) -> Result<RunId, NewsError> {
+    let date_text = run_date.format("%Y-%m-%d").to_string();
+    if let Some(id) = existing_run(conn, &cfg.id, &date_text)? {
         return Ok(id);
     }
     let id = new_run_id()?;
     conn.execute(
-        "INSERT INTO news_daily_runs
-            (id, jst_date, state, cutoff_at, window_start, ranked_json, problems_json, created_at)
-         VALUES (?1, ?2, 'missed', ?3, ?3, '{}', '[]', ?3)",
-        params![id, date_text, now],
+        "INSERT INTO news_runs
+            (id, show_id, run_date, state, cutoff_at, window_start, ranked_json, problems_json,
+             created_at)
+         VALUES (?1, ?2, ?3, 'missed', ?4, ?4, '{}', '[]', ?4)",
+        params![id, cfg.id, date_text, now],
     )?;
     Ok(RunId(id))
 }
@@ -967,7 +982,7 @@ mod tests {
     }
 
     fn run_count(conn: &Connection) -> i64 {
-        conn.query_row("SELECT count(*) FROM news_daily_runs", [], |r| r.get(0))
+        conn.query_row("SELECT count(*) FROM news_runs", [], |r| r.get(0))
             .unwrap()
     }
 
@@ -1074,7 +1089,7 @@ mod tests {
         let conn = db.open();
         let (state, window_start, ranked, problems): (String, i64, String, String) = conn
             .query_row(
-                "SELECT state, window_start, ranked_json, problems_json FROM news_daily_runs WHERE id=?1",
+                "SELECT state, window_start, ranked_json, problems_json FROM news_runs WHERE id=?1",
                 [&id.0],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -1170,7 +1185,7 @@ mod tests {
         let conn = db.open();
         let (window_start, ranked): (i64, String) = conn
             .query_row(
-                "SELECT window_start, ranked_json FROM news_daily_runs WHERE id=?1",
+                "SELECT window_start, ranked_json FROM news_runs WHERE id=?1",
                 [&id.0],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1206,7 +1221,7 @@ mod tests {
         let ranked: String = db
             .open()
             .query_row(
-                "SELECT ranked_json FROM news_daily_runs WHERE id=?1",
+                "SELECT ranked_json FROM news_runs WHERE id=?1",
                 [&id.0],
                 |r| r.get(0),
             )
@@ -1299,11 +1314,11 @@ mod tests {
     #[test]
     fn missed_run_is_recorded_once() {
         let conn = setup();
-        let first = record_missed(&conn, date(), CUTOFF + 9 * H).unwrap();
-        let second = record_missed(&conn, date(), CUTOFF + 10 * H).unwrap();
+        let first = record_missed(&conn, &cfg(), date(), CUTOFF + 9 * H).unwrap();
+        let second = record_missed(&conn, &cfg(), date(), CUTOFF + 10 * H).unwrap();
         assert_eq!(first, second);
         let (state, json): (String, String) = conn
-            .query_row("SELECT state, ranked_json FROM news_daily_runs", [], |r| {
+            .query_row("SELECT state, ranked_json FROM news_runs", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
@@ -1464,7 +1479,7 @@ mod tests {
     fn stored_doc(conn: &Connection, id: &RunId) -> RankedDoc {
         let json: String = conn
             .query_row(
-                "SELECT ranked_json FROM news_daily_runs WHERE id=?1",
+                "SELECT ranked_json FROM news_runs WHERE id=?1",
                 [&id.0],
                 |r| r.get(0),
             )
@@ -1755,11 +1770,9 @@ mod tests {
         .unwrap();
         let state: String = db
             .open()
-            .query_row(
-                "SELECT state FROM news_daily_runs WHERE id=?1",
-                [&id.0],
-                |r| r.get(0),
-            )
+            .query_row("SELECT state FROM news_runs WHERE id=?1", [&id.0], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(state, "ranked");
     }
@@ -1865,6 +1878,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runs_of_another_show_do_not_move_the_window() {
+        let db = tempfile_db();
+        seed_three_stories(&db, "beta lab note");
+        let factory = || db.factory();
+        run_cutoff(&factory, &deps(dead_hn()), &cfg(), date(), CUTOFF, CUTOFF)
+            .await
+            .unwrap();
+        let conn = db.open();
+        let next = CUTOFF + 24 * H;
+        let window_before = window_start(&conn, "jp-ai-news", next).unwrap();
+        let shown_before = load_prev_shown(&conn, "jp-ai-news", next, 3).unwrap();
+        assert_eq!(window_before, CUTOFF);
+        assert!(!shown_before.is_empty());
+
+        // Show B ranked later the same day and showed item a1 in its top story.
+        conn.execute(
+            "INSERT INTO news_shows(id, name, cadence) VALUES ('show-b', 'B', 'weekly')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO news_runs(id, show_id, run_date, state, cutoff_at, window_start, ranked_json, created_at)
+             VALUES ('nr_b', 'show-b', '2026-12-11', 'ranked', ?1, ?1, '{}', ?1)",
+            [CUTOFF + 10 * H],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO news_run_stories(run_id, story_key, position, tier, headline)
+             VALUES ('nr_b', 'kb', 1, 'A', 'B story')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO news_run_story_items(run_id, story_key, item_id) VALUES ('nr_b', 'kb', 'a1')",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            window_start(&conn, "jp-ai-news", next).unwrap(),
+            window_before
+        );
+        assert_eq!(
+            load_prev_shown(&conn, "jp-ai-news", next, 3).unwrap(),
+            shown_before
+        );
+        assert_eq!(
+            window_start(&conn, "show-b", next).unwrap(),
+            CUTOFF + 10 * H,
+            "each show reads its own runs"
+        );
+    }
+
+    #[tokio::test]
     async fn window_start_skips_missed_runs() {
         let db = tempfile_db();
         seed_three_stories(&db, "beta lab note");
@@ -1873,7 +1940,7 @@ mod tests {
             .await
             .unwrap();
         let missed_date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
-        record_missed(&db.open(), missed_date, CUTOFF + 30 * H).unwrap();
+        record_missed(&db.open(), &cfg(), missed_date, CUTOFF + 30 * H).unwrap();
         let third = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
         let cutoff3 = CUTOFF + 48 * H;
         let id = run_cutoff(&factory, &deps(dead_hn()), &cfg(), third, cutoff3, cutoff3)
@@ -1882,7 +1949,7 @@ mod tests {
         let window: i64 = db
             .open()
             .query_row(
-                "SELECT window_start FROM news_daily_runs WHERE id=?1",
+                "SELECT window_start FROM news_runs WHERE id=?1",
                 [&id.0],
                 |r| r.get(0),
             )
@@ -1913,7 +1980,7 @@ mod tests {
         assert!(result.is_err());
         let conn = db.open();
         for table in [
-            "news_daily_runs",
+            "news_runs",
             "news_run_stories",
             "news_run_story_items",
             "news_signals",
@@ -1929,7 +1996,7 @@ mod tests {
         run_cutoff(&factory, &deps(hn), &cfg(), date(), CUTOFF, CUTOFF)
             .await
             .unwrap();
-        assert_eq!(count(&conn, "news_daily_runs"), 1);
+        assert_eq!(count(&conn, "news_runs"), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1952,7 +2019,7 @@ mod tests {
         }
         assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
         let conn = db.open();
-        assert_eq!(count(&conn, "news_daily_runs"), 1);
+        assert_eq!(count(&conn, "news_runs"), 1);
         assert_eq!(count(&conn, "news_run_stories"), 3);
     }
 

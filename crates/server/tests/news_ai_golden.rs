@@ -122,7 +122,7 @@ fn normalize(value: &mut Value, runs: &[(String, &str)]) {
 fn stored_doc(conn: &Connection, run: &RunId) -> (RankedDoc, i64) {
     let (json, deadline): (String, i64) = conn
         .query_row(
-            "SELECT ranked_json, pick_deadline_at FROM news_daily_runs WHERE id = ?1",
+            "SELECT ranked_json, pick_deadline_at FROM news_runs WHERE id = ?1",
             [&run.0],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

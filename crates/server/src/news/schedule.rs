@@ -24,8 +24,8 @@ const MIN_PICK_SECONDS: i64 = 30 * 60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoffAction {
     Wait,
-    Run { jst_date: NaiveDate, cutoff_at: i64 },
-    Missed { jst_date: NaiveDate },
+    Run { run_date: NaiveDate, cutoff_at: i64 },
+    Missed { run_date: NaiveDate },
 }
 
 /// The JST calendar date of `now`. An out-of-range timestamp reads as the epoch date.
@@ -69,7 +69,7 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
         // `now`.
         let on_time = now <= cutoff.saturating_add(LATE_GRACE_SECONDS);
         CutoffAction::Run {
-            jst_date: today,
+            run_date: today,
             cutoff_at: if on_time {
                 cutoff
             } else {
@@ -77,7 +77,7 @@ pub fn cutoff_action(now: i64, cfg: &NewsConfig, existing: Option<&str>) -> Cuto
             },
         }
     } else {
-        CutoffAction::Missed { jst_date: today }
+        CutoffAction::Missed { run_date: today }
     }
 }
 
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(
             cutoff_action(now, &cfg, None),
             CutoffAction::Run {
-                jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                run_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
                 cutoff_at: now + 1,
             }
         );
@@ -173,7 +173,7 @@ mod tests {
             assert_eq!(
                 cutoff_action(now, &cfg, None),
                 CutoffAction::Run {
-                    jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                    run_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
                     cutoff_at: four,
                 }
             );
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(
             cutoff_action(late, &cfg, None),
             CutoffAction::Run {
-                jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                run_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
                 cutoff_at: late + 1,
             }
         );
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(
             cutoff_action(jst("2026-12-11", "13:00"), &cfg, None),
             CutoffAction::Missed {
-                jst_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()
+                run_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()
             }
         );
         // Exactly 8 h after the cutoff is already too late; one second before is not.
