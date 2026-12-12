@@ -1177,6 +1177,64 @@ fn week_press(
     })
 }
 
+/// The weekly list of `run_id` as its selections stand now, and the id of
+/// the sent message that shows it, for an edit after a press. `None` when
+/// the run is not a weekly run of `desk_cfg`, its selection closed or its
+/// deadline passed, or its list was never sent. Built by `compose_week`,
+/// like the message itself, so the two cannot drift.
+pub fn week_edit(
+    conn: &Connection,
+    desk_cfg: &DeskConfig,
+    run_id: &str,
+    now: i64,
+) -> Result<Option<(i64, OutgoingMessage)>, NewsError> {
+    let show_id: Option<String> = conn
+        .query_row(
+            "SELECT show_id FROM news_runs WHERE id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cfg) = show_id.as_deref().and_then(|id| desk_cfg.show(id)) else {
+        return Ok(None);
+    };
+    if !matches!(cfg.cadence, Cadence::Weekly(_)) {
+        return Ok(None);
+    }
+    let Some(run) = load_week(conn, cfg, run_id)? else {
+        return Ok(None);
+    };
+    let closed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM news_run_selection_close WHERE run_id = ?1)",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    if closed || now >= run.deadline {
+        return Ok(None);
+    }
+    let message_id: Option<i64> = conn
+        .query_row(
+            "SELECT telegram_message_id FROM news_telegram_messages
+             WHERE run_id = ?1 AND kind = 'week' AND state = 'sent'",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(message_id) = message_id else {
+        return Ok(None);
+    };
+    let sel = week::selections(conn, run_id)?;
+    let message = compose_week(
+        &RunId(run_id.to_string()),
+        &run.doc,
+        cfg,
+        run.deadline,
+        &sel,
+    );
+    Ok(Some((message_id, message)))
+}
+
 /// Picks #1 for the newest ranked run whose deadline passed with no pick,
 /// and queues its confirmation. One run per call.
 pub fn apply_deadline(
@@ -1454,9 +1512,53 @@ pub async fn send_pending(
     Ok(sent)
 }
 
+/// Edits the sent weekly list of `run_id` to show its current marks, with
+/// the same buttons. Best effort: a failure is logged and changes nothing,
+/// as the press it follows already counted.
+async fn edit_week(
+    deps: &NewsDeps,
+    token: &str,
+    conn_factory: &impl Fn() -> Result<Connection, NewsError>,
+    desk_cfg: &DeskConfig,
+    run_id: &str,
+    now: i64,
+) {
+    let edit = conn_factory().and_then(|conn| {
+        let chat_id = load_desk(&conn)?.chat_id;
+        Ok(chat_id.zip(week_edit(&conn, desk_cfg, run_id, now)?))
+    });
+    let (chat_id, (message_id, message)) = match edit {
+        Ok(Some(edit)) => edit,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!(
+                "contentgen-server: news_telegram_edit_failed kind={}",
+                err.kind()
+            );
+            return;
+        }
+    };
+    let mut payload = send_payload(chat_id, &message);
+    payload["message_id"] = json!(message_id);
+    let sent = match bot_url(&deps.telegram_base, token, "editMessageText") {
+        Ok(url) => call(deps, &url, token, &payload, SEND_MAX_BYTES, SEND_TIMEOUT)
+            .await
+            .map(drop),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = sent {
+        eprintln!(
+            "contentgen-server: news_telegram_edit_failed kind={}",
+            err.kind()
+        );
+    }
+}
+
 /// One long poll: fetches updates from the stored offset (none when it is
 /// stale) and applies each in its own transaction. Button presses are
-/// answered afterwards; a failed answer leaves the pick in place. Returns how
+/// answered afterwards; a failed answer leaves the pick in place. A weekly
+/// press that changed the selection then edits the sent list to its current
+/// marks (`edit_week`, best effort). Returns how
 /// many updates were applied. `clock` gives the time each update is applied
 /// at and the time the offset's age is judged at. Each press goes to the show
 /// of its run in `desk_cfg`.
@@ -1510,6 +1612,14 @@ pub async fn poll_updates(
             {
                 eprintln!("contentgen-server: news_telegram_answer_failed");
             }
+        }
+        if let UpdateEffect::Selected {
+            run_id,
+            changed: true,
+            ..
+        } = &effect
+        {
+            edit_week(deps, token, conn_factory, desk_cfg, &run_id.0, clock()).await;
         }
     }
     if strangers > 0 {

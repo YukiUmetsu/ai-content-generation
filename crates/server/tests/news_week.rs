@@ -460,7 +460,10 @@ async fn a_source_off_for_one_show_ranks_only_for_the_other() {
         !has_shared(&jp["stories"]) && !has_shared(&jp["watch"]),
         "Jplaunch turned it off: {jp}"
     );
-    assert_eq!(jp["stories"][0]["headline"], "北陸新幹線の運賃を改定", "{jp}");
+    assert_eq!(
+        jp["stories"][0]["headline"], "北陸新幹線の運賃を改定",
+        "{jp}"
+    );
 
     // Today's item count follows the same rule.
     let at = chrono::Utc::now().timestamp() - 1;
@@ -472,6 +475,191 @@ async fn a_source_off_for_one_show_ranks_only_for_the_other() {
     assert_eq!(ai_status["itemsToday"], 1, "{ai_status}");
     let (_, jp_status) = call(&app, "/api/news/status?show=jplaunch-news").await;
     assert_eq!(jp_status["itemsToday"], 1, "{jp_status}");
+}
+
+/// The `動画 … ショート …` line under story `n` of a weekly message.
+fn marks_of(text: &str, n: u32) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with(&format!("<b>{n}.</b> ")))
+        .unwrap_or_else(|| panic!("story {n} in {text}"));
+    lines[at + 2].to_string()
+}
+
+impl Desk {
+    /// Six official stories, ranked and sent at the Friday cutoff. Returns
+    /// the run id and the week message.
+    async fn sent_week(&self) -> (String, Value) {
+        self.set_feed(
+            "jp-official",
+            &[
+                (
+                    "上野恩賜公園で桜の開花を確認",
+                    "https://www.mlit.go.jp/e2e/1",
+                ),
+                (
+                    "表参道のイルミネーション点灯",
+                    "https://www.mlit.go.jp/e2e/2",
+                ),
+                (
+                    "劇場版アニメの舞台挨拶を開催",
+                    "https://www.mlit.go.jp/e2e/3",
+                ),
+                ("北陸新幹線の運賃を改定", "https://www.mlit.go.jp/e2e/4"),
+                (
+                    "交通系ICカードの相互利用を拡大",
+                    "https://www.mlit.go.jp/e2e/5",
+                ),
+                ("姫路城で冬のライトアップ", "https://www.mlit.go.jp/e2e/6"),
+            ],
+        );
+        self.write_config(true, true, &[], &[self.feed("jp-official", "official")]);
+        let (_, message) = self.week_after_thursday_poll().await;
+        let (id, _) = self.run(JPLAUNCH_SHOW, "2026-12-11");
+        (id, message)
+    }
+
+    /// Queues the presses and applies them, one poll each, at `now`.
+    async fn press_all(&self, data: &[String], now: i64) {
+        // Each update id is above the stored offset, or it is stale.
+        let offset: i64 = self
+            .conn()
+            .query_row("SELECT update_offset FROM news_telegram", [], |r| r.get(0))
+            .unwrap();
+        {
+            let mut stub = self.stub.lock().unwrap();
+            for (n, d) in data.iter().enumerate() {
+                stub.updates.push_back(press(offset.max(950) + n as i64, d));
+            }
+        }
+        let clock = move || now;
+        for _ in data {
+            let step = worker::poll_telegram_once(&self.state, &self.deps, 0, &clock)
+                .await
+                .unwrap();
+            assert_eq!(step, PollStep::Polled(1));
+        }
+    }
+
+    fn edited(&self) -> Vec<Value> {
+        self.stub.lock().unwrap().edited.clone()
+    }
+
+    /// `(kept, short)` of the selection at `position`.
+    fn selection(&self, run: &str, position: i64) -> (bool, bool) {
+        self.conn()
+            .query_row(
+                "SELECT kept, short FROM news_run_selections WHERE run_id = ?1 AND position = ?2",
+                rusqlite::params![run, position],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_press_edits_the_week_message_to_the_current_marks() {
+    let desk = Desk::new().await;
+    let (run, sent) = desk.sent_week().await;
+    let sent_text = sent["text"].as_str().unwrap();
+    assert_eq!(marks_of(sent_text, 4), "動画 ✓  ショート –");
+    let message_id: i64 = desk
+        .conn()
+        .query_row(
+            "SELECT telegram_message_id FROM news_telegram_messages
+             WHERE run_id = ?1 AND kind = 'week'",
+            [&run],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    desk.press_all(&[format!("w:{run}:4:s")], jst(FRI, 22, 0))
+        .await;
+    let edited = desk.edited();
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    let edit = &edited[0];
+    assert_eq!(edit["chat_id"], OWNER);
+    assert_eq!(edit["message_id"], message_id);
+    assert_eq!(edit["parse_mode"], "HTML");
+    let text = edit["text"].as_str().unwrap();
+    assert_eq!(marks_of(text, 4), "動画 ✓  ショート ✓", "{text}");
+    for n in [1, 2, 3, 5, 6] {
+        assert_eq!(marks_of(text, n), marks_of(sent_text, n), "#{n}: {text}");
+    }
+    // The same buttons, so the message stays usable.
+    assert_eq!(edit["reply_markup"], sent["reply_markup"]);
+    assert!(
+        desk.stub.lock().unwrap().answered[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("#4をショートにしました。")
+    );
+
+    // A later press edits again, from the stored selections.
+    desk.press_all(&[format!("w:{run}:5:k")], jst(FRI, 22, 5))
+        .await;
+    let edited = desk.edited();
+    assert_eq!(edited.len(), 2);
+    let text = edited[1]["text"].as_str().unwrap();
+    assert_eq!(marks_of(text, 4), "動画 ✓  ショート ✓", "{text}");
+    assert_eq!(marks_of(text, 5), "動画 –  ショート –", "{text}");
+}
+
+#[tokio::test]
+async fn a_refused_press_and_a_press_after_the_deadline_edit_nothing() {
+    let desk = Desk::new().await;
+    let (run, _) = desk.sent_week().await;
+    // #2 is a default short: unmarking it leaves two, under the minimum.
+    desk.press_all(&[format!("w:{run}:2:s")], jst(FRI, 22, 0))
+        .await;
+    let answered = desk.stub.lock().unwrap().answered.clone();
+    assert!(
+        answered[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ショートは3本より少なくできません"),
+        "{answered:?}"
+    );
+    assert_eq!(desk.selection(&run, 2), (true, true), "nothing changed");
+    assert!(desk.edited().is_empty(), "{:?}", desk.edited());
+
+    // Sat 09:00 JST closes the week; a press after it edits nothing.
+    let sat = desk.tick(jst(SAT, 9, 0)).await;
+    assert!(sat.deadline_picks >= 1, "{sat:?}");
+    desk.press_all(&[format!("w:{run}:4:s")], jst(SAT, 9, 5))
+        .await;
+    assert!(desk.edited().is_empty(), "{:?}", desk.edited());
+    assert_eq!(desk.selection(&run, 4), (true, false));
+}
+
+#[tokio::test]
+async fn a_failed_edit_keeps_the_press() {
+    let desk = Desk::new().await;
+    let (run, _) = desk.sent_week().await;
+    desk.stub.lock().unwrap().edit_fails = true;
+    desk.press_all(&[format!("w:{run}:4:s")], jst(FRI, 22, 0))
+        .await;
+    assert_eq!(desk.edited().len(), 1, "the edit was tried");
+    assert_eq!(desk.selection(&run, 4), (true, true), "the press counts");
+    let answered = desk.stub.lock().unwrap().answered.clone();
+    assert_eq!(answered.len(), 1, "the toast still answers");
+    assert!(
+        answered[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("#4をショートにしました。")
+    );
+    // The next press is applied and edits as usual.
+    desk.stub.lock().unwrap().edit_fails = false;
+    desk.press_all(&[format!("w:{run}:5:s")], jst(FRI, 22, 5))
+        .await;
+    let edited = desk.edited();
+    assert_eq!(edited.len(), 2);
+    assert_eq!(
+        marks_of(edited[1]["text"].as_str().unwrap(), 5),
+        "動画 ✓  ショート ✓"
+    );
 }
 
 #[tokio::test]

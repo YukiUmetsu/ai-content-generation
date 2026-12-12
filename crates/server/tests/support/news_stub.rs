@@ -30,6 +30,10 @@ pub struct Stub {
     pub hn: HashMap<String, String>,
     pub sent: Vec<Value>,
     pub answered: Vec<Value>,
+    /// `editMessageText` bodies, in order.
+    pub edited: Vec<Value>,
+    /// When set, `editMessageText` is refused with a Bot API error.
+    pub edit_fails: bool,
     pub updates: VecDeque<Value>,
 }
 
@@ -67,6 +71,20 @@ pub async fn serve(State(stub): State<Shared>, request: axum::extract::Request) 
             "answerCallbackQuery" => {
                 stub.answered.push(body);
                 json!(true)
+            }
+            "editMessageText" => {
+                stub.edited.push(body.clone());
+                if stub.edit_fails {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({"ok": false, "error_code": 400,
+                               "description": "Bad Request: message can't be edited"})
+                        .to_string(),
+                    )
+                        .into_response();
+                }
+                json!({"message_id": body["message_id"], "text": body["text"]})
             }
             _ => return StatusCode::NOT_FOUND.into_response(),
         };
