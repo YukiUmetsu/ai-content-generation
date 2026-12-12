@@ -65,6 +65,8 @@ const POLL_GRACE_SECONDS: u64 = 10;
 /// random, possibly below our offset. An offset this old is not sent.
 const STALE_OFFSET_SECONDS: i64 = 6 * 86_400;
 pub(crate) const NOT_FOUND: &str = "この候補は見つかりません。";
+/// The weekly list's line when no story ranked.
+const NO_CANDIDATES: &str = "今週は候補がありません。";
 const WEEKDAYS: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
 
 /// A message as it is queued and sent: Telegram HTML plus rows of buttons.
@@ -580,7 +582,8 @@ fn mark(on: bool) -> &'static str {
 }
 
 /// The weekly list: the shown stories with their category, sources and
-/// marks, the 【未確認】 watch list, failing sources and the deadline, with a
+/// marks (or 今週は候補がありません when none ranked), the 【未確認】 watch
+/// list, failing sources and the deadline, with a
 /// keep and a short button per story. `deadline` is the run's own; `sel` are
 /// its selections. Every part is capped: nine stories at their worst, three
 /// watch stories and five named problems stay under 4,096 units.
@@ -607,6 +610,10 @@ pub fn compose_week(
             jst_hhmm(doc.cutoff_at)
         ),
     ];
+    if stories.is_empty() {
+        lines.push(String::new());
+        lines.push(NO_CANDIDATES.to_string());
+    }
     for story in stories {
         let primary = story.primary.as_ref().map_or_else(
             || "なし".to_string(),
@@ -3251,6 +3258,29 @@ mod tests {
             let empty = compose(&week_doc(date(), 0, 0), &[]);
             assert!(empty.rows.is_empty());
             assert!(!empty.text.contains("選択の締め切り"), "{}", empty.text);
+        }
+
+        #[test]
+        fn a_week_with_no_ranked_story_says_so() {
+            let empty = compose(&week_doc(date(), 0, 0), &[]);
+            assert_eq!(
+                empty.text,
+                "<b>Jplaunch News</b> 今週のニュース（12月11日）\n\
+                 締め: 12/11 06:00 CST （金 21:00 JST）\n\
+                 \n\
+                 今週は候補がありません。"
+            );
+            // Watch stories alone are not candidates: the line stays.
+            let watch_only = compose(&week_doc(date(), 0, 1), &[]);
+            assert!(
+                watch_only
+                    .text
+                    .contains("\n\n今週は候補がありません。\n\n未確認（公式発表待ち）\n"),
+                "{}",
+                watch_only.text
+            );
+            let full = compose(&week_doc(date(), 2, 0), &defaults(2));
+            assert!(!full.text.contains("候補がありません"), "{}", full.text);
         }
 
         fn units(text: &str) -> usize {
