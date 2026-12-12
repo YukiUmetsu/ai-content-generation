@@ -170,6 +170,25 @@ test("preview lists the stories that would be sent", () => {
   assert.match(formatPreview({ topN: 3, stories: [], problems: [] }).join("\n"), /No stories/);
 });
 
+test("status and the weekly preview name relisted pages apart from failing ones", () => {
+  const base = { enabled: true, paired: true, sourcesTotal: 3, sourcesFailing: [], itemsToday: 0,
+    lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [] };
+  const status = formatStatus({
+    ...base,
+    relistedPages: [{ name: "観光庁 新着\u001b", at: 1_796_929_500 }],
+  }).join("\n");
+  assert.match(status, /再取得したページ \/ Relisted pages: 観光庁 新着（12\/11 04:05 JST）/);
+  assert.match(status, /取得できない: 0件/);
+  assert.doesNotMatch(status, /\u001b/);
+  assert.doesNotMatch(formatStatus(base).join("\n"), /再取得/);
+  const preview = formatPreview({
+    schema: "news-week/v1", topN: 7, stories: [], watch: [], problems: [],
+    relisted: [{ name: "観光庁 新着", at: 1_796_929_500 }],
+  }).join("\n");
+  assert.match(preview, /再取得したページ \/ Relisted pages: 観光庁 新着/);
+  assert.doesNotMatch(preview, /Failing sources/);
+});
+
 test("an unknown command prints usage", async () => {
   const { calls, fetch } = recorder([]);
   const err = capture();

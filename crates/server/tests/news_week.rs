@@ -717,6 +717,66 @@ async fn page_watch_change_reaches_the_weekly_list() {
 }
 
 #[tokio::test]
+async fn a_relisted_page_is_named_in_the_weekly_list_not_failing() {
+    let desk = Desk::new().await;
+    let listing = |links: &[(&str, &str)]| {
+        let items: String = links
+            .iter()
+            .map(|(href, text)| format!(r#"<li><a href="{href}">{text}</a></li>"#))
+            .collect();
+        format!("<!doctype html><html><body><ul>{items}</ul></body></html>")
+    };
+    let page_path = "/kankocho/news/";
+    let set_page = |links: &[(&str, &str)]| {
+        desk.stub
+            .lock()
+            .unwrap()
+            .pages
+            .insert(page_path.into(), listing(links));
+    };
+    set_page(&[
+        ("/kankocho/news/a.html", "お知らせA"),
+        ("/kankocho/news/b.html", "お知らせB"),
+    ]);
+    let page = json!({
+        "id": "e2e-kankocho", "name": "観光庁 新着", "kind": "pageWatch",
+        "url": desk.url("kankocho/news/"), "linkPrefix": desk.url("kankocho/news/"),
+        "role": "official", "language": "ja", "capturePages": false,
+        "pollActiveMinutes": 1, "pollIdleMinutes": 1,
+    });
+    desk.write_config(true, true, &[], &[page]);
+    desk.tick(jst(MON, 10, 0)).await;
+    // A redesign: every notice moves to a new address.
+    let moved = [
+        ("/kankocho/news/2026/a.html", "お知らせA"),
+        ("/kankocho/news/2026/b.html", "お知らせB"),
+        ("/kankocho/news/2026/c.html", "お知らせC"),
+    ];
+    set_page(&moved);
+    let tue = desk.tick(jst(MON + 1, 10, 0)).await;
+    assert_eq!((tue.polled, tue.new_items), (1, 0), "{tue:?}");
+    assert_eq!(tue.poll_failures, 0, "a relisting is no failure: {tue:?}");
+    let mut next = vec![("/kankocho/news/2026/tax.html", "免税制度の見直しについて")];
+    next.extend(moved);
+    set_page(&next);
+    let wed = desk.tick(jst(WED, 10, 0)).await;
+    assert_eq!(wed.new_items, 1, "{wed:?}");
+    desk.pair();
+    let fri = desk.tick(jst(FRI, 21, 0)).await;
+    assert_eq!(fri.cutoffs.get(JPLAUNCH_SHOW).copied(), Some("ranked"));
+
+    let (_, doc) = desk.run(JPLAUNCH_SHOW, "2026-12-11");
+    assert_eq!(doc["relisted"][0]["name"], "観光庁 新着", "{doc}");
+    assert_eq!(doc["relisted"][0]["at"], jst(MON + 1, 10, 0));
+    assert_eq!(doc["problems"], json!([]));
+    let text = desk.week_message()["text"].as_str().unwrap().to_string();
+    assert!(text.contains("免税制度の見直しについて"), "{text}");
+    assert!(text.contains("\n再取得したページ: 観光庁 新着\n"), "{text}");
+    assert!(!text.contains("取得できないソース"), "{text}");
+    assert!(!text.contains("お知らせC"), "a relisted link is not news");
+}
+
+#[tokio::test]
 async fn lead_without_backer_is_not_listed() {
     let desk = Desk::new().await;
     let lead_title = "リード専用のユニーク見出しZQX";

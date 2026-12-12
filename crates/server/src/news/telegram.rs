@@ -21,6 +21,7 @@ use url::Url;
 use super::config::{Cadence, DeskConfig, NewsConfig};
 use super::rank::{RankedDoc, RunId, SourceProblem};
 use super::schedule::{creator_local, creator_time, cutoff_at, pick_deadline, ran_late};
+use super::week::RelistedPage;
 use super::week::{self, Selection, Toggle, WeekDoc};
 use super::{NewsDeps, NewsError};
 
@@ -572,6 +573,27 @@ fn problems_line(problems: &[SourceProblem]) -> Option<String> {
     Some(format!("取得できないソース: {}{more}", names.join(", ")))
 }
 
+/// The watched pages that re-baselined in the week: the first
+/// `PROBLEMS_SHOWN`, each at `SHORT_CAP`, the rest counted. No item came
+/// from a page in the read that relisted it.
+fn relisted_line(pages: &[RelistedPage]) -> Option<String> {
+    if pages.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = pages
+        .iter()
+        .take(PROBLEMS_SHOWN)
+        .map(|p| escape_capped(&one_line(&p.name), SHORT_CAP))
+        .collect();
+    let rest = pages.len().saturating_sub(PROBLEMS_SHOWN);
+    let more = if rest > 0 {
+        format!(" ほか{rest}件")
+    } else {
+        String::new()
+    };
+    Some(format!("再取得したページ: {}{more}", names.join(", ")))
+}
+
 /// The weekly stories the creator sees and can mark: the first `top_n`.
 fn week_shown(doc: &WeekDoc) -> usize {
     doc.stories.len().min(usize::from(doc.top_n))
@@ -583,10 +605,11 @@ fn mark(on: bool) -> &'static str {
 
 /// The weekly list: the shown stories with their category, sources and
 /// marks (or 今週は候補がありません when none ranked), the 【未確認】 watch
-/// list, failing sources and the deadline, with a
+/// list, failing sources, re-baselined pages and the deadline, with a
 /// keep and a short button per story. `deadline` is the run's own; `sel` are
 /// its selections. Every part is capped: nine stories at their worst, three
-/// watch stories and five named problems stay under 4,096 units.
+/// watch stories, five named problems and five relisted pages stay under
+/// 4,096 units.
 pub fn compose_week(
     run_id: &RunId,
     doc: &WeekDoc,
@@ -645,6 +668,10 @@ pub fn compose_week(
         }
     }
     if let Some(line) = problems_line(&doc.problems) {
+        lines.push(String::new());
+        lines.push(line);
+    }
+    if let Some(line) = relisted_line(&doc.relisted) {
         lines.push(String::new());
         lines.push(line);
     }
@@ -3019,7 +3046,7 @@ mod tests {
     mod week {
         use super::*;
         use crate::news::shows::{JPLAUNCH_SHOW, builtin_show};
-        use crate::news::week::{Selection, WeekDoc, WeekStory};
+        use crate::news::week::{RelistedPage, Selection, WeekDoc, WeekStory};
 
         const WEEK: &str = "nr_aaaaaaaaaaaaaaaaaaaaaaaa";
         /// Last week's run, whose deadline passed long ago.
@@ -3074,6 +3101,7 @@ mod tests {
                 stories: (1..=stories).map(|n| story(n, false)).collect(),
                 watch: (1..=watch).map(|n| story(n, true)).collect(),
                 problems: vec![],
+                relisted: vec![],
             }
         }
 
@@ -3416,6 +3444,12 @@ mod tests {
                         since: 0,
                     })
                     .collect();
+                doc.relisted = (0..20)
+                    .map(|n| RelistedPage {
+                        name: format!("<r{n}>{}", "頁".repeat(196)),
+                        at: 0,
+                    })
+                    .collect();
                 let m = compose(&doc, &defaults(usize::from(top_n)));
                 assert!(units(&m.text) <= 4096, "{} units", units(&m.text));
                 let bare = m.text.replace("<b>", "").replace("</b>", "");
@@ -3428,9 +3462,47 @@ mod tests {
                 );
                 assert!(m.text.contains("&lt;0&gt;"));
                 assert!(m.text.contains(" ほか15件"), "{}", m.text);
+                assert!(
+                    m.text.contains("再取得したページ: &lt;r0&gt;"),
+                    "{}",
+                    m.text
+                );
+                assert_eq!(m.text.matches(" ほか15件").count(), 2, "{}", m.text);
                 assert!(m.text.contains("選択の締め切り"), "the deadline survives");
                 assert_eq!(m.rows.len(), usize::from(top_n));
             }
+        }
+
+        #[test]
+        fn relisted_pages_have_their_own_line() {
+            let mut doc = week_doc(date(), 2, 0);
+            doc.relisted = vec![RelistedPage {
+                name: "観光庁 新着".into(),
+                at: on(date(), 9, 0),
+            }];
+            let m = compose(&doc, &defaults(2));
+            assert!(
+                m.text.contains("\n\n再取得したページ: 観光庁 新着\n"),
+                "{}",
+                m.text
+            );
+            assert!(!m.text.contains("取得できないソース"), "{}", m.text);
+            doc.relisted = (1..=7)
+                .map(|n| RelistedPage {
+                    name: format!("ページ{n}"),
+                    at: 0,
+                })
+                .collect();
+            let m = compose(&doc, &defaults(2));
+            assert!(
+                m.text.contains(
+                    "再取得したページ: ページ1, ページ2, ページ3, ページ4, ページ5 ほか2件"
+                ),
+                "{}",
+                m.text
+            );
+            let none = compose(&week_doc(date(), 2, 0), &defaults(2));
+            assert!(!none.text.contains("再取得"), "{}", none.text);
         }
 
         #[test]

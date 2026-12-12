@@ -273,13 +273,19 @@ Some official offices (観光庁, 出入国在留管理庁, 国税庁, 外務省
 - The first read records the links already listed. They are not news.
 - A link that appears later, under the page's own prefix, becomes an item. Its text is stored as plain text.
 - A removed link changes nothing.
-- A relisting is not news. When more than half of the listed links are new in one read (a redesign, a new URL scheme, older notices moving into view), or the source's `linkPrefix` differs from the one the stored links were read with, the desk stores what the page lists now as a new baseline and makes no item.
+- A relisting is not news. The desk stores what the page lists now as a new baseline and makes no item when either:
+  - the source's `linkPrefix` differs from the one the stored links were read with; or
+  - more than half of the listed links are new, and under 20% of the links the previous read listed are still listed (a redesign or a new URL scheme).
+- A burst of real notices is still news. If six notices appear on a ten-link list while the Mac is off, the four old ones that stay listed keep it from being a relisting, and the six become items.
+- A relisting is not a failure. The read succeeds, and the time is stored on the source. It shows in two places:
+  - `pnpm news status --show <id>` lists it under 「再取得したページ / Relisted pages」 with the page's name and the time, from the read until the show's next cutoff passes. A normal read in between does not hide it. The API field is `relistedPages` (`[{name, at}]`), left out when empty.
+  - The weekly list message and its `pnpm news preview` have the line 「再取得したページ: 観光庁 新着」 for each page that relisted in the week before the cutoff: at most 5 names, the rest counted as 「ほかN件」. The stored week document has it as `relisted`.
+- A notice that appeared in the same read as a relisting is not reported. So check the page by hand after a redesign or a `linkPrefix` edit.
 
 These problems are recorded as the source's failure kind. They appear in 「取得できないソース」 and `pnpm news status` after 3 failures in a row:
 
 - `no-links`: the page loaded but listed no link under its prefix, usually because the site changed its layout. Check the page and the source's `linkPrefix`.
 - `robots-blocked`: the site's `robots.txt` now disallows the page, so it is not read.
-- `relisted`: the page was stored as a new baseline, as above. That read counts as one failed poll in the last tick (`pollFailures`); the next normal read clears it, so it reaches 「取得できないソース」 only if the page keeps relisting. A notice that appeared in the same read as a relisting is not reported, so check the page by hand after a redesign or a `linkPrefix` edit.
 
 When `robots.txt` answers with a server error, the page is tried again 6 hours later and no failure is counted.
 
@@ -291,6 +297,8 @@ pnpm news preview --show jplaunch-news
 ```
 
 The preview builds the week's list from stored items the way the Friday run does. It writes nothing, sends nothing and fetches nothing.
+
+`pnpm news preview --show <id>` shows no story while that show is off: ranking reads only the sources of a show that is on.
 
 ## Keep the server running
 

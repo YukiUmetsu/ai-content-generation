@@ -13,6 +13,7 @@ use super::rank::{
 };
 use super::schedule::{cutoff_at, pick_deadline, run_date_for};
 use super::shows::{CategorySpec, PublisherRule, RankingSpec, SelectionSpec, ShowDef, SpreadSpec};
+use super::sources;
 
 pub const SCHEMA: &str = "news-week/v1";
 /// At most this many unconfirmed stories are listed.
@@ -207,6 +208,32 @@ pub struct WeekDoc {
     pub stories: Vec<WeekStory>,
     pub watch: Vec<WeekStory>,
     pub problems: Vec<SourceProblem>,
+    /// Watched pages that re-baselined in the window: no item came from
+    /// them in that read. Left out when empty, as before this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relisted: Vec<RelistedPage>,
+}
+
+/// A watched page that re-baselined at `at` (a redesign or a changed
+/// prefix). Not a failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelistedPage {
+    pub name: String,
+    pub at: i64,
+}
+
+/// The show's watched pages that re-baselined in `[from, to)`.
+pub fn relisted_pages(
+    conn: &Connection,
+    show_id: &str,
+    from: i64,
+    to: i64,
+) -> Result<Vec<RelistedPage>, NewsError> {
+    Ok(sources::relisted(conn, show_id, from, to)?
+        .into_iter()
+        .map(|(name, at)| RelistedPage { name, at })
+        .collect())
 }
 
 fn week_story(cfg: &NewsConfig, c: &Classified, position: usize, ranked: bool) -> WeekStory {
@@ -264,6 +291,7 @@ pub fn build_week(
         stories: list(ranked, true),
         watch: list(watch, false),
         problems,
+        relisted: Vec::new(),
     }
 }
 
@@ -309,7 +337,7 @@ fn week_doc(
     let window_start = prepared.window_start;
     let problems = std::mem::take(&mut prepared.problems);
     let (ranked, watch) = rank_week(prepared, cfg);
-    let doc = build_week(
+    let mut doc = build_week(
         cfg,
         run_date,
         cutoff,
@@ -318,6 +346,7 @@ fn week_doc(
         &watch,
         problems,
     );
+    doc.relisted = relisted_pages(conn, &cfg.id, window_start, cutoff)?;
     Ok((doc, ranked))
 }
 
@@ -891,6 +920,8 @@ mod tests {
         assert!(doc.watch[0].unconfirmed);
         let json = serde_json::to_value(&doc).unwrap();
         assert!(json.get("showId").is_some() && json["stories"][0].get("categoryLabel").is_some());
+        assert!(doc.relisted.is_empty());
+        assert!(json.get("relisted").is_none(), "an empty list is left out");
     }
 
     // ---- the weekly run ----

@@ -103,6 +103,11 @@ export function formatStatus(status, show = DEFAULT_SHOW) {
   for (const source of failing) {
     lines.push(`  - ${clean(source.name)}（${jstTime(source.since)} から / since ${jstTime(source.since)}）`);
   }
+  const relisted = Array.isArray(status.relistedPages) ? status.relistedPages : [];
+  if (relisted.length > 0) {
+    const pages = relisted.map(page => `${clean(page.name)}（${jstTime(page.at)}）`).join(", ");
+    lines.push(`再取得したページ / Relisted pages: ${pages}`);
+  }
   lines.push(`今日の記事: ${status.itemsToday}件 / Items today: ${status.itemsToday}`);
   if (status.lastRun) {
     lines.push(`前回の実行: ${clean(status.lastRun.jstDate)} ${clean(status.lastRun.state)} / Last run: ${clean(status.lastRun.jstDate)} ${clean(status.lastRun.state)}`);
@@ -133,6 +138,13 @@ function problemLines(doc) {
   return [`取得できないソース / Failing sources: ${problems.map(problem => clean(problem.name)).join(", ")}`];
 }
 
+/** Watched pages stored as a new baseline in the week: no item came from that read. */
+function relistedLines(doc) {
+  const pages = Array.isArray(doc.relisted) ? doc.relisted : [];
+  if (pages.length === 0) return [];
+  return [`再取得したページ / Relisted pages: ${pages.map(page => clean(page.name)).join(", ")}`];
+}
+
 /** A weekly show's preview: its stories with their category, then the 【未確認】 list. */
 function formatWeekPreview(doc) {
   const topN = Number.isInteger(doc.topN) ? doc.topN : 7;
@@ -151,6 +163,7 @@ function formatWeekPreview(doc) {
     for (const story of watch) lines.push(`   【未確認】${clean(story.headline)}`);
   }
   lines.push(...problemLines(doc));
+  lines.push(...relistedLines(doc));
   return lines;
 }
 

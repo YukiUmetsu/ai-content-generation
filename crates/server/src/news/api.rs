@@ -25,6 +25,7 @@ use super::schedule::{
     CutoffAction, creator_local, cutoff_action, cutoff_at, jst_date, run_date_for,
 };
 use super::shows::{AI_SHOW, ShowDef, builtin_show};
+use super::week::RelistedPage;
 use super::worker::{TelegramPoll, TickReport};
 use super::{NewsError, rank, sources, telegram, week};
 use crate::error::ApiError;
@@ -179,6 +180,10 @@ struct Status {
     /// Only for a weekly show, so the AI show keeps #163's fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     week_run: Option<WeekRun>,
+    /// Watched pages that re-baselined since the show's last cutoff, oldest
+    /// first. Not failures; left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    relisted_pages: Vec<RelistedPage>,
 }
 
 /// Fixed text for a stored failure kind. Telegram's own description stays in
@@ -274,6 +279,21 @@ struct Stored {
     last_run: Option<LastRun>,
     telegram_failing: Vec<FailingMessage>,
     week_run: Option<WeekRun>,
+    relisted_pages: Vec<RelistedPage>,
+}
+
+/// The show's latest cutoff at or before `now`.
+fn last_cutoff(cfg: &NewsConfig, now: i64) -> i64 {
+    let latest = run_date_for(now, cfg);
+    let at = cutoff_at(latest, cfg.cutoff_jst);
+    if at <= now {
+        return at;
+    }
+    let step = match cfg.cadence {
+        Cadence::Daily => 1,
+        Cadence::Weekly(_) => 7,
+    };
+    cutoff_at(latest - Duration::days(step), cfg.cutoff_jst)
 }
 
 /// The show's status: its sources, items, runs and failed messages. Pairing
@@ -351,6 +371,7 @@ fn read_status(
         last_run,
         telegram_failing,
         week_run: week_run(conn, cfg, now, tick)?,
+        relisted_pages: week::relisted_pages(conn, show, last_cutoff(cfg, now), i64::MAX)?,
     })
 }
 
@@ -387,6 +408,7 @@ async fn status(
         last_tick,
         telegram_poll,
         week_run: stored.week_run,
+        relisted_pages: stored.relisted_pages,
     })
     .into_response())
 }
@@ -612,6 +634,68 @@ mod tests {
             (off.run_date.as_str(), off.outcome.as_str()),
             ("2026-12-11", "off")
         );
+    }
+
+    #[test]
+    fn relisted_pages_show_from_the_last_cutoff_and_are_not_failing() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let cfg = NewsConfig::from_def(
+            builtin_show(super::super::shows::JPLAUNCH_SHOW).unwrap(),
+            chrono_tz::America::Chicago,
+        );
+        let at = |d, h, m| {
+            cutoff_at(
+                NaiveDate::from_ymd_opt(2026, 12, d).unwrap(),
+                NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            )
+        };
+        // 観光庁 relisted on Wednesday 12/9; the off one too, but the show
+        // does not read it.
+        conn.execute_batch(&format!(
+            "INSERT OR IGNORE INTO news_shows(id, name, cadence)
+                 VALUES ('jplaunch-news', 'Jplaunch News', 'weekly');
+             INSERT INTO news_sources(id,name,url,kind,language,poll_active_minutes,
+                                      poll_idle_minutes,page_relisted_at)
+                 VALUES ('kanko','観光庁 新着','https://www.mlit.go.jp/kankocho/news/',
+                         'page_watch','ja',360,360,{wed}),
+                        ('off','Off page','https://www.mlit.go.jp/off/',
+                         'page_watch','ja',360,360,{wed});
+             INSERT INTO news_show_sources(show_id,source_id,role,standalone,unconfirmed,enabled)
+                 VALUES ('jplaunch-news','kanko','official',1,0,1),
+                        ('jplaunch-news','off','official',1,0,0);",
+            wed = at(9, 10, 0)
+        ))
+        .unwrap();
+        let names = |now| {
+            read_status(&conn, &cfg, now, None)
+                .unwrap()
+                .relisted_pages
+                .into_iter()
+                .map(|p| (p.name, p.at))
+                .collect::<Vec<_>>()
+        };
+        let shown = vec![("観光庁 新着".to_string(), at(9, 10, 0))];
+        assert_eq!(names(at(9, 10, 0)), shown);
+        assert_eq!(names(at(11, 20, 59)), shown, "until the cutoff");
+        assert_eq!(names(at(11, 21, 0)), vec![], "the cutoff passed");
+        let stored = read_status(&conn, &cfg, at(10, 9, 0), None).unwrap();
+        assert!(
+            stored.sources_failing.is_empty(),
+            "a relisting is no failure"
+        );
+        // A relisting after the cutoff shows until the next one.
+        conn.execute(
+            "UPDATE news_sources SET page_relisted_at = ?1 WHERE id = 'kanko'",
+            [at(11, 22, 0)],
+        )
+        .unwrap();
+        assert_eq!(
+            names(at(12, 9, 0)),
+            vec![("観光庁 新着".to_string(), at(11, 22, 0))]
+        );
+        assert_eq!(names(at(18, 20, 0)).len(), 1);
+        assert_eq!(names(at(18, 21, 0)), vec![]);
     }
 
     #[test]

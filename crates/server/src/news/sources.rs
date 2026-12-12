@@ -423,6 +423,28 @@ pub fn failing(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Watched pages the show reads that re-baselined in `[from, to)`: name
+/// and time, oldest first. A relisting is not a failure.
+pub fn relisted(
+    conn: &Connection,
+    show_id: &str,
+    from: i64,
+    to: i64,
+) -> Result<Vec<(String, i64)>, NewsError> {
+    let mut statement = conn.prepare(
+        "SELECT s.name, s.page_relisted_at
+         FROM news_sources s
+         JOIN news_show_sources j ON j.source_id = s.id AND j.show_id = ?1
+         WHERE s.enabled = 1 AND j.enabled = 1
+           AND s.page_relisted_at >= ?2 AND s.page_relisted_at < ?3
+         ORDER BY s.page_relisted_at, s.name, s.id",
+    )?;
+    let rows = statement.query_map(params![show_id, from, to], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub fn in_active_window(now: i64, window: (NaiveTime, NaiveTime)) -> bool {
     let jst_seconds = (now + JST_OFFSET_SECONDS).rem_euclid(86_400);
     let (start, end) = (
