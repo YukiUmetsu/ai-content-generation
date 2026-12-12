@@ -1,7 +1,9 @@
 use contentgen_server::db;
 
-const NEWS_TABLES: [&str; 12] = [
+const NEWS_TABLES: [&str; 14] = [
     "news_sources",
+    "news_shows",
+    "news_show_sources",
     "news_items",
     "news_item_links",
     "news_items_fts",
@@ -154,7 +156,7 @@ fn upgrade_from_23_defaults_source_roles() {
     assert_eq!(report.to_version, db::MIGRATION_VERSION);
     let roles: (i64, i64) = conn
         .query_row(
-            "SELECT standalone, unconfirmed FROM news_sources WHERE id = 'old'",
+            "SELECT standalone, unconfirmed FROM news_show_sources WHERE source_id = 'old'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -221,4 +223,75 @@ fn upgrade_from_25_reads_old_runs_with_the_configured_deadline() {
         [],
     )
     .unwrap();
+}
+
+#[test]
+fn upgrade_from_26_moves_source_roles_to_the_ai_show() {
+    let mut conn = database_at(26);
+    conn.execute(
+        "INSERT INTO news_sources(id,name,url,lens,language,capture_pages,enabled,poll_active_minutes,poll_idle_minutes,standalone,unconfirmed)
+         VALUES('old','Old','https://old.example/feed','jp_press','en',1,1,10,60,0,1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO news_items(id,source_id,guid,canonical_url,title,first_seen_at,language,capture_state)
+         VALUES('ni_1','old','g','https://old.example/a','T',1,'en','skipped')",
+        [],
+    )
+    .unwrap();
+    let report = db::migrate(&mut conn).unwrap();
+    assert_eq!(report.from_version, 26);
+    assert_eq!(report.to_version, db::MIGRATION_VERSION);
+    let join: (String, String, String, i64, i64, i64) = conn
+        .query_row(
+            "SELECT show_id, source_id, role, standalone, unconfirmed, enabled FROM news_show_sources",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        join,
+        (
+            "jp-ai-news".into(),
+            "old".into(),
+            "jp_press".into(),
+            0,
+            1,
+            1
+        )
+    );
+    let show: (String, String) = conn
+        .query_row(
+            "SELECT name, cadence FROM news_shows WHERE id = 'jp-ai-news'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(show, ("AI news".into(), "daily".into()));
+    let kind: String = conn
+        .query_row("SELECT kind FROM news_sources WHERE id = 'old'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(kind, "feed");
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(news_sources)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for gone in ["lens", "standalone", "unconfirmed"] {
+        assert!(!columns.contains(&gone.to_string()), "{gone} is dropped");
+    }
+    assert!(columns.contains(&"link_prefix".to_string()));
+    let source: String = conn
+        .query_row(
+            "SELECT source_id FROM news_items WHERE id = 'ni_1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(source, "old", "the item still references its source");
 }

@@ -29,6 +29,18 @@ pub enum Cadence {
     Weekly(Weekday),
 }
 
+impl Cadence {
+    /// How old an entry may be at first sight and still be news: a day's
+    /// worth for a daily show, a week's for a weekly one (the Mac may have
+    /// been off for days).
+    pub fn backlog_seconds(self) -> i64 {
+        match self {
+            Cadence::Daily => 48 * 3600,
+            Cadence::Weekly(_) => 7 * 24 * 3600,
+        }
+    }
+}
+
 /// One show's settings: the show file's defaults with the creator's changes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewsConfig {

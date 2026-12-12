@@ -102,10 +102,11 @@ fn new_item_id() -> Result<String, NewsError> {
 
 /// Whether an entry published at `published_at` and first seen at
 /// `first_seen_at` is backlog. An undated entry is never backlog.
-pub fn is_backlog(published_at: Option<i64>, first_seen_at: i64) -> bool {
-    published_at.is_some_and(|at| at < first_seen_at.saturating_sub(BACKLOG_SECONDS))
+pub fn is_backlog(published_at: Option<i64>, first_seen_at: i64, backlog_seconds: i64) -> bool {
+    published_at.is_some_and(|at| at < first_seen_at.saturating_sub(backlog_seconds))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn store_entries(
     conn: &mut Connection,
     source_id: &str,
@@ -113,6 +114,7 @@ pub fn store_entries(
     capture: bool,
     entries: &[ParsedEntry],
     primary_domains: &[String],
+    backlog_seconds: i64,
     now: i64,
 ) -> Result<usize, NewsError> {
     let tx = conn.transaction()?;
@@ -135,7 +137,7 @@ pub fn store_entries(
                 entry.guid.clone()
             };
             let web = matches!(url.scheme(), "http" | "https");
-            let backlog = is_backlog(entry.published_at, now);
+            let backlog = is_backlog(entry.published_at, now, backlog_seconds);
             let capture_state = if capture && web && !backlog {
                 "pending"
             } else {
@@ -220,6 +222,7 @@ pub async fn poll_source(
                 src.capture_pages,
                 &entries,
                 primary_domains,
+                src.backlog_seconds,
                 now,
             )?;
             sources::record_ok(
@@ -279,7 +282,7 @@ mod tests {
     fn conn_with_source(url: &str) -> Connection {
         let mut conn = db::open_in_memory().unwrap();
         db::migrate(&mut conn).unwrap();
-        sources::seed(&mut conn, &[spec(url)], &SourceOverrides::default()).unwrap();
+        sources::seed_ai(&mut conn, &[spec(url)], &SourceOverrides::default()).unwrap();
         conn
     }
 
@@ -306,11 +309,31 @@ mod tests {
         let mut conn = conn_with_source("https://openai.com/feed");
         let entries = parse_feed(OPENAI).unwrap();
         assert_eq!(
-            store_entries(&mut conn, "s1", "en", true, &entries, &domains(), 1_000).unwrap(),
+            store_entries(
+                &mut conn,
+                "s1",
+                "en",
+                true,
+                &entries,
+                &domains(),
+                BACKLOG_SECONDS,
+                1_000
+            )
+            .unwrap(),
             2
         );
         assert_eq!(
-            store_entries(&mut conn, "s1", "en", true, &entries, &domains(), 9_000).unwrap(),
+            store_entries(
+                &mut conn,
+                "s1",
+                "en",
+                true,
+                &entries,
+                &domains(),
+                BACKLOG_SECONDS,
+                9_000
+            )
+            .unwrap(),
             0
         );
         let rows: Vec<i64> = conn
@@ -329,7 +352,17 @@ mod tests {
         let entries = parse_feed(INJECTION).unwrap();
         // The entry without a link is dropped.
         assert_eq!(
-            store_entries(&mut conn, "s1", "en", true, &entries, &domains(), 5).unwrap(),
+            store_entries(
+                &mut conn,
+                "s1",
+                "en",
+                true,
+                &entries,
+                &domains(),
+                BACKLOG_SECONDS,
+                5
+            )
+            .unwrap(),
             1
         );
         let (title, summary, primary, capture): (String, String, i64, String) = conn
@@ -349,7 +382,17 @@ mod tests {
     fn primary_flag_from_link_host() {
         let mut conn = conn_with_source("https://openai.com/feed");
         let entries = parse_feed(OPENAI).unwrap();
-        store_entries(&mut conn, "s1", "en", false, &entries, &domains(), 5).unwrap();
+        store_entries(
+            &mut conn,
+            "s1",
+            "en",
+            false,
+            &entries,
+            &domains(),
+            BACKLOG_SECONDS,
+            5,
+        )
+        .unwrap();
         let rows: Vec<(i64, String)> = conn
             .prepare("SELECT is_primary, capture_state FROM news_items")
             .unwrap()
@@ -384,7 +427,17 @@ mod tests {
             let entries = parse_feed(feed(title).as_bytes()).unwrap();
             assert_eq!(entries[0].guid, "https://example.com/a");
             assert_eq!(
-                store_entries(&mut conn, "s1", "en", true, &entries, &[], now).unwrap(),
+                store_entries(
+                    &mut conn,
+                    "s1",
+                    "en",
+                    true,
+                    &entries,
+                    &[],
+                    BACKLOG_SECONDS,
+                    now
+                )
+                .unwrap(),
                 expected
             );
         }
@@ -413,7 +466,17 @@ mod tests {
             published_at: None,
         };
         let mut conn = conn_with_source("https://example.com/feed");
-        store_entries(&mut conn, "s1", "en", true, &[entry], &[], 1).unwrap();
+        store_entries(
+            &mut conn,
+            "s1",
+            "en",
+            true,
+            &[entry],
+            &[],
+            BACKLOG_SECONDS,
+            1,
+        )
+        .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
@@ -440,7 +503,17 @@ mod tests {
             entry("undated", None),
         ];
         assert_eq!(
-            store_entries(&mut conn, "s1", "en", true, &entries, &domains(), now).unwrap(),
+            store_entries(
+                &mut conn,
+                "s1",
+                "en",
+                true,
+                &entries,
+                &domains(),
+                BACKLOG_SECONDS,
+                now
+            )
+            .unwrap(),
             5
         );
         let rows: Vec<(String, String)> = conn
@@ -468,7 +541,17 @@ mod tests {
             published_at: None,
         };
         let mut conn = conn_with_source("https://example.com/feed");
-        store_entries(&mut conn, "s1", "ja", true, &[entry], &[], 1).unwrap();
+        store_entries(
+            &mut conn,
+            "s1",
+            "ja",
+            true,
+            &[entry],
+            &[],
+            BACKLOG_SECONDS,
+            1,
+        )
+        .unwrap();
         let (t, s): (String, String) = conn
             .query_row("SELECT title, summary FROM news_items", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -520,7 +603,7 @@ mod tests {
     async fn poll(path: &std::path::Path, url: &str, now: i64) -> Result<PollOutcome, NewsError> {
         let mut conn = db::open(path).unwrap();
         if sources::due(&conn, i64::MAX, 10).unwrap().is_empty() {
-            sources::seed(&mut conn, &[spec(url)], &SourceOverrides::default()).unwrap();
+            sources::seed_ai(&mut conn, &[spec(url)], &SourceOverrides::default()).unwrap();
         }
         let src = due(&conn);
         drop(conn);

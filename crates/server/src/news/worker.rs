@@ -23,6 +23,7 @@ use super::config::{self, DeskConfig, NewsConfig};
 use super::robots::RobotsCache;
 use super::schedule::{self, CutoffAction};
 use super::shows::AI_SHOW;
+use super::sources::SourceKind;
 use super::{NewsDeps, NewsError, capture, feeds, rank, sources, telegram};
 use crate::credentials::{CredentialError, ProviderCredentials, ProviderId};
 use crate::db::DbError;
@@ -312,12 +313,10 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     };
     let factory = || open(state);
 
-    if let Err(err) =
-        factory().and_then(|mut conn| sources::seed(&mut conn, &cfg.def.sources, &cfg.sources))
-    {
+    if let Err(err) = factory().and_then(|mut conn| sources::seed(&mut conn, &desk)) {
         report.failed("seed", &err);
     }
-    poll_feeds(&factory, deps, &cfg, now, &mut report).await;
+    poll_feeds(&factory, deps, &desk, now, &mut report).await;
     {
         let mut robots = runtime.robots.lock().await;
         match capture::capture_pending(&factory, &deps.http, &mut robots, now, MAX_CAPTURES).await {
@@ -342,7 +341,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
 async fn poll_feeds(
     factory: &impl Fn() -> Result<Connection, NewsError>,
     deps: &NewsDeps,
-    cfg: &NewsConfig,
+    desk: &DeskConfig,
     now: i64,
     report: &mut TickReport,
 ) {
@@ -350,12 +349,12 @@ async fn poll_feeds(
         Ok(due) => due,
         Err(err) => return report.failed("poll", &err),
     };
-    let active = cfg
-        .active_window_jst
-        .is_some_and(|window| sources::in_active_window(now, window));
-    let primary = &cfg.def.primary_domains;
     let mut network_streak = 0;
     for source in due {
+        // Page watching arrives with its own poller; such a source stays due.
+        if source.kind != SourceKind::Feed {
+            continue;
+        }
         // The machine is likely offline (a Wi-Fi drop, a wake from sleep):
         // leave the remaining feeds due for the next tick instead of
         // recording a failure against each of them.
@@ -363,7 +362,9 @@ async fn poll_feeds(
             break;
         }
         report.polled += 1;
-        match feeds::poll_source(factory, &deps.http, &source, primary, now, active).await {
+        let active = sources::is_active(&source, desk, now);
+        let primary = desk.primary_domains_for(&source.show_ids);
+        match feeds::poll_source(factory, &deps.http, &source, &primary, now, active).await {
             Ok(outcome) => {
                 network_streak = 0;
                 report.new_items += outcome.new_items;
@@ -764,7 +765,7 @@ mod tests {
         let mut conn = crate::db::open(&path).unwrap();
         crate::db::migrate(&mut conn).unwrap();
         let specs: Vec<_> = ["a", "b", "c", "d", "e"].map(dead_source).to_vec();
-        sources::seed(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
+        sources::seed_ai(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
         drop(conn);
         let factory = || crate::db::open(&path).map_err(|e| NewsError::Invalid(e.to_string()));
         let deps = NewsDeps::for_testing(
@@ -772,9 +773,15 @@ mod tests {
             url::Url::parse("http://127.0.0.1:1/").unwrap(),
         )
         .unwrap();
-        let cfg = NewsConfig::disabled_default();
         let mut report = TickReport::off(1_000);
-        poll_feeds(&factory, &deps, &cfg, 1_000, &mut report).await;
+        poll_feeds(
+            &factory,
+            &deps,
+            &DeskConfig::disabled_default(),
+            1_000,
+            &mut report,
+        )
+        .await;
         assert_eq!((report.polled, report.poll_failures), (3, 3));
         let failures: Vec<i64> = factory()
             .unwrap()
@@ -797,7 +804,7 @@ mod tests {
         let mut conn = crate::db::open(&path).unwrap();
         crate::db::migrate(&mut conn).unwrap();
         let specs: Vec<_> = ids.iter().map(|id| dead_source(id)).collect();
-        sources::seed(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
+        sources::seed_ai(&mut conn, &specs, &sources::SourceOverrides::default()).unwrap();
         let dead = url::Url::parse("http://127.0.0.1:1/").unwrap();
         (path, NewsDeps::for_testing(dead.clone(), dead).unwrap())
     }
@@ -879,7 +886,14 @@ mod tests {
         let mut cutoffs = Vec::new();
         for now in [jst(5, 10), jst(5, 11)] {
             let mut report = TickReport::off(now);
-            poll_feeds(&factory, &deps, &cfg, now, &mut report).await;
+            poll_feeds(
+                &factory,
+                &deps,
+                &DeskConfig::disabled_default(),
+                now,
+                &mut report,
+            )
+            .await;
             cutoff_step(&runtime, &factory, &deps, &cfg, now, &mut report)
                 .await
                 .unwrap();
@@ -941,7 +955,7 @@ mod tests {
         let (_, credentials) = counting(None);
         let state = enabled_state(dir.path(), credentials);
         let path = dir.path().join("contentgen.sqlite3");
-        sources::seed(
+        sources::seed_ai(
             &mut crate::db::open(&path).unwrap(),
             &[dead_source("a")],
             &sources::SourceOverrides::default(),

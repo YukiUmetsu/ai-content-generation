@@ -318,6 +318,7 @@ struct Prepared {
 /// not today's news.
 fn load_items(
     conn: &Connection,
+    show_id: &str,
     from: i64,
     to: i64,
 ) -> Result<HashMap<String, ClusterItem>, NewsError> {
@@ -341,14 +342,15 @@ fn load_items(
         }
     }
     let mut statement = conn.prepare(
-        "SELECT i.id, i.source_id, s.lens, i.canonical_url, i.title, i.first_seen_at, i.is_primary,
-                s.standalone, s.unconfirmed
-         FROM news_items i JOIN news_sources s ON s.id = i.source_id
+        "SELECT i.id, i.source_id, j.role, i.canonical_url, i.title, i.first_seen_at, i.is_primary,
+                j.standalone, j.unconfirmed, j.keywords_json
+         FROM news_items i
+         JOIN news_show_sources j ON j.source_id = i.source_id AND j.show_id = ?4
          WHERE i.first_seen_at >= ?1 AND i.first_seen_at < ?2
            AND (i.published_at IS NULL OR i.published_at >= i.first_seen_at - ?3)
          ORDER BY i.first_seen_at, i.id",
     )?;
-    let rows = statement.query_map(params![from, to, BACKLOG_SECONDS], |r| {
+    let rows = statement.query_map(params![from, to, BACKLOG_SECONDS, show_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -359,12 +361,33 @@ fn load_items(
             r.get::<_, bool>(6)?,
             r.get::<_, bool>(7)?,
             r.get::<_, bool>(8)?,
+            r.get::<_, String>(9)?,
         ))
     })?;
     let mut items = HashMap::new();
     for row in rows {
-        let (id, source_id, lens, url, title, first_seen_at, is_primary, standalone, unconfirmed) =
-            row?;
+        let (
+            id,
+            source_id,
+            lens,
+            url,
+            title,
+            first_seen_at,
+            is_primary,
+            standalone,
+            unconfirmed,
+            keywords,
+        ) = row?;
+        // A mixed source only counts for this show when a keyword names its topic.
+        let keywords: Vec<String> = serde_json::from_str(&keywords).unwrap_or_default();
+        let lowered = title.to_ascii_lowercase();
+        if !keywords.is_empty()
+            && !keywords
+                .iter()
+                .any(|word| lowered.contains(&word.to_ascii_lowercase()))
+        {
+            continue;
+        }
         // A stored URL that no longer parses cannot be clustered or shown.
         let Ok(canonical_url) = Url::parse(&url) else {
             continue;
@@ -427,7 +450,12 @@ fn window_start(conn: &Connection, cutoff: i64) -> Result<i64, NewsError> {
 
 fn prepare(conn: &Connection, cfg: &NewsConfig, cutoff: i64) -> Result<Prepared, NewsError> {
     let window_start = window_start(conn, cutoff)?;
-    let items = load_items(conn, cutoff.saturating_sub(LOOKBACK_SECONDS), cutoff)?;
+    let items = load_items(
+        conn,
+        &cfg.id,
+        cutoff.saturating_sub(LOOKBACK_SECONDS),
+        cutoff,
+    )?;
     let prev_shown = load_prev_shown(conn, cutoff, cfg.top_n)?;
     let stop: BTreeSet<String> = cfg.def.cluster.stop_terms.iter().cloned().collect();
     let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
@@ -439,7 +467,7 @@ fn prepare(conn: &Connection, cfg: &NewsConfig, cutoff: i64) -> Result<Prepared,
         .collect();
     order(&mut candidates);
     candidates.truncate(MAX_STORIES);
-    let problems = sources::failing(conn, FAILURES_BEFORE_PROBLEM)?
+    let problems = sources::failing(conn, &cfg.id, FAILURES_BEFORE_PROBLEM)?
         .into_iter()
         .map(|(name, since)| SourceProblem { name, since })
         .collect();
@@ -882,7 +910,7 @@ mod tests {
     fn setup() -> Connection {
         let mut conn = db::open_in_memory().unwrap();
         db::migrate(&mut conn).unwrap();
-        sources::seed(
+        sources::seed_ai(
             &mut conn,
             &[
                 spec("off", "official"),
@@ -1200,7 +1228,7 @@ mod tests {
             unconfirmed: true,
             ..spec("leaks", "other")
         };
-        sources::seed(
+        sources::seed_ai(
             &mut conn,
             &[
                 release,
@@ -1326,7 +1354,14 @@ mod tests {
             .collect();
         let primary = vec!["x.example".to_string()];
         store_entries(
-            &mut conn, "off", "en", false, &backlog, &primary, first_poll,
+            &mut conn,
+            "off",
+            "en",
+            false,
+            &backlog,
+            &primary,
+            BACKLOG_SECONDS,
+            first_poll,
         )
         .unwrap();
         let value = preview(&conn, &cfg(), CUTOFF).unwrap();
@@ -1334,11 +1369,92 @@ mod tests {
 
         // A fresh entry from the same feed still ranks.
         let fresh = vec![entry("today", first_poll - H)];
-        store_entries(&mut conn, "off", "en", false, &fresh, &primary, first_poll).unwrap();
+        store_entries(
+            &mut conn,
+            "off",
+            "en",
+            false,
+            &fresh,
+            &primary,
+            BACKLOG_SECONDS,
+            first_poll,
+        )
+        .unwrap();
         let value = preview(&conn, &cfg(), CUTOFF).unwrap();
         let stories = value["stories"].as_array().unwrap();
         assert_eq!(stories.len(), 1, "{value}");
         assert_eq!(stories[0]["headline"], "Announcement today");
+    }
+
+    fn headlines(conn: &Connection) -> Vec<String> {
+        let value = preview(conn, &cfg(), CUTOFF).unwrap();
+        value["stories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["headline"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn items_of_another_show_are_not_ranked() {
+        let conn = setup();
+        conn.execute_batch(
+            "INSERT INTO news_shows(id,name,cadence) VALUES('B','B','weekly');
+             INSERT INTO news_sources(id,name,url,language,capture_pages,poll_active_minutes,poll_idle_minutes)
+                VALUES('only-b','Only B','https://b.example/feed','en',0,10,60);
+             INSERT INTO news_show_sources(show_id,source_id,role,standalone,unconfirmed,enabled)
+                VALUES('B','only-b','official',1,0,1);",
+        )
+        .unwrap();
+        add(
+            &conn,
+            "mine",
+            "off",
+            "https://off.example/a",
+            "Mine launches",
+            CUTOFF - H,
+            true,
+        );
+        add(
+            &conn,
+            "theirs",
+            "only-b",
+            "https://b.example/a",
+            "Theirs launches",
+            CUTOFF - H,
+            true,
+        );
+        assert_eq!(headlines(&conn), ["Mine launches"]);
+    }
+
+    #[test]
+    fn keywords_filter_a_mixed_source() {
+        let conn = setup();
+        conn.execute(
+            "UPDATE news_show_sources SET keywords_json = '[\"GPT\"]' WHERE source_id = 'off'",
+            [],
+        )
+        .unwrap();
+        add(
+            &conn,
+            "on",
+            "off",
+            "https://off.example/a",
+            "New gpt model ships",
+            CUTOFF - H,
+            true,
+        );
+        add(
+            &conn,
+            "off-topic",
+            "off",
+            "https://off.example/b",
+            "Quarterly earnings",
+            CUTOFF - H,
+            true,
+        );
+        assert_eq!(headlines(&conn), ["New gpt model ships"]);
     }
 
     fn dead_hn() -> Url {
@@ -1860,7 +1976,7 @@ mod tests {
         let path = dir.path().join("test.db");
         let mut conn = db::open(&path).unwrap();
         db::migrate(&mut conn).unwrap();
-        sources::seed(
+        sources::seed_ai(
             &mut conn,
             &[
                 spec("off", "official"),

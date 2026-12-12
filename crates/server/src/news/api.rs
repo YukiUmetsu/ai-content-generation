@@ -187,7 +187,7 @@ fn read_status(conn: &Connection, now: i64) -> Result<Stored, NewsError> {
         [],
         |r| r.get(0),
     )?;
-    let sources_failing = sources::failing(conn, FAILURES_BEFORE_PROBLEM)?
+    let sources_failing = sources::failing(conn, AI_SHOW, FAILURES_BEFORE_PROBLEM)?
         .into_iter()
         .map(|(name, since)| FailingSource { name, since })
         .collect();

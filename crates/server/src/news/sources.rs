@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
-use chrono::{NaiveTime, Timelike};
+use chrono::{NaiveTime, Timelike, Weekday};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 
 use super::NewsError;
+use super::config::{Cadence, DeskConfig, NewsConfig};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,79 +76,199 @@ pub struct DueSource {
     pub id: String,
     pub name: String,
     pub url: String,
-    pub lens: String,
+    pub kind: SourceKind,
+    pub link_prefix: Option<String>,
     pub language: String,
     pub capture_pages: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// The shows that read this source and have it enabled.
+    pub show_ids: Vec<String>,
+    /// How old an entry may be at first sight and still count: the longest
+    /// wait of the shows in `show_ids`.
+    pub backlog_seconds: i64,
 }
 
-pub fn seed(
-    conn: &mut Connection,
-    defaults: &[SourceSpec],
-    overrides: &SourceOverrides,
-) -> Result<(), NewsError> {
+impl SourceKind {
+    fn sql(self) -> &'static str {
+        match self {
+            SourceKind::Feed => "feed",
+            SourceKind::PageWatch => "page_watch",
+        }
+    }
+
+    fn from_sql(text: &str) -> Self {
+        if text == "page_watch" {
+            SourceKind::PageWatch
+        } else {
+            SourceKind::Feed
+        }
+    }
+}
+
+/// One show's effective source: the show file's entry with `sources.add`
+/// merged in by id, and whether this show has it switched on.
+struct ShowSource<'a> {
+    spec: &'a SourceSpec,
+    enabled: bool,
+}
+
+fn effective_sources(show: &NewsConfig) -> Vec<ShowSource<'_>> {
     // Later entries win, so `sources.add` can replace a default by id.
     let mut merged: Vec<&SourceSpec> = Vec::new();
-    for spec in defaults.iter().chain(&overrides.add) {
+    for spec in show.def.sources.iter().chain(&show.sources.add) {
         match merged.iter().position(|existing| existing.id == spec.id) {
             Some(index) => merged[index] = spec,
             None => merged.push(spec),
         }
     }
-    let disabled: HashSet<&str> = overrides.disable.iter().map(String::as_str).collect();
-    let keep: HashSet<&str> = merged.iter().map(|spec| spec.id.as_str()).collect();
+    let disabled: HashSet<&str> = show.sources.disable.iter().map(String::as_str).collect();
+    merged
+        .into_iter()
+        .map(|spec| ShowSource {
+            spec,
+            enabled: show.enabled && spec.enabled && !disabled.contains(spec.id.as_str()),
+        })
+        .collect()
+}
+
+/// Stores every show, every source once, and each show's role for a source.
+/// A source several shows read is one row; it is polled at the shortest
+/// interval of the shows that have it enabled.
+pub fn seed(conn: &mut Connection, desk: &DeskConfig) -> Result<(), NewsError> {
+    let per_show: Vec<(&NewsConfig, Vec<ShowSource<'_>>)> = desk
+        .shows
+        .iter()
+        .map(|show| (show, effective_sources(show)))
+        .collect();
+
+    // One entry per source id: the first show's spec supplies the fetch
+    // fields (they agree across shows) and the polling is the shortest of
+    // the shows that read it.
+    struct Merged<'a> {
+        spec: &'a SourceSpec,
+        enabled: bool,
+        active: i64,
+        idle: i64,
+    }
+    let mut merged: Vec<Merged<'_>> = Vec::new();
+    for (_, sources) in &per_show {
+        for source in sources {
+            let spec = source.spec;
+            match merged.iter_mut().find(|m| m.spec.id == spec.id) {
+                Some(entry) => {
+                    if source.enabled {
+                        if entry.enabled {
+                            entry.active = entry.active.min(spec.poll_active_minutes);
+                            entry.idle = entry.idle.min(spec.poll_idle_minutes);
+                        } else {
+                            entry.active = spec.poll_active_minutes;
+                            entry.idle = spec.poll_idle_minutes;
+                            entry.enabled = true;
+                        }
+                    }
+                }
+                None => merged.push(Merged {
+                    spec,
+                    enabled: source.enabled,
+                    active: spec.poll_active_minutes,
+                    idle: spec.poll_idle_minutes,
+                }),
+            }
+        }
+    }
 
     let tx = conn.transaction()?;
     {
+        let mut show_upsert = tx.prepare(
+            "INSERT INTO news_shows(id, name, cadence) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, cadence = excluded.cadence",
+        )?;
+        for show in &desk.shows {
+            let cadence = match show.cadence {
+                Cadence::Daily => "daily",
+                Cadence::Weekly(_) => "weekly",
+            };
+            show_upsert.execute(params![show.id, show.def.name, cadence])?;
+        }
         let mut upsert = tx.prepare(
             "INSERT INTO news_sources
-                (id, name, url, lens, language, capture_pages, enabled,
-                 poll_active_minutes, poll_idle_minutes, standalone, unconfirmed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                (id, name, url, kind, link_prefix, language, capture_pages, enabled,
+                 poll_active_minutes, poll_idle_minutes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name, url = excluded.url, lens = excluded.lens,
-                language = excluded.language, capture_pages = excluded.capture_pages,
-                enabled = excluded.enabled,
+                name = excluded.name, url = excluded.url, kind = excluded.kind,
+                link_prefix = excluded.link_prefix, language = excluded.language,
+                capture_pages = excluded.capture_pages, enabled = excluded.enabled,
                 poll_active_minutes = excluded.poll_active_minutes,
-                poll_idle_minutes = excluded.poll_idle_minutes,
-                standalone = excluded.standalone,
-                unconfirmed = excluded.unconfirmed",
+                poll_idle_minutes = excluded.poll_idle_minutes",
         )?;
-        for spec in &merged {
+        for entry in &merged {
+            let spec = entry.spec;
             upsert.execute(params![
                 spec.id,
                 spec.name,
                 spec.url,
-                spec.role,
+                spec.kind.sql(),
+                spec.link_prefix,
                 spec.language,
                 spec.capture_pages,
-                spec.enabled && !disabled.contains(spec.id.as_str()),
-                spec.poll_active_minutes,
-                spec.poll_idle_minutes,
-                spec.standalone,
-                spec.unconfirmed,
+                entry.enabled,
+                entry.active,
+                entry.idle,
             ])?;
         }
-        let stored: Vec<String> = tx
-            .prepare("SELECT id FROM news_sources WHERE enabled = 1")?
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        for id in stored.iter().filter(|id| !keep.contains(id.as_str())) {
-            tx.execute("UPDATE news_sources SET enabled = 0 WHERE id = ?1", [id])?;
+        // Every join row not rewritten below is off: a source a show no
+        // longer lists keeps its history but is not read for it.
+        tx.execute("UPDATE news_show_sources SET enabled = 0", [])?;
+        let mut join = tx.prepare(
+            "INSERT INTO news_show_sources
+                (show_id, source_id, role, standalone, unconfirmed, enabled, keywords_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(show_id, source_id) DO UPDATE SET
+                role = excluded.role, standalone = excluded.standalone,
+                unconfirmed = excluded.unconfirmed, enabled = excluded.enabled,
+                keywords_json = excluded.keywords_json",
+        )?;
+        for (show, sources) in &per_show {
+            for source in sources {
+                let spec = source.spec;
+                join.execute(params![
+                    show.id,
+                    spec.id,
+                    spec.role,
+                    spec.standalone,
+                    spec.unconfirmed,
+                    source.enabled,
+                    serde_json::to_string(&spec.keywords).unwrap_or_else(|_| "[]".to_string()),
+                ])?;
+            }
         }
+        // A source in no show's list is off, as are rows that predate a
+        // show dropping it.
+        tx.execute(
+            "UPDATE news_sources SET enabled = 0
+             WHERE enabled = 1
+               AND NOT EXISTS (SELECT 1 FROM news_show_sources j
+                               WHERE j.source_id = news_sources.id AND j.enabled = 1)",
+            [],
+        )?;
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Sources due at `now`: official ones first, then the longest waiting.
+/// Sources due at `now`: those with an official role in any show first, then
+/// the longest waiting.
 pub fn due(conn: &Connection, now: i64, limit: usize) -> Result<Vec<DueSource>, NewsError> {
     let mut statement = conn.prepare(
-        "SELECT id, name, url, lens, language, capture_pages, etag, last_modified
-         FROM news_sources
-         WHERE enabled = 1 AND next_poll_at <= ?1
-         ORDER BY lens = 'official' DESC, next_poll_at, id
+        "SELECT s.id, s.name, s.url, s.kind, s.link_prefix, s.language, s.capture_pages,
+                s.etag, s.last_modified
+         FROM news_sources s
+         WHERE s.enabled = 1 AND s.next_poll_at <= ?1
+         ORDER BY EXISTS (SELECT 1 FROM news_show_sources j
+                          WHERE j.source_id = s.id AND j.enabled = 1 AND j.role = 'official') DESC,
+                  s.next_poll_at, s.id
          LIMIT ?2",
     )?;
     let rows = statement.query_map(
@@ -157,15 +278,81 @@ pub fn due(conn: &Connection, now: i64, limit: usize) -> Result<Vec<DueSource>, 
                 id: row.get(0)?,
                 name: row.get(1)?,
                 url: row.get(2)?,
-                lens: row.get(3)?,
-                language: row.get(4)?,
-                capture_pages: row.get(5)?,
-                etag: row.get(6)?,
-                last_modified: row.get(7)?,
+                kind: SourceKind::from_sql(&row.get::<_, String>(3)?),
+                link_prefix: row.get(4)?,
+                language: row.get(5)?,
+                capture_pages: row.get(6)?,
+                etag: row.get(7)?,
+                last_modified: row.get(8)?,
+                show_ids: Vec::new(),
+                backlog_seconds: 0,
             })
         },
     )?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut due: Vec<DueSource> = rows.collect::<Result<_, _>>()?;
+    let mut shows = conn.prepare(
+        "SELECT j.show_id, sh.cadence FROM news_show_sources j
+         JOIN news_shows sh ON sh.id = j.show_id
+         WHERE j.source_id = ?1 AND j.enabled = 1
+         ORDER BY j.show_id",
+    )?;
+    for source in &mut due {
+        let joined = shows
+            .query_map([&source.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        source.backlog_seconds = joined
+            .iter()
+            .map(|(_, cadence)| {
+                if cadence == "weekly" {
+                    Cadence::Weekly(Weekday::Fri)
+                } else {
+                    Cadence::Daily
+                }
+                .backlog_seconds()
+            })
+            .max()
+            .unwrap_or_else(|| Cadence::Daily.backlog_seconds());
+        source.show_ids = joined.into_iter().map(|(id, _)| id).collect();
+    }
+    Ok(due)
+}
+
+/// Whether the source is inside the active polling window of any show that
+/// reads it.
+pub fn is_active(src: &DueSource, desk: &DeskConfig, now: i64) -> bool {
+    src.show_ids.iter().any(|id| {
+        desk.show(id)
+            .and_then(|show| show.active_window_jst)
+            .is_some_and(|window| in_active_window(now, window))
+    })
+}
+
+/// A test seed for the AI show alone with `specs` as its sources.
+#[cfg(test)]
+pub(crate) fn seed_ai(
+    conn: &mut Connection,
+    specs: &[SourceSpec],
+    overrides: &SourceOverrides,
+) -> Result<(), NewsError> {
+    seed(conn, &ai_desk(specs, overrides))
+}
+
+#[cfg(test)]
+pub(crate) fn ai_desk(specs: &[SourceSpec], overrides: &SourceOverrides) -> DeskConfig {
+    let mut def = (*super::shows::builtin_show(super::shows::AI_SHOW)
+        .unwrap()
+        .clone())
+    .clone();
+    def.sources = specs.to_vec();
+    let mut ai = NewsConfig::from_def(&std::sync::Arc::new(def), chrono_tz::America::Chicago);
+    ai.enabled = true;
+    ai.sources = overrides.clone();
+    DeskConfig {
+        creator_time_zone: ai.creator_time_zone,
+        shows: vec![ai],
+    }
 }
 
 pub fn record_ok(
@@ -217,14 +404,22 @@ pub fn record_failure(
     unknown_source(changed, id)
 }
 
-pub fn failing(conn: &Connection, min_failures: i64) -> Result<Vec<(String, i64)>, NewsError> {
+/// Sources the show reads that failed `min_failures` times in a row.
+pub fn failing(
+    conn: &Connection,
+    show_id: &str,
+    min_failures: i64,
+) -> Result<Vec<(String, i64)>, NewsError> {
     let mut statement = conn.prepare(
-        "SELECT name, COALESCE(last_ok_at, last_checked_at, 0)
-         FROM news_sources
-         WHERE enabled = 1 AND consecutive_failures >= ?1
-         ORDER BY name, id",
+        "SELECT s.name, COALESCE(s.last_ok_at, s.last_checked_at, 0)
+         FROM news_sources s
+         JOIN news_show_sources j ON j.source_id = s.id AND j.show_id = ?1
+         WHERE s.enabled = 1 AND j.enabled = 1 AND s.consecutive_failures >= ?2
+         ORDER BY s.name, s.id",
     )?;
-    let rows = statement.query_map([min_failures], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = statement.query_map(params![show_id, min_failures], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -316,7 +511,7 @@ mod tests {
         assert!(d.cluster.stop_terms.contains(&"ceo".to_string()));
         // Every default row satisfies the table CHECKs.
         let mut c = conn();
-        seed(&mut c, &d.sources, &SourceOverrides::default()).unwrap();
+        seed_ai(&mut c, &d.sources, &SourceOverrides::default()).unwrap();
         let n: i64 = c
             .query_row("SELECT count(*) FROM news_sources", [], |r| r.get(0))
             .unwrap();
@@ -346,7 +541,7 @@ mod tests {
         assert!(!roles.standalone && roles.unconfirmed);
 
         let mut c = conn();
-        seed(
+        seed_ai(
             &mut c,
             std::slice::from_ref(&plain),
             &SourceOverrides::default(),
@@ -354,14 +549,14 @@ mod tests {
         .unwrap();
         let read = |c: &Connection| -> (i64, i64) {
             c.query_row(
-                "SELECT standalone, unconfirmed FROM news_sources WHERE id='a'",
+                "SELECT standalone, unconfirmed FROM news_show_sources WHERE source_id='a'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap()
         };
         assert_eq!(read(&c), (1, 0));
-        seed(&mut c, &[roles], &SourceOverrides::default()).unwrap();
+        seed_ai(&mut c, &[roles], &SourceOverrides::default()).unwrap();
         assert_eq!(read(&c), (0, 1), "a changed feed entry updates the roles");
     }
 
@@ -379,11 +574,11 @@ mod tests {
     fn seed_keeps_runtime_state() {
         let mut c = conn();
         let mut s = spec("a");
-        seed(&mut c, &[s.clone(), spec("b")], &SourceOverrides::default()).unwrap();
+        seed_ai(&mut c, &[s.clone(), spec("b")], &SourceOverrides::default()).unwrap();
         record_ok(&c, "a", 1_000, Some("\"e1\""), Some("Mon"), true).unwrap();
         s.name = "Renamed".into();
         s.poll_idle_minutes = 90;
-        seed(&mut c, &[s], &SourceOverrides::default()).unwrap();
+        seed_ai(&mut c, &[s], &SourceOverrides::default()).unwrap();
         let (etag, name, idle, next, b_enabled): (String, String, i64, i64, i64) = c
             .query_row(
                 "SELECT a.etag, a.name, a.poll_idle_minutes, a.next_poll_at, \
@@ -410,7 +605,7 @@ mod tests {
             disable: vec!["a".into()],
             add: vec![spec("c")],
         };
-        seed(&mut c, &[spec("a"), spec("b")], &overrides).unwrap();
+        seed_ai(&mut c, &[spec("a"), spec("b")], &overrides).unwrap();
         let ids: Vec<String> = due(&c, 0, 10).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(ids, vec!["b", "c"]);
     }
@@ -418,7 +613,7 @@ mod tests {
     #[test]
     fn due_orders_by_next_poll_and_limits() {
         let mut c = conn();
-        seed(
+        seed_ai(
             &mut c,
             &[spec("a"), spec("b"), spec("c")],
             &SourceOverrides::default(),
@@ -445,7 +640,7 @@ mod tests {
             role: "us_press".into(),
             ..spec(id)
         };
-        seed(
+        seed_ai(
             &mut c,
             &[press("a"), spec("b"), press("c"), spec("d")],
             &SourceOverrides::default(),
@@ -465,7 +660,7 @@ mod tests {
     #[test]
     fn failure_backoff_caps_at_12h() {
         let mut c = conn();
-        seed(&mut c, &[spec("a")], &SourceOverrides::default()).unwrap();
+        seed_ai(&mut c, &[spec("a")], &SourceOverrides::default()).unwrap();
         let next = |c: &Connection| -> i64 {
             c.query_row(
                 "SELECT next_poll_at FROM news_sources WHERE id='a'",
@@ -484,17 +679,28 @@ mod tests {
             record_failure(&c, "a", 0, "timeout", false).unwrap();
         }
         assert_eq!(next(&c), 12 * 3600);
-        assert_eq!(failing(&c, 3).unwrap(), vec![("Source a".to_string(), 0)]);
-        assert!(failing(&c, 99).unwrap().is_empty());
+        assert_eq!(
+            failing(&c, crate::news::shows::AI_SHOW, 3).unwrap(),
+            vec![("Source a".to_string(), 0)]
+        );
+        assert!(
+            failing(&c, crate::news::shows::AI_SHOW, 99)
+                .unwrap()
+                .is_empty()
+        );
         record_ok(&c, "a", 100, None, None, false).unwrap();
-        assert!(failing(&c, 1).unwrap().is_empty());
+        assert!(
+            failing(&c, crate::news::shows::AI_SHOW, 1)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(next(&c), 100 + 3600);
     }
 
     #[test]
     fn first_failure_retries_at_the_window_interval_then_doubles() {
         let mut c = conn();
-        seed(&mut c, &[spec("a")], &SourceOverrides::default()).unwrap();
+        seed_ai(&mut c, &[spec("a")], &SourceOverrides::default()).unwrap();
         let next = |c: &Connection| -> i64 {
             c.query_row(
                 "SELECT next_poll_at FROM news_sources WHERE id='a'",
@@ -517,6 +723,179 @@ mod tests {
         assert_eq!(next(&c) - 3_000, 3_600);
         record_failure(&c, "a", 3_000, "network", false).unwrap();
         assert_eq!(next(&c) - 3_000, 7_200);
+    }
+
+    /// A desk of enabled shows, each a copy of the AI show with its own id,
+    /// cadence and sources.
+    fn desk_of(shows: &[(&str, crate::news::shows::CadenceSpec, Vec<SourceSpec>)]) -> DeskConfig {
+        let creator_time_zone = chrono_tz::America::Chicago;
+        DeskConfig {
+            creator_time_zone,
+            shows: shows
+                .iter()
+                .map(|(id, cadence, specs)| {
+                    let mut def = ai().clone();
+                    def.id = (*id).into();
+                    def.name = format!("Show {id}");
+                    def.cadence = *cadence;
+                    def.sources = specs.clone();
+                    let mut show =
+                        NewsConfig::from_def(&std::sync::Arc::new(def), creator_time_zone);
+                    show.enabled = true;
+                    show
+                })
+                .collect(),
+        }
+    }
+
+    fn at(minutes: (i64, i64), spec: SourceSpec, role: &str) -> SourceSpec {
+        SourceSpec {
+            role: role.into(),
+            poll_active_minutes: minutes.0,
+            poll_idle_minutes: minutes.1,
+            ..spec
+        }
+    }
+
+    fn count(c: &Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn shared_source_is_one_row_with_two_roles() {
+        use crate::news::shows::CadenceSpec::{Daily, Weekly};
+        let mut c = conn();
+        let desk = desk_of(&[
+            ("A", Daily, vec![at((60, 120), spec("shared"), "official")]),
+            (
+                "B",
+                Weekly,
+                vec![at((180, 360), spec("shared"), "trade_press")],
+            ),
+        ]);
+        seed(&mut c, &desk).unwrap();
+        assert_eq!(count(&c, "SELECT count(*) FROM news_sources"), 1);
+        assert_eq!(
+            count(&c, "SELECT poll_idle_minutes FROM news_sources"),
+            120,
+            "the shortest idle interval of the shows"
+        );
+        assert_eq!(
+            count(&c, "SELECT poll_active_minutes FROM news_sources"),
+            60
+        );
+        let roles: Vec<(String, String)> = c
+            .prepare("SELECT show_id, role FROM news_show_sources ORDER BY show_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            roles,
+            [
+                ("A".into(), "official".into()),
+                ("B".into(), "trade_press".into())
+            ]
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM news_shows"),
+            3,
+            "AI row from 0027 plus A and B"
+        );
+    }
+
+    #[test]
+    fn source_of_a_disabled_show_is_not_polled() {
+        use crate::news::shows::CadenceSpec::Daily;
+        let mut c = conn();
+        let mut desk = desk_of(&[("A", Daily, vec![spec("s")])]);
+        desk.shows[0].enabled = false;
+        seed(&mut c, &desk).unwrap();
+        assert!(due(&c, i64::MAX, 10).unwrap().is_empty());
+        assert_eq!(count(&c, "SELECT enabled FROM news_sources"), 0);
+        assert_eq!(count(&c, "SELECT enabled FROM news_show_sources"), 0);
+    }
+
+    #[test]
+    fn disabled_for_one_show_still_polled_for_the_other() {
+        use crate::news::shows::CadenceSpec::Daily;
+        let mut c = conn();
+        let mut desk = desk_of(&[("A", Daily, vec![spec("s")]), ("B", Daily, vec![spec("s")])]);
+        desk.shows[0].sources.disable = vec!["s".into()];
+        seed(&mut c, &desk).unwrap();
+        assert_eq!(
+            count(&c, "SELECT enabled FROM news_sources WHERE id='s'"),
+            1
+        );
+        assert_eq!(
+            count(
+                &c,
+                "SELECT enabled FROM news_show_sources WHERE show_id='A'"
+            ),
+            0
+        );
+        let due = due(&c, 0, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].show_ids, ["B"]);
+    }
+
+    #[test]
+    fn official_role_in_any_show_polls_first() {
+        use crate::news::shows::CadenceSpec::Daily;
+        let mut c = conn();
+        let desk = desk_of(&[
+            (
+                "A",
+                Daily,
+                vec![
+                    at((10, 60), spec("a"), "us_press"),
+                    at((10, 60), spec("z"), "us_press"),
+                ],
+            ),
+            ("B", Daily, vec![at((10, 60), spec("z"), "official")]),
+        ]);
+        seed(&mut c, &desk).unwrap();
+        let ids: Vec<String> = due(&c, 0, 10).unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(ids, ["z", "a"], "z is official for show B");
+    }
+
+    #[test]
+    fn backlog_is_the_longest_cadence_of_its_shows() {
+        use crate::news::shows::CadenceSpec::{Daily, Weekly};
+        let mut c = conn();
+        seed(&mut c, &desk_of(&[("A", Daily, vec![spec("s")])])).unwrap();
+        assert_eq!(due(&c, 0, 1).unwrap()[0].backlog_seconds, 172_800);
+        let both = desk_of(&[
+            ("A", Daily, vec![spec("s")]),
+            ("B", Weekly, vec![spec("s")]),
+        ]);
+        seed(&mut c, &both).unwrap();
+        assert_eq!(due(&c, 0, 1).unwrap()[0].backlog_seconds, 604_800);
+    }
+
+    #[test]
+    fn active_window_is_any_reading_shows_window() {
+        use crate::news::shows::CadenceSpec::Daily;
+        let mut c = conn();
+        let mut desk = desk_of(&[("A", Daily, vec![spec("s")])]);
+        desk.shows[0].active_window_jst = Some((
+            NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            NaiveTime::from_hms_opt(4, 0, 0).unwrap(),
+        ));
+        seed(&mut c, &desk).unwrap();
+        let src = due(&c, 0, 1).unwrap().remove(0);
+        let jst = |h| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 9)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - 9 * 3600
+        };
+        assert!(is_active(&src, &desk, jst(1)));
+        assert!(!is_active(&src, &desk, jst(5)));
     }
 
     #[test]

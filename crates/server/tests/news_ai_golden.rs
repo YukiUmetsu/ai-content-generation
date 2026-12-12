@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use chrono::{NaiveDate, NaiveTime};
 use contentgen_server::db;
-use contentgen_server::news::config::NewsConfig;
+use contentgen_server::news::config::{DeskConfig, NewsConfig};
 use contentgen_server::news::feeds::{self, ParsedEntry};
 use contentgen_server::news::rank::{self, RankedDoc, RunId};
 use contentgen_server::news::schedule::{cutoff_at, pick_deadline};
@@ -73,6 +73,7 @@ fn store_day(conn: &mut Connection, items: &[Item], day: u32) {
             false,
             &[entry],
             &defaults.primary_domains,
+            48 * 3600,
             now,
         )
         .unwrap();
@@ -150,12 +151,10 @@ async fn ai_show_output_is_frozen() {
     let path = tmp.path().join("golden.sqlite3");
     let mut conn = db::open(&path).unwrap();
     db::migrate(&mut conn).unwrap();
-    sources::seed(
-        &mut conn,
-        &shows::builtin_show(AI_SHOW).unwrap().sources,
-        &sources::SourceOverrides::default(),
-    )
-    .unwrap();
+    let mut desk = DeskConfig::disabled_default();
+    desk.shows.retain(|show| show.id == AI_SHOW);
+    desk.shows[0].enabled = true;
+    sources::seed(&mut conn, &desk).unwrap();
     let factory = || -> Result<Connection, NewsError> { Ok(db::open(&path).unwrap()) };
 
     // Hacker News is a closed loopback port: no signal, nothing leaves.

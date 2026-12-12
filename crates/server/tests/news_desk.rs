@@ -449,7 +449,7 @@ async fn feed_down_appears_in_problems_after_three_failures() {
     desk.write_config(true, &sources);
     desk.pair();
 
-    let failing = |desk: &Desk| sources::failing(&desk.conn(), 3).unwrap();
+    let failing = |desk: &Desk| sources::failing(&desk.conn(), "jp-ai-news", 3).unwrap();
     assert_eq!(desk.tick(jst(3, 40)).await.poll_failures, 1);
     assert_eq!(
         desk.tick(jst(3, 41)).await.poll_failures,
