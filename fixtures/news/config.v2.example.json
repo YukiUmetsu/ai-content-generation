@@ -1,0 +1,22 @@
+{
+  "schema": "news-desk-config/v2",
+  "creatorTimeZone": "America/Chicago",
+  "shows": {
+    "jp-ai-news": {
+      "enabled": false,
+      "showName": "Example AI news",
+      "cutoffJst": "04:00",
+      "pickDeadlineJst": "06:00",
+      "topN": 3,
+      "activeWindowJst": { "start": "00:00", "end": "04:00" },
+      "sources": { "disable": [], "add": [] }
+    },
+    "jplaunch-news": {
+      "enabled": false,
+      "cutoffWeekday": "fri",
+      "cutoffJst": "21:00",
+      "pickDeadlineJst": "09:00",
+      "topN": 7
+    }
+  }
+}

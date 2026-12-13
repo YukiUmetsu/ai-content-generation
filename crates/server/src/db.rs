@@ -152,6 +152,36 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0026_news_run_pick_deadline",
         sql: include_str!("../../../migrations/0026_news_run_pick_deadline.sql"),
     },
+    Migration {
+        version: 27,
+        name: "0027_news_show_sources",
+        sql: include_str!("../../../migrations/0027_news_show_sources.sql"),
+    },
+    Migration {
+        version: 28,
+        name: "0028_news_runs_by_show",
+        sql: include_str!("../../../migrations/0028_news_runs_by_show.sql"),
+    },
+    Migration {
+        version: 29,
+        name: "0029_news_run_selections",
+        sql: include_str!("../../../migrations/0029_news_run_selections.sql"),
+    },
+    Migration {
+        version: 30,
+        name: "0030_news_page_links",
+        sql: include_str!("../../../migrations/0030_news_page_links.sql"),
+    },
+    Migration {
+        version: 31,
+        name: "0031_news_page_link_prefix",
+        sql: include_str!("../../../migrations/0031_news_page_link_prefix.sql"),
+    },
+    Migration {
+        version: 32,
+        name: "0032_news_page_relisted",
+        sql: include_str!("../../../migrations/0032_news_page_relisted.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

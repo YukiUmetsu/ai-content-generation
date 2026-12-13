@@ -93,6 +93,7 @@ test("pair explains an existing pairing", async () => {
 test("status prints Japanese and English lines", () => {
   const text = formatStatus({
     enabled: true,
+    deskEnabled: true,
     paired: true,
     sourcesTotal: 12,
     sourcesFailing: [{ name: "Down\u001b Feed", since: 0 }],
@@ -103,6 +104,8 @@ test("status prints Japanese and English lines", () => {
     lastTick: null,
     configError: null,
   }).join("\n");
+  assert.match(text, /この番組: オン/);
+  assert.match(text, /This show: on/);
   assert.match(text, /ニュースデスク: オン/);
   assert.match(text, /News desk: on/);
   assert.match(text, /Down Feed/);
@@ -110,10 +113,28 @@ test("status prints Japanese and English lines", () => {
   assert.match(text, /12\/12 04:00 JST/);
   assert.match(text, /12\/11 13:00 CST/);
   assert.match(text, /network error/);
-  const off = formatStatus({ enabled: false, paired: false, sourcesTotal: 0, sourcesFailing: [],
+  const off = formatStatus({ enabled: false, deskEnabled: false, paired: false, sourcesTotal: 0, sourcesFailing: [],
     itemsToday: 0, lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [] }).join("\n");
-  assert.match(off, /オフ/);
-  assert.match(off, /enabled: true/);
+  assert.match(off, /この番組: オフ/);
+  assert.match(off, /no external calls/);
+  assert.match(off, /shows\.jp-ai-news\.enabled: true/);
+});
+
+test("a show that is off while another polls does not claim no external calls", () => {
+  const status = { enabled: false, deskEnabled: true, paired: true, sourcesTotal: 0, sourcesFailing: [],
+    itemsToday: 0, lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [],
+    telegramPoll: { at: 1_796_929_500, outcome: "ok" } };
+  for (const show of ["jp-ai-news", "jplaunch-news"]) {
+    const text = formatStatus(status, show).join("\n");
+    assert.match(text, /この番組: オフ \/ This show: off/);
+    assert.doesNotMatch(text, /no external calls/);
+    assert.doesNotMatch(text, /外部への通信はしません/);
+    assert.match(text, /ニュースデスク: オン/);
+    assert.match(text, new RegExp(`shows\\.${show}\\.enabled: true`));
+  }
+  // An older server without the desk-wide flag: no claim either way.
+  const old = formatStatus({ ...status, deskEnabled: undefined }).join("\n");
+  assert.doesNotMatch(old, /no external calls/);
 });
 
 test("status prints the last tick and why Telegram cannot be read", () => {
@@ -170,6 +191,25 @@ test("preview lists the stories that would be sent", () => {
   assert.match(formatPreview({ topN: 3, stories: [], problems: [] }).join("\n"), /No stories/);
 });
 
+test("status and the weekly preview name relisted pages apart from failing ones", () => {
+  const base = { enabled: true, paired: true, sourcesTotal: 3, sourcesFailing: [], itemsToday: 0,
+    lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [] };
+  const status = formatStatus({
+    ...base,
+    relistedPages: [{ name: "観光庁 新着\u001b", at: 1_796_929_500 }],
+  }).join("\n");
+  assert.match(status, /再取得したページ \/ Relisted pages: 観光庁 新着（12\/11 04:05 JST）/);
+  assert.match(status, /取得できない: 0件/);
+  assert.doesNotMatch(status, /\u001b/);
+  assert.doesNotMatch(formatStatus(base).join("\n"), /再取得/);
+  const preview = formatPreview({
+    schema: "news-week/v1", topN: 7, stories: [], watch: [], problems: [],
+    relisted: [{ name: "観光庁 新着", at: 1_796_929_500 }],
+  }).join("\n");
+  assert.match(preview, /再取得したページ \/ Relisted pages: 観光庁 新着/);
+  assert.doesNotMatch(preview, /Failing sources/);
+});
+
 test("an unknown command prints usage", async () => {
   const { calls, fetch } = recorder([]);
   const err = capture();
@@ -186,4 +226,62 @@ test("an unreachable server is a clear failure", async () => {
   assert.equal(await run(["status"], { env: {}, fetch, out: () => {}, err: err.out }), 1);
   assert.match(err.text(), /サーバー/);
   assert.match(err.text(), /server/);
+});
+
+test("status --show asks for that show", async () => {
+  const { calls, fetch } = recorder([
+    { status: 200, body: { enabled: true, paired: true, sourcesTotal: 4, sourcesFailing: [], itemsToday: 2,
+      lastRun: { jstDate: "2026-12-11", state: "ranked" }, nextCutoff: { jst: "12/18 21:00 JST", creatorLocal: "12/18 06:00 CST" },
+      telegramFailing: [], lastTick: null, weekRun: { runDate: "2026-12-11", outcome: "ranked" } } },
+  ]);
+  const out = capture();
+  assert.equal(await run(["status", "--show", "jplaunch-news"], { env: {}, fetch, out: out.out, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/status?show=jplaunch-news");
+  assert.match(out.text(), /jplaunch-news/);
+  assert.match(out.text(), /今週の締め.*2026-12-11.*ranked/);
+  assert.match(out.text(), /This week's cutoff.*ranked/);
+});
+
+test("preview --show asks for that show and lists the week", async () => {
+  const { calls, fetch } = recorder([
+    { status: 200, body: { schema: "news-week/v1", showId: "jplaunch-news", topN: 7,
+      stories: [{ position: 1, tier: "B", categoryLabel: "ルール", headline: "免税制度の見直し\u001b", primary: { publisher: "mlit.go.jp" }, publishers: 0 }],
+      watch: [{ headline: "JESTA導入へ", categoryLabel: "ルール" }], problems: [] } },
+  ]);
+  const out = capture();
+  assert.equal(await run(["preview", "--show", "jplaunch-news"], { env: {}, fetch, out: out.out, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/preview?show=jplaunch-news");
+  assert.match(out.text(), /1\. \[B\] 【ルール】免税制度の見直し/);
+  assert.match(out.text(), /報道 \/ Outlets: 0/);
+  assert.match(out.text(), /【未確認】JESTA導入へ/);
+  assert.doesNotMatch(out.text(), /\u001b/);
+});
+
+test("a bad show id prints usage and asks nothing", async () => {
+  for (const argv of [
+    ["status", "--show", "../x"],
+    ["status", "--show"],
+    ["preview", "--show", "Jplaunch"],
+    ["status", "--show", "a".repeat(41)],
+    ["pair", "--show", "jplaunch-news"],
+  ]) {
+    const { calls, fetch } = recorder([]);
+    const err = capture();
+    assert.equal(await run(argv, { env: {}, fetch, out: () => {}, err: err.out }), 2, argv.join(" "));
+    assert.equal(calls.length, 0, argv.join(" "));
+    assert.match(err.text(), /--show/, argv.join(" "));
+  }
+});
+
+test("without --show the default show is asked as before", async () => {
+  const { calls, fetch } = recorder([{ status: 200, body: { topN: 3, stories: [], problems: [] } }]);
+  assert.equal(await run(["preview"], { env: {}, fetch, out: () => {}, err: () => {} }), 0);
+  assert.equal(calls[0].url, "http://127.0.0.1:8787/api/news/preview");
+});
+
+test("a show the server does not know is named", async () => {
+  const { fetch } = recorder([{ status: 404, body: { error: "unknown-show" } }]);
+  const err = capture();
+  assert.equal(await run(["status", "--show", "nope"], { env: {}, fetch, out: () => {}, err: err.out }), 1);
+  assert.match(err.text(), /No such show: nope/);
 });

@@ -1,0 +1,167 @@
+[
+  {
+    "day": 1,
+    "minute": 0,
+    "sourceId": "openai-news",
+    "link": "https://openai.com/index/gpt-6-launch",
+    "title": "OpenAI launches its next flagship system for developers",
+    "publishedHoursBefore": 1,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 10,
+    "sourceId": "verge-ai",
+    "link": "https://www.theverge.com/ai/gpt-6-hands-on",
+    "title": "Hands on with the flagship system",
+    "publishedHoursBefore": 2,
+    "links": [
+      "https://openai.com/index/gpt-6-launch"
+    ]
+  },
+  {
+    "day": 1,
+    "minute": 20,
+    "sourceId": "techcrunch-ai",
+    "link": "https://techcrunch.com/2026/12/09/flagship-system-pricing",
+    "title": "What the flagship system costs",
+    "publishedHoursBefore": 2,
+    "links": [
+      "https://openai.com/index/gpt-6-launch"
+    ]
+  },
+  {
+    "day": 1,
+    "minute": 30,
+    "sourceId": "gigazine",
+    "link": "https://gigazine.net/news/20261209-flagship-system/",
+    "title": "OpenAIの新しい主力システムが公開",
+    "publishedHoursBefore": 3,
+    "links": [
+      "https://openai.com/index/gpt-6-launch"
+    ]
+  },
+  {
+    "day": 1,
+    "minute": 40,
+    "sourceId": "google-ai-blog",
+    "link": "https://blog.google/products/search/agent-mode",
+    "title": "Search gets an agent that books and plans",
+    "publishedHoursBefore": 1,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 50,
+    "sourceId": "ars-technica-ai",
+    "link": "https://arstechnica.com/ai/2026/12/chip-export-rules",
+    "title": "Chip export rules tighten again",
+    "publishedHoursBefore": 2,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 60,
+    "sourceId": "techcrunch-ai",
+    "link": "https://techcrunch.com/2026/12/09/chip-rules-explained",
+    "title": "Export rules explained for chip buyers",
+    "publishedHoursBefore": 2,
+    "links": [
+      "https://arstechnica.com/ai/2026/12/chip-export-rules"
+    ]
+  },
+  {
+    "day": 1,
+    "minute": 70,
+    "sourceId": "testingcatalog",
+    "link": "https://www.testingcatalog.com/reasoning-leak",
+    "title": "Leak shows a reasoning feature in beta code",
+    "publishedHoursBefore": 1,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 80,
+    "sourceId": "claude-code-releases",
+    "link": "https://github.com/anthropics/claude-code/releases/tag/v9.9.9",
+    "title": "Release v9.9.9",
+    "publishedHoursBefore": 1,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 90,
+    "sourceId": "openai-news",
+    "link": "https://openai.com/index/old-research-note",
+    "title": "An older research note",
+    "publishedHoursBefore": 72,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 100,
+    "sourceId": "google-ai-blog",
+    "link": "https://blog.google/products/gemini/gemini-3-launch",
+    "title": "Gemini 3 arrives with deeper reasoning",
+    "publishedHoursBefore": 1,
+    "links": []
+  },
+  {
+    "day": 1,
+    "minute": 110,
+    "sourceId": "verge-ai",
+    "link": "https://www.theverge.com/google/gemini-3-hands-on",
+    "title": "Trying Gemini 3 in daily tasks",
+    "publishedHoursBefore": 2,
+    "links": []
+  },
+  {
+    "day": 2,
+    "minute": 0,
+    "sourceId": "verge-ai",
+    "link": "https://www.theverge.com/ai/flagship-reactions",
+    "title": "Developers react to the flagship launch",
+    "publishedHoursBefore": 2,
+    "links": [
+      "https://openai.com/index/gpt-6-launch"
+    ]
+  },
+  {
+    "day": 2,
+    "minute": 10,
+    "sourceId": "deepmind-blog",
+    "link": "https://deepmind.google/research/agent-mode-report",
+    "title": "Technical report on the search agent",
+    "publishedHoursBefore": 1,
+    "links": [
+      "https://blog.google/products/search/agent-mode"
+    ]
+  },
+  {
+    "day": 2,
+    "minute": 20,
+    "sourceId": "nvidia-blog",
+    "link": "https://blogs.nvidia.com/blog/inference-cluster",
+    "title": "A new inference cluster goes live",
+    "publishedHoursBefore": 1,
+    "links": []
+  },
+  {
+    "day": 2,
+    "minute": 30,
+    "sourceId": "techcrunch-ai",
+    "link": "https://techcrunch.com/2026/12/10/robot-arm-funding",
+    "title": "Startup raises funding for robot arms",
+    "publishedHoursBefore": 2,
+    "links": []
+  },
+  {
+    "day": 3,
+    "minute": 0,
+    "sourceId": "apple-newsroom",
+    "link": "https://www.apple.com/newsroom/2026/12/on-device-update",
+    "title": "On-device features expand",
+    "publishedHoursBefore": 1,
+    "links": []
+  }
+]

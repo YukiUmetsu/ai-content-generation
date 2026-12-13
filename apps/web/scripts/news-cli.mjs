@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pnpm news pair|status|preview
+// pnpm news pair|status|preview [--show <id>]
 //
 // Talks to the local ContentGen server only: http://127.0.0.1:8787, or
 // CONTENTGEN_API when it names a loopback http address. Every line is
@@ -12,7 +12,11 @@ export const DEFAULT_API = "http://127.0.0.1:8787";
 // The hosts the server accepts as Host; it refuses [::1].
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const TEXT_CAP = 200;
-const USAGE = "使い方 / Usage: pnpm news pair|status|preview  (pair --replace で別のチャットに変更 / to pair another chat)";
+export const DEFAULT_SHOW = "jp-ai-news";
+const SHOW_ID = /^[a-z0-9-]{1,40}$/;
+const USAGE = "使い方 / Usage: pnpm news pair|status|preview [--show <id>]"
+  + "  (pair --replace で別のチャットに変更 / to pair another chat;"
+  + " --show は status と preview だけ、既定は jp-ai-news / --show is for status and preview, default jp-ai-news)";
 
 /** The server base URL. Throws unless it is plain http on a loopback host. */
 export function apiBase(env = process.env) {
@@ -62,7 +66,7 @@ function pollLine(poll) {
   return `Telegram 受信 / Telegram polling: ${at} ${ja} / ${en}`;
 }
 
-function tickLines(tick) {
+function tickLines(tick, weekly) {
   if (!tick) return ["前回の処理: まだなし / Last tick: none yet"];
   const at = jstTime(tick.at);
   const n = (value) => (Number.isFinite(value) ? value : 0);
@@ -71,21 +75,44 @@ function tickLines(tick) {
       + ` / polled ${n(tick.polled)} (${n(tick.pollFailures)} failed), new ${n(tick.newItems)}, saved ${n(tick.captured)}, sent ${n(tick.sent)}`,
   ];
   if (tick.cutoff) lines.push(`  締め: ${clean(tick.cutoff)} / Cutoff: ${clean(tick.cutoff)}`);
-  if (n(tick.deadlinePicks) > 0) lines.push("  締め切りで #1 を選びました / Picked #1 at the deadline");
+  if (n(tick.deadlinePicks) > 0) {
+    lines.push(weekly
+      ? "  締め切りで今週の選択を確定しました / Closed the week's selection at the deadline"
+      : "  締め切りで #1 を選びました / Picked #1 at the deadline");
+  }
   if (tick.telegram) lines.push(`  Telegram 未送信の理由 / Not sent because: ${clean(tick.telegram)}`);
   const failed = Array.isArray(tick.failedSteps) ? tick.failedSteps.map(clean) : [];
   if (failed.length > 0) lines.push(`  失敗した処理 / Failed steps: ${failed.join(", ")}`);
   return lines;
 }
 
-export function formatStatus(status) {
+/**
+ * The show's own switch, then the desk's. Only a desk with every show off
+ * makes no external calls; a show that is off may share the desk with one
+ * that polls. `deskEnabled` is missing from an older server: no claim then.
+ */
+function switchLines(status, show) {
+  const id = clean(show);
   const lines = [];
   if (status.enabled) {
-    lines.push("ニュースデスク: オン / News desk: on");
+    lines.push("この番組: オン / This show: on");
   } else {
-    lines.push("ニュースデスク: オフ（外部への通信はしません） / News desk: off (no external calls)");
-    lines.push("  オンにするには設定ファイルで enabled: true / To turn it on, set enabled: true in the config file");
+    lines.push("この番組: オフ / This show: off");
+    const v1 = id === DEFAULT_SHOW ? "（v1 の設定ファイルでは enabled: true）" : "";
+    const v1En = id === DEFAULT_SHOW ? " (enabled: true in a v1 file)" : "";
+    lines.push(`  オンにするには設定ファイルで shows.${id}.enabled: true${v1} / To turn it on, set shows.${id}.enabled: true in the config file${v1En}`);
   }
+  if (status.deskEnabled === true) {
+    lines.push("ニュースデスク: オン / News desk: on");
+  } else if (status.deskEnabled === false) {
+    lines.push("ニュースデスク: オフ（外部への通信はしません） / News desk: off (no external calls)");
+  }
+  return lines;
+}
+
+export function formatStatus(status, show = DEFAULT_SHOW) {
+  const lines = [`番組 / Show: ${clean(show)}`];
+  lines.push(...switchLines(status, show));
   if (status.configError) lines.push(`設定ファイルのエラー / Config error: ${clean(status.configError)}`);
   lines.push(status.paired
     ? "Telegram: ペア済み / paired"
@@ -95,11 +122,21 @@ export function formatStatus(status) {
   for (const source of failing) {
     lines.push(`  - ${clean(source.name)}（${jstTime(source.since)} から / since ${jstTime(source.since)}）`);
   }
+  const relisted = Array.isArray(status.relistedPages) ? status.relistedPages : [];
+  if (relisted.length > 0) {
+    const pages = relisted.map(page => `${clean(page.name)}（${jstTime(page.at)}）`).join(", ");
+    lines.push(`再取得したページ / Relisted pages: ${pages}`);
+  }
   lines.push(`今日の記事: ${status.itemsToday}件 / Items today: ${status.itemsToday}`);
   if (status.lastRun) {
     lines.push(`前回の実行: ${clean(status.lastRun.jstDate)} ${clean(status.lastRun.state)} / Last run: ${clean(status.lastRun.jstDate)} ${clean(status.lastRun.state)}`);
   } else {
     lines.push("前回の実行: なし / Last run: none");
+  }
+  if (status.weekRun) {
+    const date = clean(status.weekRun.runDate);
+    const outcome = clean(status.weekRun.outcome);
+    lines.push(`今週の締め（${date}）: ${outcome} / This week's cutoff (${date}): ${outcome}`);
   }
   if (status.nextCutoff) {
     lines.push(`次の締め: ${clean(status.nextCutoff.jst)}（${clean(status.nextCutoff.creatorLocal)}） / Next cutoff: ${clean(status.nextCutoff.jst)} (${clean(status.nextCutoff.creatorLocal)})`);
@@ -108,14 +145,52 @@ export function formatStatus(status) {
     lines.push(`Telegram 送信失敗: ${clean(message.jstDate)} ${clean(message.kind)} — ${clean(message.lastError)} / Telegram send failed: ${clean(message.jstDate)} ${clean(message.kind)} — ${clean(message.lastError)}`);
   }
   if (status.telegramPoll) lines.push(pollLine(status.telegramPoll));
-  lines.push(...tickLines(status.lastTick));
+  lines.push(...tickLines(status.lastTick, Boolean(status.weekRun)));
+  return lines;
+}
+
+const PREVIEW_HEADER = "プレビュー（今この時点で締めた場合。送信はしません） / Preview (if the cutoff were now; nothing is sent)";
+
+function problemLines(doc) {
+  const problems = Array.isArray(doc.problems) ? doc.problems : [];
+  if (problems.length === 0) return [];
+  return [`取得できないソース / Failing sources: ${problems.map(problem => clean(problem.name)).join(", ")}`];
+}
+
+/** Watched pages stored as a new baseline in the week: no item came from that read. */
+function relistedLines(doc) {
+  const pages = Array.isArray(doc.relisted) ? doc.relisted : [];
+  if (pages.length === 0) return [];
+  return [`再取得したページ / Relisted pages: ${pages.map(page => clean(page.name)).join(", ")}`];
+}
+
+/** A weekly show's preview: its stories with their category, then the 【未確認】 list. */
+function formatWeekPreview(doc) {
+  const topN = Number.isInteger(doc.topN) ? doc.topN : 7;
+  const stories = (Array.isArray(doc.stories) ? doc.stories : []).slice(0, topN);
+  const lines = [PREVIEW_HEADER];
+  if (stories.length === 0) lines.push("候補なし / No stories yet");
+  for (const story of stories) {
+    lines.push(`${story.position}. [${clean(story.tier)}] 【${clean(story.categoryLabel)}】${clean(story.headline)}`);
+    const primary = story.primary ? clean(story.primary.publisher) : "なし / none";
+    const outlets = Number.isFinite(story.publishers) ? story.publishers : 0;
+    lines.push(`   公式 / Official: ${primary} · 報道 / Outlets: ${outlets}`);
+  }
+  const watch = Array.isArray(doc.watch) ? doc.watch : [];
+  if (watch.length > 0) {
+    lines.push("未確認（公式発表待ち） / Unconfirmed (waiting for an official source)");
+    for (const story of watch) lines.push(`   【未確認】${clean(story.headline)}`);
+  }
+  lines.push(...problemLines(doc));
+  lines.push(...relistedLines(doc));
   return lines;
 }
 
 export function formatPreview(doc) {
+  if (doc.schema === "news-week/v1") return formatWeekPreview(doc);
   const topN = Number.isInteger(doc.topN) ? doc.topN : 3;
   const stories = (Array.isArray(doc.stories) ? doc.stories : []).slice(0, topN);
-  const lines = ["プレビュー（今この時点で締めた場合。送信はしません） / Preview (if the cutoff were now; nothing is sent)"];
+  const lines = [PREVIEW_HEADER];
   if (stories.length === 0) lines.push("候補なし / No stories yet");
   for (const story of stories) {
     const mark = story.unconfirmed ? "【未確認】" : "";
@@ -125,11 +200,21 @@ export function formatPreview(doc) {
       : story.unconfirmed ? "なし（リーク・未確認） / none (leak, unconfirmed)" : "なし（報道のみ） / none (press only)";
     lines.push(`   一次情報 / Primary: ${primary} · 米メディア / US outlets: ${story.usPublishers ?? 0}`);
   }
-  const problems = Array.isArray(doc.problems) ? doc.problems : [];
-  if (problems.length > 0) {
-    lines.push(`取得できないソース / Failing sources: ${problems.map(problem => clean(problem.name)).join(", ")}`);
-  }
+  lines.push(...problemLines(doc));
   return lines;
+}
+
+/**
+ * The show named by `--show <id>`: `{ ok: true, show: null }` without the
+ * flag, `{ ok: false }` when its value is missing or not a show id.
+ */
+export function showOption(args) {
+  if (args.some(arg => arg.startsWith("--show="))) return { ok: false };
+  const at = args.indexOf("--show");
+  if (at === -1) return { ok: true, show: null };
+  const value = args[at + 1];
+  if (typeof value !== "string" || !SHOW_ID.test(value)) return { ok: false };
+  return { ok: true, show: value };
 }
 
 function formatPairing(pairing) {
@@ -164,7 +249,9 @@ async function request(fetchImpl, base, path, init) {
 /** Runs one command. Returns the process exit code. */
 export async function run(argv, { env = process.env, fetch: fetchImpl = globalThis.fetch, out = console.log, err = console.error } = {}) {
   const [command, ...rest] = argv;
-  if (!["pair", "status", "preview"].includes(command)) {
+  const option = showOption(rest);
+  // Pairing is the desk's: one bot and one chat serve every show.
+  if (!["pair", "status", "preview"].includes(command) || !option.ok || (command === "pair" && option.show)) {
     err(USAGE);
     return 2;
   }
@@ -190,10 +277,16 @@ export async function run(argv, { env = process.env, fetch: fetchImpl = globalTh
       formatPairing(reply.body).forEach(line => out(line));
       return 0;
     }
-    const path = command === "status" ? "/api/news/status" : "/api/news/preview";
+    const query = option.show ? `?show=${encodeURIComponent(option.show)}` : "";
+    const path = `${command === "status" ? "/api/news/status" : "/api/news/preview"}${query}`;
     const reply = await request(fetchImpl, base, path, { method: "GET" });
+    if (reply.status === 404 && reply.body?.error === "unknown-show") {
+      err(`その番組はありません / No such show: ${clean(option.show)}`);
+      return 1;
+    }
     if (!reply.ok || !reply.body) throw new Error(`取得に失敗しました / Request failed (HTTP ${reply.status})`);
-    (command === "status" ? formatStatus(reply.body) : formatPreview(reply.body)).forEach(line => out(line));
+    const show = option.show ?? DEFAULT_SHOW;
+    (command === "status" ? formatStatus(reply.body, show) : formatPreview(reply.body)).forEach(line => out(line));
     return 0;
   } catch (error) {
     err(error.message);

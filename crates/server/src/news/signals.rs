@@ -261,8 +261,8 @@ mod tests {
         let mut conn = db::open(dir.path().join("news.db")).unwrap();
         db::migrate(&mut conn).unwrap();
         conn.execute(
-            "INSERT INTO news_sources(id,name,url,lens,language,capture_pages,poll_active_minutes,poll_idle_minutes)
-             VALUES('s1','S','https://example.com/feed','official','en',1,10,60)",
+            "INSERT INTO news_sources(id,name,url,language,capture_pages,poll_active_minutes,poll_idle_minutes)
+             VALUES('s1','S','https://example.com/feed','en',1,10,60)",
             [],
         )
         .unwrap();

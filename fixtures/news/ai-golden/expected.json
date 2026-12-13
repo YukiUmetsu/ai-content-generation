@@ -1,0 +1,322 @@
+{
+  "day1": {
+    "message": {
+      "buttons": [
+        {
+          "data": "p:RUN-1:1",
+          "label": "1を深掘り"
+        },
+        {
+          "data": "p:RUN-1:2",
+          "label": "2を深掘り"
+        },
+        {
+          "data": "p:RUN-1:3",
+          "label": "3を深掘り"
+        },
+        {
+          "data": "p:RUN-1:4",
+          "label": "4を深掘り"
+        },
+        {
+          "data": "p:RUN-1:5",
+          "label": "5を深掘り"
+        }
+      ],
+      "text": "<b>AI news</b> 今日の5本（12/10(木)）\n米国時間 12/09 13:00 CST 締め\n\n<b>1.</b> OpenAI launches its next flagship system for developers\n一次情報: openai.com / 米メディア 2社\n日本の報道: あり「OpenAIの新しい主力システムが公開」\n日本での提供: 不明\n\n<b>2.</b> Gemini 3 arrives with deeper reasoning\n一次情報: blog.google / 米メディア 1社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n<b>3.</b> Search gets an agent that books and plans\n一次情報: blog.google / 米メディア 0社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n<b>4.</b> Chip export rules tighten again\n一次情報: なし（報道のみ） / 米メディア 2社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n<b>5.</b> 【未確認】Leak shows a reasoning feature in beta code\n一次情報: なし（リーク・未確認） / 米メディア 0社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n深掘りの締め切り: 12/09 15:00 CST（06:00 JST）。選ばなければ #1。"
+    },
+    "ranked": {
+      "cutoffAt": 1796842800,
+      "jpCoverageGap": null,
+      "jstDate": "2026-12-10",
+      "problems": [],
+      "schema": "news-top3/v1",
+      "stories": [
+        {
+          "headline": "OpenAI launches its next flagship system for developers",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://openai.com/index/gpt-6-launch",
+              "publisher": "openai.com",
+              "title": "OpenAI launches its next flagship system for developers",
+              "url": "https://openai.com/index/gpt-6-launch"
+            },
+            {
+              "id": "https://theverge.com/ai/gpt-6-hands-on",
+              "publisher": "theverge.com",
+              "title": "Hands on with the flagship system",
+              "url": "https://theverge.com/ai/gpt-6-hands-on"
+            },
+            {
+              "id": "https://techcrunch.com/2026/12/09/flagship-system-pricing",
+              "publisher": "techcrunch.com",
+              "title": "What the flagship system costs",
+              "url": "https://techcrunch.com/2026/12/09/flagship-system-pricing"
+            },
+            {
+              "id": "https://gigazine.net/news/20261209-flagship-system",
+              "publisher": "gigazine.net",
+              "title": "OpenAIの新しい主力システムが公開",
+              "url": "https://gigazine.net/news/20261209-flagship-system"
+            }
+          ],
+          "jpCoverage": [
+            {
+              "id": "https://gigazine.net/news/20261209-flagship-system",
+              "publisher": "gigazine.net",
+              "title": "OpenAIの新しい主力システムが公開",
+              "url": "https://gigazine.net/news/20261209-flagship-system"
+            }
+          ],
+          "key": "f73f560e8c2edc50",
+          "position": 1,
+          "primary": {
+            "id": "https://openai.com/index/gpt-6-launch",
+            "publisher": "openai.com",
+            "title": "OpenAI launches its next flagship system for developers",
+            "url": "https://openai.com/index/gpt-6-launch"
+          },
+          "tier": "A",
+          "unconfirmed": false,
+          "usPublishers": 2
+        },
+        {
+          "headline": "Gemini 3 arrives with deeper reasoning",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://blog.google/products/gemini/gemini-3-launch",
+              "publisher": "blog.google",
+              "title": "Gemini 3 arrives with deeper reasoning",
+              "url": "https://blog.google/products/gemini/gemini-3-launch"
+            },
+            {
+              "id": "https://theverge.com/google/gemini-3-hands-on",
+              "publisher": "theverge.com",
+              "title": "Trying Gemini 3 in daily tasks",
+              "url": "https://theverge.com/google/gemini-3-hands-on"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "38682b52011a80cd",
+          "position": 2,
+          "primary": {
+            "id": "https://blog.google/products/gemini/gemini-3-launch",
+            "publisher": "blog.google",
+            "title": "Gemini 3 arrives with deeper reasoning",
+            "url": "https://blog.google/products/gemini/gemini-3-launch"
+          },
+          "tier": "B",
+          "unconfirmed": false,
+          "usPublishers": 1
+        },
+        {
+          "headline": "Search gets an agent that books and plans",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://blog.google/products/search/agent-mode",
+              "publisher": "blog.google",
+              "title": "Search gets an agent that books and plans",
+              "url": "https://blog.google/products/search/agent-mode"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "7b0a01e83d248636",
+          "position": 3,
+          "primary": {
+            "id": "https://blog.google/products/search/agent-mode",
+            "publisher": "blog.google",
+            "title": "Search gets an agent that books and plans",
+            "url": "https://blog.google/products/search/agent-mode"
+          },
+          "tier": "B",
+          "unconfirmed": false,
+          "usPublishers": 0
+        },
+        {
+          "headline": "Chip export rules tighten again",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://arstechnica.com/ai/2026/12/chip-export-rules",
+              "publisher": "arstechnica.com",
+              "title": "Chip export rules tighten again",
+              "url": "https://arstechnica.com/ai/2026/12/chip-export-rules"
+            },
+            {
+              "id": "https://techcrunch.com/2026/12/09/chip-rules-explained",
+              "publisher": "techcrunch.com",
+              "title": "Export rules explained for chip buyers",
+              "url": "https://techcrunch.com/2026/12/09/chip-rules-explained"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "ca9d79ae8f55c5e1",
+          "position": 4,
+          "primary": null,
+          "tier": "C",
+          "unconfirmed": false,
+          "usPublishers": 2
+        },
+        {
+          "headline": "Leak shows a reasoning feature in beta code",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://testingcatalog.com/reasoning-leak",
+              "publisher": "testingcatalog.com",
+              "title": "Leak shows a reasoning feature in beta code",
+              "url": "https://testingcatalog.com/reasoning-leak"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "75d8484f8a69031b",
+          "position": 5,
+          "primary": null,
+          "tier": "C",
+          "unconfirmed": true,
+          "usPublishers": 0
+        }
+      ],
+      "topN": 5
+    }
+  },
+  "day2": {
+    "message": {
+      "buttons": [
+        {
+          "data": "p:RUN-2:1",
+          "label": "1を深掘り"
+        },
+        {
+          "data": "p:RUN-2:2",
+          "label": "2を深掘り"
+        },
+        {
+          "data": "p:RUN-2:3",
+          "label": "3を深掘り"
+        }
+      ],
+      "text": "<b>AI news</b> 今日の5本（12/11(金)）\n米国時間 12/10 13:00 CST 締め\n今日は3本だけです\n\n<b>1.</b> A new inference cluster goes live\n一次情報: blogs.nvidia.com / 米メディア 0社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n<b>2.</b> Search gets an agent that books and plans\n一次情報: blog.google / 米メディア 0社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n<b>3.</b> Startup raises funding for robot arms\n一次情報: なし（報道のみ） / 米メディア 1社\n日本の報道: まだなし（04:00 JST時点）\n日本での提供: 不明\n\n深掘りの締め切り: 12/10 15:00 CST（06:00 JST）。選ばなければ #1。"
+    },
+    "ranked": {
+      "cutoffAt": 1796929200,
+      "jpCoverageGap": "none-at-cutoff",
+      "jstDate": "2026-12-11",
+      "problems": [],
+      "schema": "news-top3/v1",
+      "stories": [
+        {
+          "headline": "A new inference cluster goes live",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://blogs.nvidia.com/blog/inference-cluster",
+              "publisher": "blogs.nvidia.com",
+              "title": "A new inference cluster goes live",
+              "url": "https://blogs.nvidia.com/blog/inference-cluster"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "ae470d69b7a77aea",
+          "position": 1,
+          "primary": {
+            "id": "https://blogs.nvidia.com/blog/inference-cluster",
+            "publisher": "blogs.nvidia.com",
+            "title": "A new inference cluster goes live",
+            "url": "https://blogs.nvidia.com/blog/inference-cluster"
+          },
+          "tier": "B",
+          "unconfirmed": false,
+          "usPublishers": 0
+        },
+        {
+          "headline": "Search gets an agent that books and plans",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://blog.google/products/search/agent-mode",
+              "publisher": "blog.google",
+              "title": "Search gets an agent that books and plans",
+              "url": "https://blog.google/products/search/agent-mode"
+            },
+            {
+              "id": "https://deepmind.google/research/agent-mode-report",
+              "publisher": "deepmind.google",
+              "title": "Technical report on the search agent",
+              "url": "https://deepmind.google/research/agent-mode-report"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "7b0a01e83d248636",
+          "position": 2,
+          "primary": {
+            "id": "https://blog.google/products/search/agent-mode",
+            "publisher": "blog.google",
+            "title": "Search gets an agent that books and plans",
+            "url": "https://blog.google/products/search/agent-mode"
+          },
+          "tier": "B",
+          "unconfirmed": false,
+          "usPublishers": 0
+        },
+        {
+          "headline": "Startup raises funding for robot arms",
+          "hnPointsPerHour": null,
+          "items": [
+            {
+              "id": "https://techcrunch.com/2026/12/10/robot-arm-funding",
+              "publisher": "techcrunch.com",
+              "title": "Startup raises funding for robot arms",
+              "url": "https://techcrunch.com/2026/12/10/robot-arm-funding"
+            }
+          ],
+          "jpCoverage": [],
+          "key": "d9ee94e3a222d445",
+          "position": 3,
+          "primary": null,
+          "tier": "C",
+          "unconfirmed": false,
+          "usPublishers": 1
+        }
+      ],
+      "topN": 5
+    }
+  },
+  "preview": {
+    "cutoffAt": 1796958000,
+    "jpCoverageGap": "none-at-cutoff",
+    "jstDate": "2026-12-11",
+    "problems": [],
+    "schema": "news-top3/v1",
+    "stories": [
+      {
+        "headline": "On-device features expand",
+        "hnPointsPerHour": null,
+        "items": [
+          {
+            "id": "https://apple.com/newsroom/2026/12/on-device-update",
+            "publisher": "apple.com",
+            "title": "On-device features expand",
+            "url": "https://apple.com/newsroom/2026/12/on-device-update"
+          }
+        ],
+        "jpCoverage": [],
+        "key": "0deb025909ffa7e6",
+        "position": 1,
+        "primary": {
+          "id": "https://apple.com/newsroom/2026/12/on-device-update",
+          "publisher": "apple.com",
+          "title": "On-device features expand",
+          "url": "https://apple.com/newsroom/2026/12/on-device-update"
+        },
+        "tier": "B",
+        "unconfirmed": false,
+        "usPublishers": 0
+      }
+    ],
+    "topN": 5
+  }
+}

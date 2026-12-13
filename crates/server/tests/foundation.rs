@@ -394,7 +394,7 @@ fn migrations_apply_in_order_to_fresh_database() {
         "news_item_links",
         "news_items_fts",
         "evidence_passages_trigram_fts",
-        "news_daily_runs",
+        "news_runs",
         "news_run_stories",
         "news_run_story_items",
         "news_signals",
