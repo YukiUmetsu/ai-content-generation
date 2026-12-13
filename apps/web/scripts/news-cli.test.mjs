@@ -93,6 +93,7 @@ test("pair explains an existing pairing", async () => {
 test("status prints Japanese and English lines", () => {
   const text = formatStatus({
     enabled: true,
+    deskEnabled: true,
     paired: true,
     sourcesTotal: 12,
     sourcesFailing: [{ name: "Down\u001b Feed", since: 0 }],
@@ -103,6 +104,8 @@ test("status prints Japanese and English lines", () => {
     lastTick: null,
     configError: null,
   }).join("\n");
+  assert.match(text, /この番組: オン/);
+  assert.match(text, /This show: on/);
   assert.match(text, /ニュースデスク: オン/);
   assert.match(text, /News desk: on/);
   assert.match(text, /Down Feed/);
@@ -110,10 +113,28 @@ test("status prints Japanese and English lines", () => {
   assert.match(text, /12\/12 04:00 JST/);
   assert.match(text, /12\/11 13:00 CST/);
   assert.match(text, /network error/);
-  const off = formatStatus({ enabled: false, paired: false, sourcesTotal: 0, sourcesFailing: [],
+  const off = formatStatus({ enabled: false, deskEnabled: false, paired: false, sourcesTotal: 0, sourcesFailing: [],
     itemsToday: 0, lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [] }).join("\n");
-  assert.match(off, /オフ/);
-  assert.match(off, /enabled: true/);
+  assert.match(off, /この番組: オフ/);
+  assert.match(off, /no external calls/);
+  assert.match(off, /shows\.jp-ai-news\.enabled: true/);
+});
+
+test("a show that is off while another polls does not claim no external calls", () => {
+  const status = { enabled: false, deskEnabled: true, paired: true, sourcesTotal: 0, sourcesFailing: [],
+    itemsToday: 0, lastRun: null, nextCutoff: { jst: "x", creatorLocal: "y" }, telegramFailing: [],
+    telegramPoll: { at: 1_796_929_500, outcome: "ok" } };
+  for (const show of ["jp-ai-news", "jplaunch-news"]) {
+    const text = formatStatus(status, show).join("\n");
+    assert.match(text, /この番組: オフ \/ This show: off/);
+    assert.doesNotMatch(text, /no external calls/);
+    assert.doesNotMatch(text, /外部への通信はしません/);
+    assert.match(text, /ニュースデスク: オン/);
+    assert.match(text, new RegExp(`shows\\.${show}\\.enabled: true`));
+  }
+  // An older server without the desk-wide flag: no claim either way.
+  const old = formatStatus({ ...status, deskEnabled: undefined }).join("\n");
+  assert.doesNotMatch(old, /no external calls/);
 });
 
 test("status prints the last tick and why Telegram cannot be read", () => {

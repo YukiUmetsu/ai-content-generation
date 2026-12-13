@@ -150,7 +150,9 @@ To move the desk to another chat, run `pnpm news pair --replace`, then send `/st
 Two more commands:
 
 - `pnpm news status` shows:
-  - whether the desk is on and paired;
+  - whether this show is on (「この番組: オン / This show: on」), and how to turn it on: `shows.<id>.enabled: true` in a v2 config (`enabled: true` in a v1 file);
+  - whether the desk is on: it is on while any show is on. Only when every show is off does it say 「外部への通信はしません / no external calls」. A show that is off can share the desk with one that polls feeds and Telegram. The API field is `deskEnabled`, beside the show's own `enabled`;
+  - whether Telegram is paired;
   - failing sources;
   - today's item count;
   - the last run;

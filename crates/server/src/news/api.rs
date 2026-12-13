@@ -163,7 +163,11 @@ struct WeekRun {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Status {
+    /// This show's switch.
     enabled: bool,
+    /// Whether any show is on: only with every show off does the desk make
+    /// no external call.
+    desk_enabled: bool,
     /// Why the config file could not be used; the desk is off meanwhile.
     config_error: Option<String>,
     paired: bool,
@@ -383,9 +387,13 @@ async fn status(
         return Ok(unknown_show());
     };
     let at = now();
-    let (cfg, config_error) = match state.news().config() {
-        Ok(desk) => (show_config(&desk, def), None),
-        Err(err) => (show_off(def), Some(err.to_string())),
+    let (cfg, desk_enabled, config_error) = match state.news().config() {
+        Ok(desk) => (
+            show_config(&desk, def),
+            desk.enabled().next().is_some(),
+            None,
+        ),
+        Err(err) => (show_off(def), false, Some(err.to_string())),
     };
     // The last tick as this show saw it: another show's failure is not its own.
     let last_tick = state.news().last_tick().map(|tick| tick.for_show(&def.id));
@@ -397,6 +405,7 @@ async fn status(
     .await?;
     Ok(Json(Status {
         enabled: cfg.enabled,
+        desk_enabled,
         config_error,
         paired: stored.paired,
         sources_total: stored.sources_total,

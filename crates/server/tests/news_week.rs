@@ -1018,9 +1018,10 @@ fn keys(value: &Value) -> Vec<String> {
     keys
 }
 
-/// PR #163's status keys, sorted.
-const STATUS_KEYS: [&str; 11] = [
+/// PR #163's status keys and the desk-wide `deskEnabled`, sorted.
+const STATUS_KEYS: [&str; 12] = [
     "configError",
+    "deskEnabled",
     "enabled",
     "itemsToday",
     "lastRun",
@@ -1239,6 +1240,8 @@ async fn the_ai_status_reports_only_its_own_steps() {
     let (_, ai) = call(&app, "/api/news/status").await;
     assert_eq!(keys(&ai), STATUS_KEYS);
     assert_eq!(ai["enabled"], false);
+    // The AI show is off, but the desk is not: Jplaunch still polls.
+    assert_eq!(ai["deskEnabled"], true, "{ai}");
     assert_eq!(ai["lastTick"]["enabled"], false, "{ai}");
     assert_eq!(ai["lastTick"]["failedSteps"], json!([]), "{ai}");
     assert_eq!(ai["lastTick"]["cutoff"], Value::Null);

@@ -608,6 +608,11 @@ async fn disabled_config_makes_no_requests() {
         )
         .unwrap();
     assert_eq!(attempts, 0);
+    // Status says the whole desk is off, so no external call is made.
+    let app = build_router(desk.state.clone());
+    let (_, body) = call(&app, Method::GET, "/api/news/status", false).await;
+    assert_eq!(body["enabled"], false, "{body}");
+    assert_eq!(body["deskEnabled"], false, "{body}");
 }
 
 // ---- the API ----
@@ -645,6 +650,7 @@ async fn status_and_preview_endpoints() {
     let (status, body) = call(&app, Method::GET, "/api/news/status", false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["enabled"], true);
+    assert_eq!(body["deskEnabled"], true);
     assert_eq!(body["paired"], false);
     assert_eq!(body["sourcesTotal"], 0);
     assert_eq!(body["sourcesFailing"], json!([]));

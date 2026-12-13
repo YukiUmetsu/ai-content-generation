@@ -86,14 +86,33 @@ function tickLines(tick, weekly) {
   return lines;
 }
 
+/**
+ * The show's own switch, then the desk's. Only a desk with every show off
+ * makes no external calls; a show that is off may share the desk with one
+ * that polls. `deskEnabled` is missing from an older server: no claim then.
+ */
+function switchLines(status, show) {
+  const id = clean(show);
+  const lines = [];
+  if (status.enabled) {
+    lines.push("この番組: オン / This show: on");
+  } else {
+    lines.push("この番組: オフ / This show: off");
+    const v1 = id === DEFAULT_SHOW ? "（v1 の設定ファイルでは enabled: true）" : "";
+    const v1En = id === DEFAULT_SHOW ? " (enabled: true in a v1 file)" : "";
+    lines.push(`  オンにするには設定ファイルで shows.${id}.enabled: true${v1} / To turn it on, set shows.${id}.enabled: true in the config file${v1En}`);
+  }
+  if (status.deskEnabled === true) {
+    lines.push("ニュースデスク: オン / News desk: on");
+  } else if (status.deskEnabled === false) {
+    lines.push("ニュースデスク: オフ（外部への通信はしません） / News desk: off (no external calls)");
+  }
+  return lines;
+}
+
 export function formatStatus(status, show = DEFAULT_SHOW) {
   const lines = [`番組 / Show: ${clean(show)}`];
-  if (status.enabled) {
-    lines.push("ニュースデスク: オン / News desk: on");
-  } else {
-    lines.push("ニュースデスク: オフ（外部への通信はしません） / News desk: off (no external calls)");
-    lines.push("  オンにするには設定ファイルで enabled: true / To turn it on, set enabled: true in the config file");
-  }
+  lines.push(...switchLines(status, show));
   if (status.configError) lines.push(`設定ファイルのエラー / Config error: ${clean(status.configError)}`);
   lines.push(status.paired
     ? "Telegram: ペア済み / paired"
