@@ -266,7 +266,7 @@ Jplaunch News 今週のニュース（12月11日）
 - **[N ショート]** makes story N a short or not. There are 3 to 5 shorts.
 - A short is always in the long video: making a dropped story a short also keeps it, and dropping a short also unmarks it. A press that would break a limit is refused with the reason (「ショートは3本より少なくできません。」), and nothing changes. So with the defaults, to drop #2 (a short) you first make another story a short.
 - Each press is answered with what changed and the current lists, such as 「#2を動画から外しました。動画: 1,3,4,5 / ショート: 1,3,4」.
-- A press that changed something also updates the list message itself, so its 動画 ✓ / ショート ✓ marks show the current choice. If Telegram refuses that edit, the press still counts; the reply and the final confirmation show the real lists.
+- A press that changed something also updates the list message itself, so its 動画 ✓ / ショート ✓ marks show the current choice. Presses that arrive together make one edit with the final marks, not one per press. If Telegram refuses that edit, the press still counts; the reply and the final confirmation show the real lists.
 - At Sat 09:00 JST the desk sends a confirmation with the final list. It names its week, 「Jplaunch News（12月11日の週）」, and is marked 「あなたの選択」 or 「既定」. A press after the deadline, a press on last week's message, or a weekly button on a daily message is refused and changes nothing.
 - A week with no ranked stories (the list said 「今週は候補がありません。」) closes at its deadline with no confirmation.
 - If the show is switched off when its deadline passes, the week closes then with no confirmation, keeping your choices so far. Turning the show on later sends no confirmation for an old week.

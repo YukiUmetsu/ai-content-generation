@@ -1632,9 +1632,11 @@ async fn edit_week(
 
 /// One long poll: fetches updates from the stored offset (none when it is
 /// stale) and applies each in its own transaction. Button presses are
-/// answered afterwards; a failed answer leaves the pick in place. A weekly
-/// press that changed the selection then edits the sent list to its current
-/// marks (`edit_week`, best effort). Returns how
+/// answered afterwards; a failed answer leaves the pick in place. Each weekly
+/// list a press changed is then edited once per batch, from its final marks
+/// (`edit_week`, best effort), so a fast run of presses makes one edit, not
+/// one per press, and even an update that fails to apply does not drop the
+/// edits of the presses before it. Returns how
 /// many updates were applied. `clock` gives the time each update is applied
 /// at and the time the offset's age is judged at. Each press goes to the show
 /// of its run in `desk_cfg`.
@@ -1665,14 +1667,33 @@ pub async fn poll_updates(
     };
     let answer_url = bot_url(&deps.telegram_base, token, "answerCallbackQuery")?;
     let (mut applied, mut strangers) = (0, 0);
+    let mut to_edit: Vec<String> = Vec::new();
+    let mut failed = None;
     for update in updates.iter().filter_map(parse_update) {
-        let effect = apply_update(&mut conn_factory()?, desk_cfg, &update, clock())?;
+        let effect = match conn_factory()
+            .and_then(|mut conn| apply_update(&mut conn, desk_cfg, &update, clock()))
+        {
+            Ok(effect) => effect,
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
+        };
         match effect {
             UpdateEffect::Stale => continue,
             UpdateEffect::Stranger => strangers += 1,
             _ => {}
         }
         applied += 1;
+        if let UpdateEffect::Selected {
+            run_id,
+            changed: true,
+            ..
+        } = &effect
+            && !to_edit.contains(&run_id.0)
+        {
+            to_edit.push(run_id.0.clone());
+        }
         if let Some(answer) = effect.answer() {
             let reply = json!({"callback_query_id": answer.callback_query_id, "text": answer.text});
             if call(
@@ -1689,19 +1710,17 @@ pub async fn poll_updates(
                 eprintln!("contentgen-server: news_telegram_answer_failed");
             }
         }
-        if let UpdateEffect::Selected {
-            run_id,
-            changed: true,
-            ..
-        } = &effect
-        {
-            edit_week(deps, token, conn_factory, desk_cfg, &run_id.0, clock()).await;
-        }
+    }
+    for run_id in &to_edit {
+        edit_week(deps, token, conn_factory, desk_cfg, run_id, clock()).await;
     }
     if strangers > 0 {
         eprintln!("contentgen-server: news_telegram_ignored_updates count={strangers}");
     }
-    Ok(applied)
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(applied),
+    }
 }
 
 #[cfg(test)]

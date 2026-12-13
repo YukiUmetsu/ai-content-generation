@@ -606,6 +606,41 @@ async fn a_press_edits_the_week_message_to_the_current_marks() {
     assert_eq!(marks_of(text, 5), "動画 –  ショート –", "{text}");
 }
 
+/// Two presses in one `getUpdates` batch: one edit, from the final state,
+/// so a rate-limited first edit cannot leave stale marks to toggle again.
+#[tokio::test]
+async fn presses_in_one_batch_make_one_edit_with_the_final_marks() {
+    let desk = Desk::new().await;
+    let (run, _) = desk.sent_week().await;
+    let offset: i64 = desk
+        .conn()
+        .query_row("SELECT update_offset FROM news_telegram", [], |r| r.get(0))
+        .unwrap();
+    let first = offset.max(950);
+    let mut batch = press(first, &format!("w:{run}:4:s"));
+    let second = press(first + 1, &format!("w:{run}:5:k"));
+    batch
+        .as_array_mut()
+        .unwrap()
+        .push(second.as_array().unwrap()[0].clone());
+    desk.stub.lock().unwrap().updates.push_back(batch);
+    let clock = || jst(FRI, 22, 0);
+    let step = worker::poll_telegram_once(&desk.state, &desk.deps, 0, &clock)
+        .await
+        .unwrap();
+    assert_eq!(step, PollStep::Polled(2));
+    assert_eq!(
+        desk.stub.lock().unwrap().answered.len(),
+        2,
+        "each is answered"
+    );
+    let edited = desk.edited();
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    let text = edited[0]["text"].as_str().unwrap();
+    assert_eq!(marks_of(text, 4), "動画 ✓  ショート ✓", "{text}");
+    assert_eq!(marks_of(text, 5), "動画 –  ショート –", "{text}");
+}
+
 #[tokio::test]
 async fn a_refused_press_and_a_press_after_the_deadline_edit_nothing() {
     let desk = Desk::new().await;
