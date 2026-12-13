@@ -454,3 +454,79 @@ async fn a_changed_link_prefix_is_a_new_baseline() {
     w.set_page(listing_of(&next));
     assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 1);
 }
+
+const DAY: i64 = 24 * 3600;
+
+impl Watch {
+    /// Reads the page for the weekly show only (a 7-day backlog).
+    fn weekly(&self) {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO news_shows(id, name, cadence)
+             VALUES ('jplaunch-news', 'Jplaunch News', 'weekly')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE news_show_sources SET show_id = 'jplaunch-news'", [])
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_burst_after_a_gap_longer_than_the_backlog_is_a_new_baseline() {
+    // The show was off for eight days: the page was not read, and six
+    // notices arrived. They are older than a week's news may be.
+    let mut w = Watch::new().await;
+    w.weekly();
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    let mut page = numbered(10..16, "news");
+    page.extend(numbered(0..10, "news"));
+    w.set_page(listing_of(&page));
+    let late = 1_000 + 8 * DAY;
+    assert_eq!(w.poll(late).await.unwrap().new_items, 0);
+    assert_eq!(w.count("news_items"), 0, "old notices are not news");
+    assert_eq!(w.source_error(), (0, None));
+    assert_eq!(w.relisted_at(), Some(late), "status names the page");
+    assert_eq!(w.links().len(), 16);
+    // From the new baseline, a new notice is news again.
+    page.insert(0, ("/kankocho/news/new.html".into(), "New notice".into()));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 1);
+    assert_eq!(w.relisted_at(), Some(late));
+}
+
+#[tokio::test]
+async fn a_burst_within_the_backlog_still_makes_items() {
+    let mut w = Watch::new().await;
+    w.weekly();
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    let mut page = numbered(10..16, "news");
+    page.extend(numbered(0..10, "news"));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(1_000 + 6 * DAY).await.unwrap().new_items, 6);
+    assert_eq!(w.relisted_at(), None);
+}
+
+#[tokio::test]
+async fn an_unchanged_page_answering_304_stays_listed() {
+    // A page that answers 304 for days was still read: its listing is
+    // current, so a notice after that is news.
+    let mut w = Watch::new().await;
+    w.weekly();
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.stub
+        .lock()
+        .unwrap()
+        .etags
+        .insert(PATH.into(), "\"v1\"".into());
+    w.poll(1_000).await.unwrap();
+    assert!(w.poll(1_000 + 5 * DAY).await.unwrap().not_modified);
+    w.stub.lock().unwrap().etags.clear();
+    let mut page = numbered(10..11, "news");
+    page.extend(numbered(0..10, "news"));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(1_000 + 9 * DAY).await.unwrap().new_items, 1);
+    assert_eq!(w.relisted_at(), None);
+}

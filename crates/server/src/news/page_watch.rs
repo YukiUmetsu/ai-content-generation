@@ -8,7 +8,10 @@
 //! URL scheme), the poll stores what is listed as a new baseline, makes no
 //! item and records when on the source (`page_relisted_at`). That is not a
 //! failure: the poll succeeds. A burst of real notices keeps most of the
-//! previous listing in view, so it still makes items.
+//! previous listing in view, so it still makes items. A read more than the
+//! source's backlog after the page was last listed (the show was off for a
+//! while) is a new baseline the same way: its new links may be that old.
+//! A 304 counts as a listing, since the page is unchanged.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -221,7 +224,15 @@ pub async fn poll_page(
             return Err(NewsError::Fetch(err));
         }
         Ok(Fetched::NotModified) => {
-            sources::record_ok(&conn_factory()?, &src.id, now, None, None, active)?;
+            let conn = conn_factory()?;
+            // The page is unchanged, so its last listing is listed now.
+            conn.execute(
+                "UPDATE news_page_links SET last_listed_at = ?2
+                 WHERE source_id = ?1 AND last_listed_at =
+                    (SELECT MAX(last_listed_at) FROM news_page_links WHERE source_id = ?1)",
+                params![src.id, now],
+            )?;
+            sources::record_ok(&conn, &src.id, now, None, None, active)?;
             return Ok(PollOutcome {
                 new_items: 0,
                 not_modified: true,
@@ -280,8 +291,13 @@ pub async fn poll_page(
     let prefix_changed = stored.iter().any(|(_, stored, _)| {
         stored.as_deref().and_then(|p| Url::parse(p).ok()).as_ref() != Some(&prefix)
     });
+    // Links first seen after a gap longer than the backlog may be that old:
+    // the page was not read meanwhile (the show was off, or the Mac).
+    let stale = now.saturating_sub(last_listed) > src.backlog_seconds;
     if !baseline
-        && (prefix_changed || is_relisting(fresh.len(), links.len(), retained, previous.len()))
+        && (prefix_changed
+            || stale
+            || is_relisting(fresh.len(), links.len(), retained, previous.len()))
     {
         let tx = conn.transaction()?;
         tx.execute(
