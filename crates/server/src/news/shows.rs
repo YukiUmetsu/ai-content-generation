@@ -80,6 +80,10 @@ pub struct CategorySpec {
     pub label: String,
     #[serde(default)]
     pub keywords: Vec<String>,
+    /// Words that hide a keyword inside them (`免税店` for `免税`): they are
+    /// taken out of a title, as exact text, before its keywords are matched.
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]

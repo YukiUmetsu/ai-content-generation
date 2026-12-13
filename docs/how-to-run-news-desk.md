@@ -226,7 +226,8 @@ Items still count when the Mac was off for days in mid-week: an entry is news wh
 
 - Official sources are polled every 2 hours, other feeds every 3 to 6 hours, and watched pages every 6 hours. A source shared with the AI show is polled once for both.
 - **A:** an official or issuer source plus at least one independent outlet. **B:** an official or issuer source alone. **C:** at least two independent outlets. Within a tier: more outlets first, then the newest.
-- Each story gets one category: ルール (travel rules), 季節 (seasonal), アニメ, 交通 (transport), 観光 (sightseeing) or その他.
+- Two outlets back one story only when they link to the same page, or their titles share a version name (`GPT-5.5`) or three distinctive words (姫路城, ライトアップ, 夜間特別公開). Titles that share two words are grouped, but each outlet then counts alone. Generic words (ホテル, ツアー, オープン, Season 2) never count.
+- Each story gets one category: ルール (travel rules), 季節 (seasonal), アニメ, 交通 (transport), 観光 (sightseeing) or その他. A category's `excludeKeywords` hide a keyword inside a longer word: 免税店 is not a ルール story, and neither are 入国者数 or 出入国者 statistics.
 - **Spread.** The top 7 holds at most 3 stories of one category. If any ルール or 観光 story ranks, at least one is in the top 5.
 - An anime story needs an official or issuer source, or two independent anime outlets.
 - Headline-only feeds (ITmedia, マイナビ, PR TIMES, MANTANWEB) back up a story but never start one, and their pages are never saved. Yahoo!ニュース, NHK and 時事 are never default sources.

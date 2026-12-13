@@ -60,14 +60,24 @@ fn keyword_in(title: &str, keyword: &str) -> bool {
     })
 }
 
+/// Whether any of the category's keywords is in `title` once its excluded
+/// words are taken out.
+fn category_keyword_in(title: &str, cat: &CategorySpec) -> bool {
+    let mut rest = title.to_string();
+    for word in cat.exclude_keywords.iter().filter(|w| !w.is_empty()) {
+        // A space ends an ASCII word, so no keyword spans the gap.
+        rest = rest.replace(word.as_str(), " ");
+    }
+    cat.keywords.iter().any(|k| keyword_in(&rest, k))
+}
+
 /// The first category with a keyword in any item's title, else the first
 /// whose roles hold the earliest standalone item's role, else `other`.
 pub fn category<'a>(c: &Candidate, def: &'a ShowDef) -> &'a CategorySpec {
-    let by_keyword = def.categories.iter().find(|cat| {
-        cat.keywords
-            .iter()
-            .any(|k| c.items.iter().any(|i| keyword_in(&i.title, k)))
-    });
+    let by_keyword = def
+        .categories
+        .iter()
+        .find(|cat| c.items.iter().any(|i| category_keyword_in(&i.title, cat)));
     if let Some(cat) = by_keyword {
         return cat;
     }
@@ -666,6 +676,37 @@ mod tests {
         assert!(keyword_in("訪日客の免税制度を見直し", "免税"));
         assert!(keyword_in("桜の開花予想", "開花"));
         assert!(!keyword_in("桜の開花予想", "紅葉"));
+    }
+
+    fn category_of(title: &str) -> &'static str {
+        let c = cand(vec![item("a", title, "trade_press", "a.example", false)]);
+        category(&c, def()).id.as_str()
+    }
+
+    #[test]
+    fn a_duty_free_shop_is_not_a_rule_change() {
+        assert_ne!(
+            category_of("羽田空港に新しい免税店がオープン"),
+            "travel_rules"
+        );
+        // The rule itself still is.
+        assert_eq!(category_of("訪日客の免税制度を見直し"), "travel_rules");
+        assert_eq!(
+            category_of("免税店で使える新しい免税手続きへ"),
+            "travel_rules",
+            "a second, plain 免税 still counts"
+        );
+    }
+
+    #[test]
+    fn visitor_numbers_are_not_a_rule_change() {
+        assert_ne!(
+            category_of("訪日外国人の入国者数、11月は過去最多"),
+            "travel_rules"
+        );
+        assert_ne!(category_of("10月の出入国者数を公表"), "travel_rules");
+        assert_ne!(category_of("出入国者の統計速報"), "travel_rules");
+        assert_eq!(category_of("入国審査の顔認証ゲートを拡大"), "travel_rules");
     }
 
     #[test]

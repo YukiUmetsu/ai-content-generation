@@ -166,6 +166,11 @@
         "visa",
         "tax-free"
       ],
+      "excludeKeywords": [
+        "免税店",
+        "入国者数",
+        "出入国者"
+      ],
       "requiresPrimary": true
     },
     {
