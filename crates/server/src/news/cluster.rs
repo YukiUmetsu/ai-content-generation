@@ -37,8 +37,9 @@ pub struct Story {
     pub items: Vec<String>,
     pub primary_item: Option<String>,
     pub terms: BTreeSet<String>,
-    /// The items split by joins on a URL, a link or a version term. A part
-    /// that reaches the others only through shared names is its own part.
+    /// The items split by joins on a URL, a link or a version term (and,
+    /// with Japanese terms on, three shared terms). A part that reaches the
+    /// others only through fewer shared names is its own part.
     pub strong_parts: Vec<Vec<String>>,
 }
 
@@ -149,6 +150,10 @@ fn has_inner_case(token: &str) -> bool {
     }
     false
 }
+
+/// With Japanese terms on, a pair sharing this many terms (no version term)
+/// joins strongly, like a shared URL.
+const JAPANESE_STRONG_SHARED: u32 = 3;
 
 /// Per-show clustering switches.
 #[derive(Debug, Clone, Copy, Default)]
@@ -337,6 +342,12 @@ pub fn cluster(
     for (&(i, j), &count) in &shared_names {
         if count >= 2 {
             sets.union(i, j);
+        }
+        // A Japanese title yields every kanji or katakana run as a term, so
+        // two shared words (`ホテル`, `オープン`) are weak evidence. They
+        // still group the items, but only three make the join strong.
+        if opts.japanese_terms && count >= JAPANESE_STRONG_SHARED {
+            strong.union(i, j);
         }
     }
 

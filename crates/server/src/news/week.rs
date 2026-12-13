@@ -91,14 +91,14 @@ pub fn category<'a>(c: &Candidate, def: &'a ShowDef) -> &'a CategorySpec {
         .expect("a show with categories declares `other`")
 }
 
-fn enough_in_roles(c: &Candidate, rule: &PublisherRule) -> bool {
-    let hosts: std::collections::BTreeSet<&str> = c
-        .items
-        .iter()
-        .filter(|i| rule.roles.contains(&i.role) && !i.unconfirmed)
-        .map(|i| i.publisher_host.as_str())
-        .collect();
-    u32::try_from(hosts.len()).unwrap_or(u32::MAX) >= rule.at_least
+/// Whether one group of items that may back each other (see
+/// `Candidate::backing_groups`) has `rule.at_least` publishers in the
+/// rule's roles and enough publishers for tier C.
+fn enough_in_roles(c: &Candidate, rule: &PublisherRule, rules: &RankingSpec) -> bool {
+    c.backing_groups().iter().any(|group| {
+        rank::hosts_in_roles(group, &rule.roles) >= rule.at_least
+            && rank::hosts_in_roles(group, &rules.publisher_roles) >= rules.tier_c_min_publishers
+    })
 }
 
 pub fn verdict(c: &Candidate, cat: &CategorySpec, rules: &RankingSpec) -> Verdict {
@@ -110,7 +110,7 @@ pub fn verdict(c: &Candidate, cat: &CategorySpec, rules: &RankingSpec) -> Verdic
     }
     let ranks = tier(c, rules).is_some();
     match &cat.without_primary {
-        Some(rule) if !(enough_in_roles(c, rule) && ranks) => Verdict::Drop,
+        Some(rule) if !(enough_in_roles(c, rule, rules) && ranks) => Verdict::Drop,
         _ if ranks => Verdict::Rank,
         _ => Verdict::Drop,
     }
@@ -606,6 +606,7 @@ mod tests {
             items,
             hn_points_per_hour: None,
             jp_covered: BTreeSet::new(),
+            backing_parts: None,
         }
     }
 
@@ -744,6 +745,210 @@ mod tests {
         assert_eq!(verdict_of(&one), Verdict::Drop);
     }
 
+    const DAY: i64 = 24 * 3600;
+
+    fn on_day(mut item: ClusterItem, day: i64) -> ClusterItem {
+        item.first_seen_at += day * DAY;
+        item
+    }
+
+    /// The verdicts of the stories the show makes from `items`, clustered
+    /// the way the weekly run does (its stop terms, a 10-day window).
+    fn week_verdicts(items: Vec<ClusterItem>) -> Vec<(Vec<String>, Verdict)> {
+        let by_id: std::collections::HashMap<String, ClusterItem> =
+            items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        rank::candidates_of(&by_id, def(), 10 * DAY)
+            .iter()
+            .map(|c| {
+                let ids = c.items.iter().map(|i| i.id.clone()).collect();
+                (ids, verdict_of(c))
+            })
+            .collect()
+    }
+
+    fn assert_none_ranks(items: Vec<ClusterItem>) {
+        let verdicts = week_verdicts(items.clone());
+        assert!(
+            verdicts.iter().all(|(_, v)| *v != Verdict::Rank),
+            "{verdicts:?}"
+        );
+        for one in items {
+            assert_eq!(week_verdicts(vec![one])[0].1, Verdict::Drop);
+        }
+    }
+
+    #[test]
+    fn two_season_2_titles_are_not_one_ranked_story() {
+        assert_none_ranks(vec![
+            on_day(
+                item(
+                    "frieren",
+                    "Frieren Anime Season 2 Reveals New Visual",
+                    "anime_press",
+                    "www.animenewsnetwork.com",
+                    false,
+                ),
+                0,
+            ),
+            on_day(
+                item(
+                    "dandadan",
+                    "Dandadan Anime Season 2 Premieres in July",
+                    "anime_press",
+                    "animecorner.me",
+                    false,
+                ),
+                6,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn generic_english_version_words_are_stop_terms() {
+        let stop: BTreeSet<String> = def()
+            .cluster
+            .stop_terms
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
+        for title in [
+            "Frieren Season 2",
+            "Haneda Terminal 2 opens",
+            "Top 10 onsen towns",
+            "Part 2 of the series",
+            "Blu-ray Vol 2 release",
+            "Episode 12 preview",
+            "Chapter 3 out now",
+            "Day 1 report",
+        ] {
+            assert!(
+                crate::news::cluster::distinctive_terms(title, &stop).is_empty(),
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_generic_japanese_words_do_not_back_a_story() {
+        assert_none_ranks(vec![
+            on_day(
+                item(
+                    "jtb",
+                    "JTB、北海道ツアーを販売",
+                    "trade_press",
+                    "www.traicy.com",
+                    false,
+                ),
+                0,
+            ),
+            on_day(
+                item(
+                    "his",
+                    "HIS、沖縄ツアーを販売",
+                    "trade_press",
+                    "www.travelvoice.jp",
+                    false,
+                ),
+                1,
+            ),
+            on_day(
+                item(
+                    "okinawa",
+                    "沖縄の新ホテル、訪日客向けツアーを販売",
+                    "trade_press",
+                    "yamatogokoro.jp",
+                    false,
+                ),
+                2,
+            ),
+        ]);
+        assert_none_ranks(vec![
+            on_day(
+                item(
+                    "shibuya",
+                    "渋谷に新ホテルがオープン、訪日客を狙う",
+                    "trade_press",
+                    "www.traicy.com",
+                    false,
+                ),
+                0,
+            ),
+            on_day(
+                item(
+                    "umeda",
+                    "梅田に新ホテルがオープン",
+                    "trade_press",
+                    "honichi.com",
+                    false,
+                ),
+                3,
+            ),
+        ]);
+    }
+
+    /// Without any stop term, two shared words still group two items but
+    /// never count as two publishers backing one story.
+    #[test]
+    fn names_alone_group_but_do_not_corroborate() {
+        let mut bare = def().clone();
+        bare.cluster.stop_terms.clear();
+        let items = vec![
+            item(
+                "shibuya",
+                "渋谷に新ホテルがオープン",
+                "trade_press",
+                "www.traicy.com",
+                false,
+            ),
+            on_day(
+                item(
+                    "umeda",
+                    "梅田に新ホテルがオープン",
+                    "trade_press",
+                    "honichi.com",
+                    false,
+                ),
+                1,
+            ),
+        ];
+        let by_id: std::collections::HashMap<String, ClusterItem> =
+            items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        let stories = rank::candidates_of(&by_id, &bare, 10 * DAY);
+        assert_eq!(stories.len(), 1, "two shared words still group");
+        assert_eq!(stories[0].publishers, 1);
+        assert_eq!(tier(&stories[0], &bare.ranking), None);
+    }
+
+    /// The same story told by two publishers, sharing three terms, still
+    /// counts both.
+    #[test]
+    fn three_shared_terms_corroborate() {
+        let items = [
+            item(
+                "a",
+                "京都市、宿泊税を最大1万円に引き上げへ",
+                "trade_press",
+                "www.traicy.com",
+                false,
+            ),
+            on_day(
+                item(
+                    "b",
+                    "京都市の宿泊税、1万円に 来年3月から",
+                    "trade_press",
+                    "www.travelvoice.jp",
+                    false,
+                ),
+                1,
+            ),
+        ];
+        let by_id: std::collections::HashMap<String, ClusterItem> =
+            items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        let stories = rank::candidates_of(&by_id, def(), 10 * DAY);
+        assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].publishers, 2);
+    }
+
     fn cl(key: &str, category: &str) -> Classified {
         Classified {
             candidate: Candidate {
@@ -752,6 +957,7 @@ mod tests {
                 publishers: 0,
                 hn_points_per_hour: None,
                 jp_covered: BTreeSet::new(),
+                backing_parts: None,
             },
             category: category.into(),
         }

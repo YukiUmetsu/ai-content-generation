@@ -105,6 +105,9 @@ pub struct Candidate {
     /// version term. A post that shares only product names with the story is
     /// not coverage of it.
     pub jp_covered: BTreeSet<String>,
+    /// When set, publishers back a story only within one of these groups of
+    /// item ids (the story's strong parts). `None` counts the whole story.
+    pub backing_parts: Option<Vec<BTreeSet<String>>>,
 }
 
 fn is_coverage(item: &ClusterItem, rules: &RankingSpec) -> bool {
@@ -112,7 +115,15 @@ fn is_coverage(item: &ClusterItem, rules: &RankingSpec) -> bool {
 }
 
 impl Candidate {
-    pub fn new(story: Story, by_id: &HashMap<String, ClusterItem>, rules: &RankingSpec) -> Self {
+    /// With `by_part`, publishers are counted within one strong part of the
+    /// story (the primary item's, else the best backed), so items grouped
+    /// only by shared words never add up to two publishers.
+    pub fn new(
+        story: Story,
+        by_id: &HashMap<String, ClusterItem>,
+        rules: &RankingSpec,
+        by_part: bool,
+    ) -> Self {
         let items: Vec<ClusterItem> = story
             .items
             .iter()
@@ -133,12 +144,47 @@ impl Candidate {
                     .map(|i| i.id.clone())
             })
             .collect();
-        Candidate {
+        let backing_parts = by_part.then(|| {
+            story
+                .strong_parts
+                .iter()
+                .map(|part| part.iter().cloned().collect())
+                .collect()
+        });
+        let mut c = Candidate {
             key: story.key,
-            publishers: count_publishers(&items, rules),
+            publishers: 0,
             items,
             hn_points_per_hour: None,
             jp_covered,
+            backing_parts,
+        };
+        c.publishers = c.count_backing_publishers(rules);
+        c
+    }
+
+    /// The groups of items whose publishers may add up: the whole story, or
+    /// each strong part.
+    pub(crate) fn backing_groups(&self) -> Vec<Vec<&ClusterItem>> {
+        match &self.backing_parts {
+            None => vec![self.items.iter().collect()],
+            Some(parts) => parts
+                .iter()
+                .map(|part| self.items.iter().filter(|i| part.contains(&i.id)).collect())
+                .collect(),
+        }
+    }
+
+    /// Publishers of the primary item's group, else of the best backed one.
+    fn count_backing_publishers(&self, rules: &RankingSpec) -> u32 {
+        let groups = self.backing_groups();
+        let count = |group: &Vec<&ClusterItem>| hosts_in_roles(group, &rules.publisher_roles);
+        match self.primary() {
+            Some(primary) => groups
+                .iter()
+                .find(|g| g.iter().any(|i| i.id == primary.id))
+                .map_or(0, count),
+            None => groups.iter().map(count).max().unwrap_or(0),
         }
     }
 
@@ -187,9 +233,15 @@ impl Candidate {
 /// Distinct publisher hosts among the items whose role is a publisher role
 /// of the show. An unconfirmed source does not count.
 pub fn count_publishers(items: &[ClusterItem], rules: &RankingSpec) -> u32 {
+    hosts_in_roles(&items.iter().collect::<Vec<_>>(), &rules.publisher_roles)
+}
+
+/// Distinct hosts among `items` whose role is in `roles`. An unconfirmed
+/// source does not count.
+pub(crate) fn hosts_in_roles(items: &[&ClusterItem], roles: &[String]) -> u32 {
     let hosts: BTreeSet<&str> = items
         .iter()
-        .filter(|i| rules.publisher_roles.contains(&i.role) && !i.unconfirmed)
+        .filter(|i| roles.contains(&i.role) && !i.unconfirmed)
         .map(|i| i.publisher_host.as_str())
         .collect();
     u32::try_from(hosts.len()).unwrap_or(u32::MAX)
@@ -500,15 +552,8 @@ pub(crate) fn prepare(
         cfg.cadence.backlog_seconds(),
     )?;
     let prev_shown = load_prev_shown(conn, &cfg.id, cutoff, cfg.top_n, lookback)?;
-    let stop: BTreeSet<String> = cfg.def.cluster.stop_terms.iter().cloned().collect();
-    let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
-    ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
-    let opts = ClusterOptions {
-        japanese_terms: cfg.def.cluster.japanese_terms,
-    };
-    let mut candidates: Vec<Candidate> = cluster(&ordered, &stop, lookback, opts)
+    let mut candidates: Vec<Candidate> = candidates_of(&items, &cfg.def, lookback)
         .into_iter()
-        .map(|story| Candidate::new(story, &items, rules))
         .filter(|c| eligible(c, &prev_shown, window_start, cutoff))
         .collect();
     order(&mut candidates, rules);
@@ -521,6 +566,25 @@ pub(crate) fn prepare(
         candidates,
         problems,
     })
+}
+
+/// The show's stories from `items`, clustered with its stop terms within
+/// `window` seconds. Unordered and not yet filtered.
+pub(crate) fn candidates_of(
+    items: &HashMap<String, ClusterItem>,
+    def: &ShowDef,
+    window: i64,
+) -> Vec<Candidate> {
+    let stop: BTreeSet<String> = def.cluster.stop_terms.iter().cloned().collect();
+    let mut ordered: Vec<ClusterItem> = items.values().cloned().collect();
+    ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
+    let opts = ClusterOptions {
+        japanese_terms: def.cluster.japanese_terms,
+    };
+    cluster(&ordered, &stop, window, opts)
+        .into_iter()
+        .map(|story| Candidate::new(story, items, &def.ranking, opts.japanese_terms))
+        .collect()
 }
 
 /// The daily list: only stories that rank, at most `MAX_STORIES`.
@@ -751,7 +815,7 @@ mod tests {
         assert_eq!(stories.len(), 1, "fixture must be one story");
         let by_id: HashMap<String, ClusterItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();
-        Candidate::new(stories.into_iter().next().unwrap(), &by_id, ai())
+        Candidate::new(stories.into_iter().next().unwrap(), &by_id, ai(), false)
     }
 
     fn jp() -> &'static RankingSpec {
@@ -768,6 +832,7 @@ mod tests {
             items,
             hn_points_per_hour: None,
             jp_covered: BTreeSet::new(),
+            backing_parts: None,
         }
     }
 
