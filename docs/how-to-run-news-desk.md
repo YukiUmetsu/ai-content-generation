@@ -273,6 +273,8 @@ Jplaunch News 今週のニュース（12月11日）
 
 Some official offices (観光庁, 出入国在留管理庁, 国税庁, 外務省 visa news) publish news lists with no feed. The desk reads the list page every 6 hours, only where `robots.txt` allows it.
 
+A watched page you add under `sources.add` (`"kind": "pageWatch"`) needs a `linkPrefix` on the page's own host, like the built-in ones. Without one, or with one on another host, the config is refused.
+
 - The first read records the links already listed. They are not news.
 - A link that appears later, under the page's own prefix, becomes an item. Its text is stored as plain text.
 - A removed link changes nothing.

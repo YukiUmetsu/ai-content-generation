@@ -231,6 +231,33 @@ pub fn parse(json: &str) -> Result<ShowDef, ShowError> {
     Ok(def)
 }
 
+/// Each source's own checks: a unique id, a declared role and, for a
+/// watched page, a `linkPrefix` on the page's own host. Run on the built-in
+/// files and on a show merged with the creator's added sources.
+pub(crate) fn check_sources(def: &ShowDef) -> Result<(), ShowError> {
+    let declared: HashSet<&str> = def.roles.iter().map(String::as_str).collect();
+    let mut ids = HashSet::new();
+    for source in &def.sources {
+        if !ids.insert(source.id.as_str()) {
+            return Err(ShowError::DuplicateSource(source.id.clone()));
+        }
+        if !declared.contains(source.role.as_str()) {
+            return Err(ShowError::UndeclaredRole {
+                source: source.id.clone(),
+                role: source.role.clone(),
+            });
+        }
+        if source.kind == SourceKind::PageWatch {
+            let own_host = host_of(&source.url);
+            let prefix_host = source.link_prefix.as_deref().and_then(host_of);
+            if own_host.is_none() || own_host != prefix_host {
+                return Err(ShowError::PageWatchPrefix(source.id.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(def: &ShowDef) -> Result<(), ShowError> {
     if def.schema != SCHEMA {
         return Err(ShowError::Invalid(format!(
@@ -258,25 +285,7 @@ fn validate(def: &ShowDef) -> Result<(), ShowError> {
         }
     };
 
-    let mut ids = HashSet::new();
-    for source in &def.sources {
-        if !ids.insert(source.id.as_str()) {
-            return Err(ShowError::DuplicateSource(source.id.clone()));
-        }
-        if !declared.contains(source.role.as_str()) {
-            return Err(ShowError::UndeclaredRole {
-                source: source.id.clone(),
-                role: source.role.clone(),
-            });
-        }
-        if source.kind == SourceKind::PageWatch {
-            let own_host = host_of(&source.url);
-            let prefix_host = source.link_prefix.as_deref().and_then(host_of);
-            if own_host.is_none() || own_host != prefix_host {
-                return Err(ShowError::PageWatchPrefix(source.id.clone()));
-            }
-        }
-    }
+    check_sources(def)?;
 
     let ranking = &def.ranking;
     for role in ranking

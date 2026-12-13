@@ -375,8 +375,9 @@ fn check_show(show: &NewsConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// The sources a creator adds must agree with the built-in ones wherever a
-/// source id is shared between shows.
+/// The sources a creator adds pass the built-in files' own checks (a watched
+/// page needs a `linkPrefix` on its own host) and must agree with the
+/// built-in ones wherever a source id is shared between shows.
 fn check_added_sources(desk: &DeskConfig) -> Result<(), ConfigError> {
     let merged: Vec<ShowDef> = desk
         .shows
@@ -392,6 +393,9 @@ fn check_added_sources(desk: &DeskConfig) -> Result<(), ConfigError> {
             def
         })
         .collect();
+    for (show, def) in desk.shows.iter().zip(&merged) {
+        shows::check_sources(def).map_err(|e| ConfigError::Invalid(format!("{}: {e}", show.id)))?;
+    }
     let refs: Vec<&ShowDef> = merged.iter().collect();
     shows::check_shared(&refs).map_err(|e| ConfigError::Invalid(e.to_string()))
 }
@@ -530,6 +534,34 @@ mod tests {
             matches!(&err, ConfigError::Invalid(m) if m.contains(&ai.id)),
             "{err}"
         );
+    }
+
+    /// V2 with one watched page added to the Jplaunch show.
+    fn v2_with_page_watch(prefix: Option<&str>) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(V2).unwrap();
+        let mut page = serde_json::json!({
+            "id": "added-page", "name": "Added page",
+            "url": "https://www.example.go.jp/news/", "role": "official",
+            "kind": "pageWatch", "language": "ja", "capturePages": true,
+            "pollActiveMinutes": 360, "pollIdleMinutes": 360
+        });
+        if let Some(prefix) = prefix {
+            page["linkPrefix"] = serde_json::json!(prefix);
+        }
+        value["shows"][JPLAUNCH_SHOW]["sources"] = serde_json::json!({ "add": [page] });
+        value.to_string()
+    }
+
+    #[test]
+    fn an_added_page_watch_needs_a_prefix_on_its_own_host() {
+        assert!(load_text(&v2_with_page_watch(Some("https://www.example.go.jp/news/"))).is_ok());
+        for prefix in [None, Some("https://other.example/news/")] {
+            let err = load_text(&v2_with_page_watch(prefix)).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid(m) if m.contains("added-page") && m.contains("linkPrefix")),
+                "{prefix:?}: {err}"
+            );
+        }
     }
 
     #[test]
