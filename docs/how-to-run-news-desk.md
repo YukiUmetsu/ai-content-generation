@@ -145,7 +145,7 @@ From then on, the desk:
 - reads only that chat's button presses;
 - ignores messages from any other chat and never stores them.
 
-To move the desk to another chat, run `pnpm news pair --replace`, then send `/start CODE` from the new chat. The old chat keeps receiving messages until the new chat sends `/start`. A code that is never used changes nothing: the old chat stays paired.
+To move the desk to another chat, run `pnpm news pair --replace`, then send `/start CODE` from the new chat. The old chat keeps receiving messages until the new chat sends `/start`. A code that is never used changes nothing: the old chat stays paired. Buttons work only in the paired chat, so when a new chat pairs mid-week, the open weekly list is sent again to the new chat with the marks chosen so far. Press there from then on. A week that is closed or past its deadline is not sent again.
 
 Two more commands:
 

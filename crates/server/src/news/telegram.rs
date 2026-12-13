@@ -998,7 +998,7 @@ pub fn apply_update(
         return Ok(UpdateEffect::Stale);
     }
     let effect = if let Some(message) = &update.message {
-        message_effect(&tx, &desk, message, now)?
+        message_effect(&tx, desk_cfg, &desk, message, now)?
     } else if let Some(query) = &update.callback_query {
         callback_effect(&tx, desk_cfg, desk.chat_id, query, now)?
     } else {
@@ -1014,6 +1014,7 @@ pub fn apply_update(
 
 fn message_effect(
     conn: &Connection,
+    desk_cfg: &DeskConfig,
     desk: &Desk,
     message: &Message,
     now: i64,
@@ -1031,6 +1032,9 @@ fn message_effect(
                 pairing_code_sha256 = NULL, pairing_expires_at = NULL WHERE id = 1",
             params![chat.id, now],
         )?;
+        if desk.chat_id.is_some_and(|old| old != chat.id) {
+            requeue_open_weeks(conn, desk_cfg, now)?;
+        }
         return Ok(UpdateEffect::Paired);
     }
     Ok(if desk.chat_id == Some(chat.id) {
@@ -1222,6 +1226,30 @@ pub fn week_edit(
     run_id: &str,
     now: i64,
 ) -> Result<Option<(i64, OutgoingMessage)>, NewsError> {
+    let message_id: Option<i64> = conn
+        .query_row(
+            "SELECT telegram_message_id FROM news_telegram_messages
+             WHERE run_id = ?1 AND kind = 'week' AND state = 'sent'",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(message_id) = message_id else {
+        return Ok(None);
+    };
+    Ok(open_week_list(conn, desk_cfg, run_id, now)?.map(|message| (message_id, message)))
+}
+
+/// The weekly list of `run_id` as its selections stand now, or `None` when
+/// the run is not a weekly run of `desk_cfg`, or its selection closed or its
+/// deadline passed.
+fn open_week_list(
+    conn: &Connection,
+    desk_cfg: &DeskConfig,
+    run_id: &str,
+    now: i64,
+) -> Result<Option<OutgoingMessage>, NewsError> {
     let show_id: Option<String> = conn
         .query_row(
             "SELECT show_id FROM news_runs WHERE id = ?1",
@@ -1246,27 +1274,41 @@ pub fn week_edit(
     if closed || now >= run.deadline {
         return Ok(None);
     }
-    let message_id: Option<i64> = conn
-        .query_row(
-            "SELECT telegram_message_id FROM news_telegram_messages
-             WHERE run_id = ?1 AND kind = 'week' AND state = 'sent'",
-            [run_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(message_id) = message_id else {
-        return Ok(None);
-    };
     let sel = week::selections(conn, run_id)?;
-    let message = compose_week(
+    Ok(Some(compose_week(
         &RunId(run_id.to_string()),
         &run.doc,
         cfg,
         run.deadline,
         &sel,
-    );
-    Ok(Some((message_id, message)))
+    )))
+}
+
+/// After pairing a new chat, queues each open weekly list again, as its
+/// selections stand now, so its buttons are in the chat that may press
+/// them. A list still pending goes to the new chat anyway; a closed week or
+/// one past its deadline is left alone.
+fn requeue_open_weeks(conn: &Connection, desk_cfg: &DeskConfig, now: i64) -> Result<(), NewsError> {
+    let run_ids: Vec<String> = conn
+        .prepare(
+            "SELECT run_id FROM news_telegram_messages
+             WHERE kind = 'week' AND state IN ('sent', 'failed') ORDER BY rowid",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for run_id in run_ids {
+        let Some(message) = open_week_list(conn, desk_cfg, &run_id, now)? else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE news_telegram_messages SET body = ?2, state = 'pending', attempts = 0,
+                telegram_message_id = NULL, last_error = NULL, sent_at = NULL,
+                next_attempt_at = NULL, last_error_kind = NULL
+             WHERE run_id = ?1 AND kind = 'week'",
+            params![run_id, body_json(&message)],
+        )?;
+    }
+    Ok(())
 }
 
 /// Picks #1 for the newest ranked run whose deadline passed with no pick,

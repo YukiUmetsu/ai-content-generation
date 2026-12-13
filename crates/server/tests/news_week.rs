@@ -641,6 +641,101 @@ async fn presses_in_one_batch_make_one_edit_with_the_final_marks() {
     assert_eq!(marks_of(text, 5), "動画 –  ショート –", "{text}");
 }
 
+/// `/start CODE` from `chat`, as one `getUpdates` batch.
+fn start_message(update_id: i64, chat: i64, code: &str) -> Value {
+    json!([{"update_id": update_id, "message": {"message_id": 7,
+        "chat": {"id": chat, "type": "private"}, "text": format!("/start {code}")}}])
+}
+
+impl Desk {
+    /// Re-pairs to `chat` at `now` through the bot, then sends what that queued.
+    async fn repair(&self, chat: i64, now: i64) {
+        let code = telegram::start_pairing(&self.conn(), now).unwrap();
+        let offset: i64 = self
+            .conn()
+            .query_row("SELECT update_offset FROM news_telegram", [], |r| r.get(0))
+            .unwrap();
+        self.stub
+            .lock()
+            .unwrap()
+            .updates
+            .push_back(start_message(offset.max(900), chat, &code));
+        let clock = move || now;
+        let step = worker::poll_telegram_once(&self.state, &self.deps, 0, &clock)
+            .await
+            .unwrap();
+        assert_eq!(step, PollStep::Polled(1));
+        let paired: i64 = self
+            .conn()
+            .query_row("SELECT chat_id FROM news_telegram", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(paired, chat);
+        let factory = || Ok(self.conn());
+        telegram::send_pending(&self.deps, TOKEN, &factory, &clock)
+            .await
+            .unwrap();
+    }
+}
+
+/// Re-pairing mid-week moves the open list to the new chat, with the marks
+/// chosen so far, so the creator can keep choosing there.
+#[tokio::test]
+async fn re_pairing_mid_week_sends_the_open_list_to_the_new_chat() {
+    const NEW_CHAT: i64 = 5151;
+    let desk = Desk::new().await;
+    let (run, _) = desk.sent_week().await;
+    desk.press_all(&[format!("w:{run}:4:s")], jst(FRI, 22, 0))
+        .await;
+    desk.repair(NEW_CHAT, jst(FRI, 23, 0)).await;
+    let sent = desk.stub.lock().unwrap().sent.clone();
+    let lists: Vec<&Value> = sent
+        .iter()
+        .filter(|b| b["text"].as_str().unwrap().contains("今週のニュース"))
+        .collect();
+    assert_eq!(lists.len(), 2, "{sent:?}");
+    let moved = lists[1];
+    assert_eq!(moved["chat_id"], NEW_CHAT);
+    let text = moved["text"].as_str().unwrap();
+    assert_eq!(marks_of(text, 4), "動画 ✓  ショート ✓", "{text}");
+    assert!(moved["reply_markup"]["inline_keyboard"].is_array());
+    // A press from the new chat edits the list there.
+    let offset: i64 = desk
+        .conn()
+        .query_row("SELECT update_offset FROM news_telegram", [], |r| r.get(0))
+        .unwrap();
+    desk.stub.lock().unwrap().updates.push_back(json!([{
+        "update_id": offset, "callback_query": {
+        "id": "cb-new", "data": format!("w:{run}:5:k"),
+        "message": {"message_id": 1, "chat": {"id": NEW_CHAT, "type": "private"}}}}]));
+    let clock = || jst(FRI, 23, 30);
+    let step = worker::poll_telegram_once(&desk.state, &desk.deps, 0, &clock)
+        .await
+        .unwrap();
+    assert_eq!(step, PollStep::Polled(1));
+    let edited = desk.edited();
+    let last = edited.last().unwrap();
+    assert_eq!(last["chat_id"], NEW_CHAT);
+    assert_eq!(last["message_id"], sent.len());
+}
+
+/// Re-pairing the same chat, or after the deadline, sends no list again.
+#[tokio::test]
+async fn re_pairing_the_same_chat_or_after_the_deadline_sends_nothing() {
+    let desk = Desk::new().await;
+    desk.sent_week().await;
+    let before = desk.stub.lock().unwrap().sent.len();
+    desk.repair(OWNER, jst(FRI, 23, 0)).await;
+    assert_eq!(desk.stub.lock().unwrap().sent.len(), before);
+    desk.repair(6262, jst(SAT, 9, 30)).await;
+    let sent = desk.stub.lock().unwrap().sent.clone();
+    assert!(
+        sent[before..]
+            .iter()
+            .all(|b| !b["text"].as_str().unwrap().contains("今週のニュース")),
+        "{sent:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_press_and_a_press_after_the_deadline_edit_nothing() {
     let desk = Desk::new().await;
