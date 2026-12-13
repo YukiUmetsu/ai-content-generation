@@ -602,6 +602,7 @@ mod tests {
             canonical_url: Url::parse(&format!("https://{host}/{id}")).unwrap(),
             title: title.into(),
             first_seen_at: 1_800_000_000,
+            published_at: None,
             is_primary: primary,
             links: vec![],
             standalone: true,
@@ -1025,6 +1026,58 @@ mod tests {
         unset.cluster.term_corroboration_hours = None;
         let stories = candidates_for(items, &unset);
         assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].publishers, 2);
+    }
+
+    /// After the Mac was off for days, one poll first sees a whole backlog
+    /// at once. The window then compares when each item was published.
+    #[test]
+    fn a_backlog_seen_in_one_poll_is_timed_by_publication() {
+        let pair = |a_published: Option<i64>, b_published: Option<i64>| {
+            let seen = 1_800_000_000 + 6 * DAY;
+            vec![
+                ClusterItem {
+                    first_seen_at: seen,
+                    published_at: a_published,
+                    ..item(
+                        "a",
+                        "東京タワー、冬のイルミネーション点灯式",
+                        "trade_press",
+                        "www.traicy.com",
+                        false,
+                    )
+                },
+                ClusterItem {
+                    first_seen_at: seen,
+                    published_at: b_published,
+                    ..item(
+                        "b",
+                        "東京タワーのイルミネーション、来年は中止へ",
+                        "trade_press",
+                        "www.travelvoice.jp",
+                        false,
+                    )
+                },
+            ]
+        };
+        let day = |d: i64| Some(1_800_000_000 + d * DAY);
+        // Published 5 days apart: grouped, but each counts alone.
+        let stories = candidates_for(pair(day(0), day(5)), def());
+        assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].publishers, 1);
+        assert_eq!(verdict_of(&stories[0]), Verdict::Drop);
+        // Published 2 days apart: they back each other.
+        let stories = candidates_for(pair(day(3), day(5)), def());
+        assert_eq!(stories[0].publishers, 2);
+        assert_eq!(verdict_of(&stories[0]), Verdict::Rank);
+        // No publication time: first seen together, as before.
+        let stories = candidates_for(pair(None, None), def());
+        assert_eq!(stories[0].publishers, 2);
+        // One unknown: the known one is still timed by its publication.
+        let stories = candidates_for(pair(day(0), None), def());
+        assert_eq!(stories[0].publishers, 1);
+        // A publication time after first seen is not trusted over it.
+        let stories = candidates_for(pair(day(30), day(31)), def());
         assert_eq!(stories[0].publishers, 2);
     }
 

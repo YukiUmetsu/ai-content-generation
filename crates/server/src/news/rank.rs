@@ -418,7 +418,7 @@ fn load_items(
     }
     let mut statement = conn.prepare(
         "SELECT i.id, i.source_id, j.role, i.canonical_url, i.title, i.first_seen_at, i.is_primary,
-                j.standalone, j.unconfirmed, j.keywords_json
+                j.standalone, j.unconfirmed, j.keywords_json, i.published_at
          FROM news_items i
          JOIN news_show_sources j
            ON j.source_id = i.source_id AND j.show_id = ?4 AND j.enabled = 1
@@ -438,6 +438,7 @@ fn load_items(
             r.get::<_, bool>(7)?,
             r.get::<_, bool>(8)?,
             r.get::<_, String>(9)?,
+            r.get::<_, Option<i64>>(10)?,
         ))
     })?;
     let mut items = HashMap::new();
@@ -453,6 +454,7 @@ fn load_items(
             standalone,
             unconfirmed,
             keywords,
+            published_at,
         ) = row?;
         // A mixed source only counts for this show when a keyword names its topic.
         let keywords: Vec<String> = serde_json::from_str(&keywords).unwrap_or_default();
@@ -484,6 +486,7 @@ fn load_items(
                 canonical_url,
                 title,
                 first_seen_at,
+                published_at,
                 is_primary,
                 publisher_host,
                 standalone,
@@ -806,6 +809,7 @@ mod tests {
             canonical_url,
             title: format!("Title {id}"),
             first_seen_at: at,
+            published_at: None,
             is_primary: primary,
             links: vec![],
             standalone: true,
@@ -1014,6 +1018,45 @@ mod tests {
         // The AI show trusts only its listed domains.
         assert!(!primary(AI_SHOW, "x"));
         assert!(primary(AI_SHOW, "y"));
+    }
+
+    #[test]
+    fn loaded_items_carry_their_publication_time() {
+        let conn = setup();
+        add(
+            &conn,
+            "p",
+            "press1",
+            "https://p.example/a",
+            "A",
+            CUTOFF - H,
+            false,
+        );
+        add(
+            &conn,
+            "q",
+            "press1",
+            "https://q.example/a",
+            "B",
+            CUTOFF - H,
+            false,
+        );
+        conn.execute(
+            "UPDATE news_items SET published_at = ?1 WHERE id = 'p'",
+            [CUTOFF - 5 * H],
+        )
+        .unwrap();
+        let def = cfg().def;
+        let items = load_items(
+            &conn,
+            &def,
+            CUTOFF - 24 * H,
+            CUTOFF,
+            Cadence::Daily.backlog_seconds(),
+        )
+        .unwrap();
+        assert_eq!(items["p"].published_at, Some(CUTOFF - 5 * H));
+        assert_eq!(items["q"].published_at, None);
     }
 
     #[test]

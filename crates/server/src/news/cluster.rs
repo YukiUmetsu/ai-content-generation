@@ -21,6 +21,9 @@ pub struct ClusterItem {
     pub canonical_url: Url,
     pub title: String,
     pub first_seen_at: i64,
+    /// The publication time the source gave, if any. Only the
+    /// term-corroboration window reads it (see `ClusterItem::seen_or_published`).
+    pub published_at: Option<i64>,
     pub is_primary: bool,
     pub links: Vec<Url>,
     pub publisher_host: String,
@@ -152,14 +155,25 @@ fn has_inner_case(token: &str) -> bool {
     false
 }
 
+impl ClusterItem {
+    /// When the item's news happened, as far as the desk can tell: its
+    /// publication time when that is earlier than first seen, else first
+    /// seen. One poll after days off first sees a whole backlog at once, so
+    /// first seen alone would put a week of news within one moment.
+    pub fn seen_or_published(&self) -> i64 {
+        self.published_at
+            .map_or(self.first_seen_at, |at| at.min(self.first_seen_at))
+    }
+}
+
 /// Per-show clustering switches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClusterOptions {
     /// Also read kanji and katakana runs of a title as distinctive terms.
     pub japanese_terms: bool,
     /// When set, a join by shared terms is also strong if its two items
-    /// were first seen at most this many seconds apart. Unset, such a join
-    /// only groups.
+    /// happened at most this many seconds apart (`seen_or_published`).
+    /// Unset, such a join only groups.
     pub term_corroboration_secs: Option<i64>,
 }
 
@@ -349,7 +363,10 @@ pub fn cluster(
         // the join backs, beyond it it only groups.
         if let Some(limit) = opts.term_corroboration_secs
             && count >= 2
-            && items[i].first_seen_at.abs_diff(items[j].first_seen_at) <= limit.unsigned_abs()
+            && items[i]
+                .seen_or_published()
+                .abs_diff(items[j].seen_or_published())
+                <= limit.unsigned_abs()
         {
             strong.union(i, j);
         }
@@ -424,6 +441,7 @@ mod tests {
             canonical_url: Url::parse(url).unwrap(),
             title: title.into(),
             first_seen_at: at,
+            published_at: None,
             is_primary: false,
             links: vec![],
             publisher_host: Url::parse(url).unwrap().host_str().unwrap().into(),
