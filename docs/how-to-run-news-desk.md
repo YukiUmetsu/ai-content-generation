@@ -285,7 +285,7 @@ A watched page you add under `sources.add` (`"kind": "pageWatch"`) needs a `link
   - more than half of the listed links are new, and under 20% of the links the previous read listed are still listed (a redesign or a new URL scheme); or
   - the page was last listed longer ago than the show's backlog (7 days for a weekly show, 48 hours for a daily one), for example because the show or the source was off. Its new links may be that old. A `304 Not Modified` answer counts as a listing.
 - A burst of real notices is still news. If six notices appear on a ten-link list while the Mac is off for less than the backlog, the four old ones that stay listed keep it from being a relisting, and the six become items.
-- A relisting is not a failure. The read succeeds, and the time is stored on the source. It shows in two places:
+- A relisting is not a failure. The read succeeds, and the time is stored on the source if the new baseline held a new link that it did not report. A page read after a long gap that lists only links it listed before is not named. A relisting shows in two places:
   - `pnpm news status --show <id>` lists it under 「再取得したページ / Relisted pages」 with the page's name and the time, from the read until the show's next cutoff passes. A normal read in between does not hide it. The API field is `relistedPages` (`[{name, at}]`), left out when empty.
   - The weekly list message and its `pnpm news preview` have the line 「再取得したページ: 観光庁 新着」 for each page that relisted in the week before the cutoff: at most 5 names, the rest counted as 「ほかN件」. The stored week document has it as `relisted`.
 - A notice that appeared in the same read as a relisting is not reported. So check the page by hand after a redesign or a `linkPrefix` edit.

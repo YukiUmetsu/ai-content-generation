@@ -11,7 +11,8 @@
 //! previous listing in view, so it still makes items. A read more than the
 //! source's backlog after the page was last listed (the show was off for a
 //! while) is a new baseline the same way: its new links may be that old.
-//! A 304 counts as a listing, since the page is unchanged.
+//! A 304 counts as a listing, since the page is unchanged. A new baseline
+//! that lists no new link swallowed nothing, so it records no time.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -305,10 +306,14 @@ pub async fn poll_page(
             [&src.id],
         )?;
         store_links(&tx, &src.id, links.iter(), prefix.as_str(), now)?;
-        tx.execute(
-            "UPDATE news_sources SET page_relisted_at = ?2 WHERE id = ?1",
-            params![src.id, now],
-        )?;
+        // The page is named only when the new baseline swallowed links: an
+        // unchanged page read after a gap lost nothing.
+        if !fresh.is_empty() {
+            tx.execute(
+                "UPDATE news_sources SET page_relisted_at = ?2 WHERE id = ?1",
+                params![src.id, now],
+            )?;
+        }
         sources::record_ok(
             &tx,
             &src.id,

@@ -530,3 +530,22 @@ async fn an_unchanged_page_answering_304_stays_listed() {
     assert_eq!(w.poll(1_000 + 9 * DAY).await.unwrap().new_items, 1);
     assert_eq!(w.relisted_at(), None);
 }
+
+#[tokio::test]
+async fn a_page_unchanged_after_a_long_gap_is_not_named_as_relisted() {
+    // The show was off for ten days and the page (no ETag) lists the same
+    // links: nothing was swallowed, so the page is not named.
+    let mut w = Watch::new().await;
+    w.weekly();
+    w.set_page(listing_of(&numbered(0..10, "news")));
+    w.poll(1_000).await.unwrap();
+    let late = 1_000 + 10 * DAY;
+    assert_eq!(w.poll(late).await.unwrap().new_items, 0);
+    assert_eq!(w.relisted_at(), None);
+    assert_eq!(w.source_error(), (0, None));
+    // The read still counts as a listing: a notice after it is news.
+    let mut page = numbered(10..11, "news");
+    page.extend(numbered(0..10, "news"));
+    w.set_page(listing_of(&page));
+    assert_eq!(w.poll(w.next_poll()).await.unwrap().new_items, 1);
+}
