@@ -1067,20 +1067,19 @@ async fn category_spread_holds_in_the_message() {
             ),
         ],
     );
-    // Two publishers back one story only when their titles share three
-    // terms (here 姫路城, ライトアップ and 夜間特別公開); two shared words
-    // group items but do not count as corroboration.
+    // Two publishers, seen within `termCorroborationHours`, back one story
+    // through two shared words (姫路城, ライトアップ).
     desk.set_feed(
         "trade",
         &[(
-            "姫路城で冬のライトアップ、夜間特別公開も",
+            "姫路城で冬のライトアップ",
             "https://www.traicy.com/posts/e2e-himeji",
         )],
     );
     desk.set_feed(
         "english",
         &[(
-            "姫路城ライトアップと夜間特別公開が始まる",
+            "姫路城ライトアップが始まる",
             "https://www.tokyoweekender.com/e2e-himeji",
         )],
     );

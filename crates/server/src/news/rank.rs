@@ -580,10 +580,15 @@ pub(crate) fn candidates_of(
     ordered.sort_by(|a, b| (a.first_seen_at, &a.id).cmp(&(b.first_seen_at, &b.id)));
     let opts = ClusterOptions {
         japanese_terms: def.cluster.japanese_terms,
+        term_corroboration_secs: def
+            .cluster
+            .term_corroboration_hours
+            .map(|hours| i64::from(hours) * 3600),
     };
+    let by_part = opts.term_corroboration_secs.is_some();
     cluster(&ordered, &stop, window, opts)
         .into_iter()
-        .map(|story| Candidate::new(story, items, &def.ranking, opts.japanese_terms))
+        .map(|story| Candidate::new(story, items, &def.ranking, by_part))
         .collect()
 }
 

@@ -59,7 +59,15 @@ pub struct ClusterSpec {
     pub japanese_terms: bool,
     #[serde(default)]
     pub stop_terms: Vec<String>,
+    /// With Japanese terms on: items joined by shared terms back each other
+    /// (count as one story's publishers) only when first seen within this
+    /// many hours of each other. Unset, every join backs, as before.
+    #[serde(default)]
+    pub term_corroboration_hours: Option<u32>,
 }
+
+/// The longest `termCorroborationHours`: a week.
+const MAX_TERM_CORROBORATION_HOURS: u32 = 168;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -286,6 +294,18 @@ fn validate(def: &ShowDef) -> Result<(), ShowError> {
     };
 
     check_sources(def)?;
+    if let Some(hours) = def.cluster.term_corroboration_hours {
+        if !def.cluster.japanese_terms {
+            return Err(ShowError::Invalid(
+                "cluster.termCorroborationHours needs japaneseTerms".into(),
+            ));
+        }
+        if !(1..=MAX_TERM_CORROBORATION_HOURS).contains(&hours) {
+            return Err(ShowError::Invalid(format!(
+                "cluster.termCorroborationHours must be 1 to {MAX_TERM_CORROBORATION_HOURS}"
+            )));
+        }
+    }
 
     let ranking = &def.ranking;
     for role in ranking
@@ -608,6 +628,35 @@ mod tests {
             parse(&value.to_string()),
             Err(ShowError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn term_corroboration_hours_are_checked() {
+        for bad in [0, 169] {
+            let mut value: serde_json::Value = serde_json::from_str(&jp_json()).unwrap();
+            value["cluster"]["termCorroborationHours"] = bad.into();
+            assert!(
+                matches!(parse(&value.to_string()), Err(ShowError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        // Only a show that reads Japanese terms may set it.
+        let mut value: serde_json::Value = serde_json::from_str(&ai_json()).unwrap();
+        value["cluster"]["termCorroborationHours"] = 72.into();
+        assert!(matches!(
+            parse(&value.to_string()),
+            Err(ShowError::Invalid(_))
+        ));
+        let mut value: serde_json::Value = serde_json::from_str(&jp_json()).unwrap();
+        value["cluster"]["termCorroborationHours"] = 168.into();
+        assert!(parse(&value.to_string()).is_ok());
+        assert_eq!(
+            builtin_show(AI_SHOW)
+                .unwrap()
+                .cluster
+                .term_corroboration_hours,
+            None
+        );
     }
 
     fn with_selection(field: &str, value: u8, also: Option<(&str, u8)>) -> String {

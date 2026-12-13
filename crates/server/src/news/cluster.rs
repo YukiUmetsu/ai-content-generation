@@ -38,8 +38,9 @@ pub struct Story {
     pub primary_item: Option<String>,
     pub terms: BTreeSet<String>,
     /// The items split by joins on a URL, a link or a version term (and,
-    /// with Japanese terms on, three shared terms). A part that reaches the
-    /// others only through fewer shared names is its own part.
+    /// with `term_corroboration_secs`, shared terms within that time). A
+    /// part that reaches the others only through other shared names is its
+    /// own part.
     pub strong_parts: Vec<Vec<String>>,
 }
 
@@ -151,15 +152,15 @@ fn has_inner_case(token: &str) -> bool {
     false
 }
 
-/// With Japanese terms on, a pair sharing this many terms (no version term)
-/// joins strongly, like a shared URL.
-const JAPANESE_STRONG_SHARED: u32 = 3;
-
 /// Per-show clustering switches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClusterOptions {
     /// Also read kanji and katakana runs of a title as distinctive terms.
     pub japanese_terms: bool,
+    /// When set, a join by shared terms is also strong if its two items
+    /// were first seen at most this many seconds apart. Unset, such a join
+    /// only groups.
+    pub term_corroboration_secs: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -343,10 +344,13 @@ pub fn cluster(
         if count >= 2 {
             sets.union(i, j);
         }
-        // A Japanese title yields every kanji or katakana run as a term, so
-        // two shared words (`ホテル`, `オープン`) are weak evidence. They
-        // still group the items, but only three make the join strong.
-        if opts.japanese_terms && count >= JAPANESE_STRONG_SHARED {
+        // Coverage of one event clusters in time; two titles that share
+        // words days apart are more likely two events. Within the limit
+        // the join backs, beyond it it only groups.
+        if let Some(limit) = opts.term_corroboration_secs
+            && count >= 2
+            && items[i].first_seen_at.abs_diff(items[j].first_seen_at) <= limit.unsigned_abs()
+        {
             strong.union(i, j);
         }
     }
@@ -441,6 +445,7 @@ mod tests {
 
     const JP_ON: ClusterOptions = ClusterOptions {
         japanese_terms: true,
+        term_corroboration_secs: None,
     };
 
     #[test]
@@ -485,6 +490,31 @@ mod tests {
         );
         let s = cluster(&items, &stop(&[]), WINDOW, JP_ON);
         assert_eq!(s[0].strong_parts.len(), 2, "names alone are not strong");
+    }
+
+    #[test]
+    fn shared_terms_are_strong_only_within_the_corroboration_time() {
+        let timed = ClusterOptions {
+            term_corroboration_secs: Some(150),
+            ..JP_ON
+        };
+        let at = |b_at| {
+            vec![
+                item("a", "https://a.example/1", "京都市が宿泊税を引き上げ", 100),
+                item(
+                    "b",
+                    "https://b.example/2",
+                    "宿泊税、京都市で最大1万円に",
+                    b_at,
+                ),
+            ]
+        };
+        let near = cluster(&at(250), &stop(&[]), WINDOW, timed);
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].strong_parts.len(), 1, "within the time: strong");
+        let far = cluster(&at(251), &stop(&[]), WINDOW, timed);
+        assert_eq!(far.len(), 1, "still one story");
+        assert_eq!(far[0].strong_parts.len(), 2, "beyond the time: names only");
     }
 
     #[test]

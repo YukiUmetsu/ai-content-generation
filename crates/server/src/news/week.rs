@@ -927,10 +927,111 @@ mod tests {
         ]);
     }
 
-    /// Without any stop term, two shared words still group two items but
-    /// never count as two publishers backing one story.
+    /// The candidates of `items`, clustered as the weekly run does, for `show`.
+    fn candidates_for(items: Vec<ClusterItem>, show: &ShowDef) -> Vec<Candidate> {
+        let by_id: std::collections::HashMap<String, ClusterItem> =
+            items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        rank::candidates_of(&by_id, show, 10 * DAY)
+    }
+
+    /// Two outlets telling one event in their own words often share only
+    /// its name and what happened. Seen within the show's
+    /// `termCorroborationHours`, they back each other and the story ranks.
     #[test]
-    fn names_alone_group_but_do_not_corroborate() {
+    fn two_outlets_on_one_event_within_72_hours_corroborate() {
+        assert_eq!(def().cluster.term_corroboration_hours, Some(72));
+        let pairs = [
+            (
+                ("姫路城で冬のライトアップ", "trade_press", "www.traicy.com"),
+                (
+                    "姫路城ライトアップが始まる",
+                    "english_press",
+                    "www.tokyoweekender.com",
+                ),
+                1,
+            ),
+            (
+                (
+                    "JR東日本、新幹線の運賃を値上げ",
+                    "trade_press",
+                    "www.traicy.com",
+                ),
+                (
+                    "JR東日本が運賃改定を申請、新幹線も対象",
+                    "trade_press",
+                    "www.travelvoice.jp",
+                ),
+                2,
+            ),
+            (
+                (
+                    "『葬送のフリーレン』第2期、2026年1月より放送開始！PV第2弾公開",
+                    "anime_press",
+                    "animeanime.jp",
+                ),
+                (
+                    "TVアニメ『葬送のフリーレン』第2期の放送日が決定",
+                    "anime_press",
+                    "natalie.mu",
+                ),
+                3,
+            ),
+        ];
+        for ((a, a_role, a_host), (b, b_role, b_host), days) in pairs {
+            let items = vec![
+                item("a", a, a_role, a_host, false),
+                // Just inside 72 hours at three days.
+                ClusterItem {
+                    first_seen_at: 1_800_000_000 + days * DAY - i64::from(days == 3),
+                    ..item("b", b, b_role, b_host, false)
+                },
+            ];
+            let stories = candidates_for(items, def());
+            assert_eq!(stories.len(), 1, "{a} / {b}");
+            assert_eq!(stories[0].publishers, 2, "{a} / {b}");
+            assert_eq!(verdict_of(&stories[0]), Verdict::Rank, "{a} / {b}");
+        }
+    }
+
+    /// Two shared words still group items seen days apart, but the older
+    /// one is a different event: the two never back each other.
+    #[test]
+    fn shared_words_days_apart_group_but_do_not_corroborate() {
+        let items = vec![
+            item(
+                "a",
+                "京都市、宿泊税の引き上げを検討",
+                "trade_press",
+                "www.traicy.com",
+                false,
+            ),
+            on_day(
+                item(
+                    "b",
+                    "京都市の宿泊税、来年から変更",
+                    "trade_press",
+                    "www.travelvoice.jp",
+                    false,
+                ),
+                5,
+            ),
+        ];
+        let stories = candidates_for(items.clone(), def());
+        assert_eq!(stories.len(), 1, "two shared words still group");
+        assert_eq!(stories[0].publishers, 1);
+        assert_ne!(verdict_of(&stories[0]), Verdict::Rank);
+        // A show that leaves the setting unset counts the whole story.
+        let mut unset = def().clone();
+        unset.cluster.term_corroboration_hours = None;
+        let stories = candidates_for(items, &unset);
+        assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].publishers, 2);
+    }
+
+    /// Generic words are stop terms, so without them two titles from one
+    /// day group, and corroborate, as one story.
+    #[test]
+    fn without_stop_terms_generic_words_would_corroborate() {
         let mut bare = def().clone();
         bare.cluster.stop_terms.clear();
         let items = vec![
@@ -941,23 +1042,22 @@ mod tests {
                 "www.traicy.com",
                 false,
             ),
-            on_day(
-                item(
-                    "umeda",
-                    "梅田に新ホテルがオープン",
-                    "trade_press",
-                    "honichi.com",
-                    false,
-                ),
-                1,
+            item(
+                "umeda",
+                "梅田に新ホテルがオープン",
+                "trade_press",
+                "honichi.com",
+                false,
             ),
         ];
-        let by_id: std::collections::HashMap<String, ClusterItem> =
-            items.into_iter().map(|i| (i.id.clone(), i)).collect();
-        let stories = rank::candidates_of(&by_id, &bare, 10 * DAY);
-        assert_eq!(stories.len(), 1, "two shared words still group");
-        assert_eq!(stories[0].publishers, 1);
-        assert_eq!(tier(&stories[0], &bare.ranking), None);
+        let stories = candidates_for(items.clone(), &bare);
+        assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].publishers, 2);
+        assert_eq!(
+            candidates_for(items, def()).len(),
+            2,
+            "the stop terms split them"
+        );
     }
 
     /// The same story told by two publishers, sharing three terms, still

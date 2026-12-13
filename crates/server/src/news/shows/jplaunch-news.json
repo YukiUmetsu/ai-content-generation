@@ -17,6 +17,7 @@
   "signals": [],
   "cluster": {
     "japaneseTerms": true,
+    "termCorroborationHours": 72,
     "stopTerms": [
       "発表",
       "開始",
