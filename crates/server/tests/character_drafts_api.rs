@@ -57,7 +57,7 @@ async fn drafts_persist_across_restart_are_immutable_and_scoped_to_a_project() {
     let path = dir.path().join("contentgen.sqlite");
     let mut db = db::open(&path).unwrap();
     db::migrate(&mut db).unwrap();
-    let app = build_router(AppState::new(path.clone()));
+    let app = build_router(AppState::isolated(path.clone()));
     let url = "/api/character-drafts?projectId=project-local&characterId=pip&revision=v1";
     let original = zip_fixture(1);
     assert_eq!(
@@ -118,7 +118,7 @@ async fn drafts_persist_across_restart_are_immutable_and_scoped_to_a_project() {
         StatusCode::CONFLICT
     );
 
-    let restarted = build_router(AppState::new(path));
+    let restarted = build_router(AppState::isolated(path));
     let (listed, rows, _) = call(
         &restarted,
         Method::GET,
@@ -186,7 +186,7 @@ async fn imports_enforce_loopback_origin_mime_body_limit_and_safe_metadata() {
     let path = dir.path().join("contentgen.sqlite");
     let mut db = db::open(&path).unwrap();
     db::migrate(&mut db).unwrap();
-    let app = build_router(AppState::new(path));
+    let app = build_router(AppState::isolated(path));
     let url = "/api/character-drafts?projectId=project-local&characterId=pip&revision=v1";
     let original = zip_fixture(1);
     assert_eq!(
@@ -281,7 +281,7 @@ async fn newest_character_revision_is_first_even_when_saved_in_the_same_second()
     let path = dir.path().join("contentgen.sqlite");
     let mut db = db::open(&path).unwrap();
     db::migrate(&mut db).unwrap();
-    let app = build_router(AppState::new(path));
+    let app = build_router(AppState::isolated(path));
     let mut ids = Vec::new();
     for revision in ["v1", "v2", "v3"] {
         let url = format!(

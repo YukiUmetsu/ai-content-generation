@@ -15,7 +15,7 @@ fn setup() -> (tempfile::TempDir, axum::Router) {
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
     drop(connection);
-    (dir, build_router(AppState::new(path)))
+    (dir, build_router(AppState::isolated(path)))
 }
 
 async fn call(

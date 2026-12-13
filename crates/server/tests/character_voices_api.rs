@@ -86,7 +86,7 @@ async fn character_voice_bindings_survive_restart_are_versioned_and_draft_scoped
     let path = temp.path().join("contentgen.sqlite");
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(path.clone()));
+    let app = build_router(AppState::isolated(path.clone()));
     let pip = create_draft(&app, "project-a", "pip").await;
     let quill = create_draft(&app, "project-a", "quill").await;
     let other = create_draft(&app, "project-b", "pip").await;
@@ -130,7 +130,7 @@ async fn character_voice_bindings_survive_restart_are_versioned_and_draft_scoped
     .await;
     assert_eq!(updated.0, StatusCode::OK);
     assert_eq!(updated.1["revision"], 2);
-    let reopened = build_router(AppState::new(path));
+    let reopened = build_router(AppState::isolated(path));
     assert_eq!(
         voices(&reopened, Method::GET, "project-a", json!({}), false, None)
             .await
@@ -177,7 +177,7 @@ async fn character_voices_refuse_forged_drafts_duplicate_assignments_and_cross_o
     let path = temp.path().join("contentgen.sqlite");
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(path));
+    let app = build_router(AppState::isolated(path));
     let pip = create_draft(&app, "project-a", "pip").await;
     let valid = registry("project-a", &pip);
     let mut duplicate = valid.clone();

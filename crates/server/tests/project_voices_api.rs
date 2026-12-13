@@ -47,7 +47,7 @@ async fn project_voice_favorites_survive_reopen_reject_stale_writes_and_isolate_
     let path = dir.path().join("contentgen.sqlite");
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(path.clone()));
+    let app = build_router(AppState::isolated(path.clone()));
     let empty = call(&app, Method::GET, "project-a", json!({}), false, None).await;
     assert_eq!(
         empty,
@@ -90,7 +90,7 @@ async fn project_voice_favorites_survive_reopen_reject_stale_writes_and_isolate_
     assert_eq!(changed.1["library"]["voices"][0]["voiceId"], "secondary");
 
     // The state is disk-owned, not a previous router instance's process memory.
-    let reopened = build_router(AppState::new(path));
+    let reopened = build_router(AppState::isolated(path));
     let loaded = call(&reopened, Method::GET, "project-a", json!({}), false, None).await;
     assert_eq!(loaded.1, changed.1);
     assert_eq!(
@@ -133,7 +133,7 @@ async fn project_voices_validate_tags_revision_and_browser_origin_without_mutati
     let path = dir.path().join("contentgen.sqlite");
     let mut connection = db::open(&path).unwrap();
     db::migrate(&mut connection).unwrap();
-    let app = build_router(AppState::new(path));
+    let app = build_router(AppState::isolated(path));
     let original = library("p1");
     for altered in [
         json!({"schemaVersion":2,"projectId":"p1","voices":[]}),

@@ -53,7 +53,7 @@ async fn scene_cast_is_revisioned_source_scoped_and_survives_server_restart() {
     let project = "production-aaaaaaaaaaaaaaaaaaaaaaaa";
     let source = "a".repeat(64);
     let alternate = "b".repeat(64);
-    let app = build_router(AppState::new(path.clone()));
+    let app = build_router(AppState::isolated(path.clone()));
     assert_eq!(
         call(&app, Method::GET, project, &source, json!({}), false, None)
             .await
@@ -109,7 +109,7 @@ async fn scene_cast_is_revisioned_source_scoped_and_survives_server_restart() {
     .await;
     assert_eq!(updated.0, StatusCode::OK);
     assert_eq!(updated.1["revision"], 2);
-    let reopened = build_router(AppState::new(path));
+    let reopened = build_router(AppState::isolated(path));
     assert_eq!(
         call(
             &reopened,
@@ -160,7 +160,7 @@ async fn scene_cast_rejects_invalid_voice_duplicate_shots_mismatched_source_and_
     let path = dir.path().join("contentgen.sqlite");
     let mut database = db::open(&path).unwrap();
     db::migrate(&mut database).unwrap();
-    let app = build_router(AppState::new(path));
+    let app = build_router(AppState::isolated(path));
     let source = "c".repeat(64);
     let project = "project-one";
     let original = cast(project, &source);

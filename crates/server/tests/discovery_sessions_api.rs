@@ -39,7 +39,7 @@ async fn session_and_production_api_preserve_scope_and_return_expected_shapes() 
     let path = dir.path().join("contentgen.sqlite");
     let mut conn = db::open(&path).unwrap();
     db::migrate(&mut conn).unwrap();
-    let router = build_router(AppState::new(path.clone()));
+    let router = build_router(AppState::isolated(path.clone()));
     for project in ["brand-one", "brand-two"] {
         let (code, _) = call(
             &router,
@@ -328,7 +328,7 @@ async fn missing_market_backfill_endpoint_requires_local_header_and_is_idempoten
     )
     .unwrap();
 
-    let router = build_router(AppState::new(path));
+    let router = build_router(AppState::isolated(path));
     let endpoint = format!(
         "/api/research/discovery/projects/brand-one/sessions/{}/market/backfill",
         session.id

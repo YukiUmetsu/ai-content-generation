@@ -1,17 +1,20 @@
 //! Provider credentials stay in the operating system's secure store.
 //! No readback HTTP endpoint, database column or browser-persistent copy exists.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
 const YOUTUBE_ENV: &str = "CONTENTGEN_YOUTUBE_API_KEY";
 const FISH_ENV: &str = "FISH_AUDIO_API_KEY";
+const TELEGRAM_ENV: &str = "CONTENTGEN_TELEGRAM_BOT_TOKEN";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     Youtube,
     Fish,
+    Telegram,
 }
 
 impl ProviderId {
@@ -19,6 +22,7 @@ impl ProviderId {
         match value {
             "youtube" => Some(Self::Youtube),
             "fish" => Some(Self::Fish),
+            "telegram" => Some(Self::Telegram),
             _ => None,
         }
     }
@@ -27,6 +31,7 @@ impl ProviderId {
         match self {
             Self::Youtube => "youtube",
             Self::Fish => "fish",
+            Self::Telegram => "telegram",
         }
     }
 }
@@ -71,6 +76,7 @@ pub struct ProviderCredentials {
     store: Arc<dyn CredentialStore>,
     env_key: Option<Arc<str>>,
     fish_env: Option<Arc<str>>,
+    telegram_env: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for ProviderCredentials {
@@ -79,6 +85,7 @@ impl std::fmt::Debug for ProviderCredentials {
             .field("store", &"native/injected")
             .field("env_fallback_configured", &self.env_key.is_some())
             .field("fish_env_configured", &self.fish_env.is_some())
+            .field("telegram_env_configured", &self.telegram_env.is_some())
             .finish()
     }
 }
@@ -90,7 +97,15 @@ impl ProviderCredentials {
             std::env::var(YOUTUBE_ENV).ok(),
         );
         credentials.fish_env = Self::clean_env(std::env::var(FISH_ENV).ok());
+        credentials.telegram_env = Self::clean_env(std::env::var(TELEGRAM_ENV).ok());
         credentials
+    }
+
+    /// Credentials backed by an empty in-memory store with no environment
+    /// fallback. Tests use this so they never reach the OS Keychain or depend
+    /// on the developer's shell variables.
+    pub fn isolated() -> Self {
+        Self::new(Arc::new(MemoryCredentialStore::default()), None)
     }
 
     fn clean_env(value: Option<String>) -> Option<Arc<str>> {
@@ -104,6 +119,7 @@ impl ProviderCredentials {
                 .filter(|value| !value.trim().is_empty())
                 .map(Arc::from),
             fish_env: None,
+            telegram_env: None,
         }
     }
 
@@ -111,6 +127,7 @@ impl ProviderCredentials {
         match provider {
             ProviderId::Youtube => self.env_key.as_ref(),
             ProviderId::Fish => self.fish_env.as_ref(),
+            ProviderId::Telegram => self.telegram_env.as_ref(),
         }
     }
 
@@ -181,6 +198,31 @@ impl ProviderCredentials {
     }
 }
 
+/// In-memory credential store for tests and fixtures.
+#[derive(Debug, Default)]
+pub struct MemoryCredentialStore {
+    keys: Mutex<HashMap<ProviderId, String>>,
+}
+
+impl CredentialStore for MemoryCredentialStore {
+    fn read(&self, provider: ProviderId) -> Result<Option<String>, CredentialError> {
+        let keys = self.keys.lock().map_err(|_| CredentialError::Other)?;
+        Ok(keys.get(&provider).cloned())
+    }
+
+    fn put(&self, provider: ProviderId, key: &str) -> Result<(), CredentialError> {
+        let mut keys = self.keys.lock().map_err(|_| CredentialError::Other)?;
+        keys.insert(provider, key.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, provider: ProviderId) -> Result<(), CredentialError> {
+        let mut keys = self.keys.lock().map_err(|_| CredentialError::Other)?;
+        keys.remove(&provider);
+        Ok(())
+    }
+}
+
 struct SystemCredentialStore;
 
 #[cfg(target_os = "macos")]
@@ -193,6 +235,7 @@ mod native {
         match provider {
             ProviderId::Youtube => "youtube-data-api-v3",
             ProviderId::Fish => "fish-audio-api",
+            ProviderId::Telegram => "telegram-bot-token",
         }
     }
 

@@ -143,7 +143,7 @@ mod tests {
         .unwrap();
         drop(db);
 
-        let state = AppState::new(&path);
+        let state = AppState::isolated(&path);
         let handle = spawn(state.clone());
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -242,7 +242,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let state = AppState::new(&path);
+        let state = AppState::isolated(&path);
         assert_eq!(recover_once(&state).unwrap(), 1);
         assert_eq!(
             recover_once(&state).unwrap(),

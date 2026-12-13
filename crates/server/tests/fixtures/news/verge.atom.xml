@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>The Verge - AI</title>
+  <id>tag:example.com,2026:verge-ai</id>
+  <updated>2026-12-09T20:00:00Z</updated>
+  <link href="https://www.theverge.com/ai-artificial-intelligence"/>
+  <entry>
+    <title>Chatbots get a new rival</title>
+    <id>tag:example.com,2026:verge-1</id>
+    <link rel="alternate" href="https://www.theverge.com/2026/12/9/chatbots-rival"/>
+    <updated>2026-12-09T19:00:00Z</updated>
+    <summary>A startup launches a rival.</summary>
+  </entry>
+  <entry>
+    <title>Regulators weigh in</title>
+    <id>tag:example.com,2026:verge-2</id>
+    <link rel="alternate" href="https://www.theverge.com/2026/12/9/regulators"/>
+    <updated>2026-12-09T18:00:00Z</updated>
+    <summary>Officials publish a notice.</summary>
+  </entry>
+  <entry>
+    <title>Third story</title>
+    <id>tag:example.com,2026:verge-3</id>
+    <link rel="alternate" href="https://www.theverge.com/2026/12/9/third"/>
+    <updated>2026-12-09T17:00:00Z</updated>
+    <summary>Third summary.</summary>
+  </entry>
+</feed>

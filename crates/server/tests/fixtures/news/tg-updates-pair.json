@@ -1,0 +1,35 @@
+{
+  "ok": true,
+  "result": [
+    {
+      "update_id": 500,
+      "message": {
+        "message_id": 1,
+        "date": 1800000000,
+        "from": {"id": 9001, "is_bot": false, "first_name": "Group", "username": "group_member"},
+        "chat": {"id": -100123, "type": "group", "title": "Some group"},
+        "text": "/start K7QX2M9P"
+      }
+    },
+    {
+      "update_id": 501,
+      "message": {
+        "message_id": 2,
+        "date": 1800000000,
+        "from": {"id": 4242, "is_bot": false, "first_name": "Creator", "username": "creator_handle"},
+        "chat": {"id": 4242, "type": "private", "first_name": "Creator"},
+        "text": "/start K7QX2M9P"
+      }
+    },
+    {
+      "update_id": 502,
+      "message": {
+        "message_id": 3,
+        "date": 1800000000,
+        "from": {"id": 5151, "is_bot": false, "first_name": "Late"},
+        "chat": {"id": 5151, "type": "private", "first_name": "Late"},
+        "text": "/start K7QX2M9P"
+      }
+    }
+  ]
+}

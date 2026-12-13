@@ -10,7 +10,7 @@ fn setup() -> (tempfile::TempDir, axum::Router) {
     let path = dir.path().join("api.sqlite3");
     let mut conn = db::open(&path).unwrap();
     db::migrate(&mut conn).unwrap();
-    (dir, build_router(AppState::new(path)))
+    (dir, build_router(AppState::isolated(path)))
 }
 async fn call(
     router: &axum::Router,

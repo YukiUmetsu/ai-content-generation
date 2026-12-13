@@ -1,0 +1,11 @@
+{
+  "schema": "news-desk-config/v1",
+  "enabled": false,
+  "showName": "Example AI news",
+  "creatorTimeZone": "America/Chicago",
+  "cutoffJst": "04:00",
+  "pickDeadlineJst": "06:00",
+  "topN": 3,
+  "activeWindowJst": { "start": "00:00", "end": "04:00" },
+  "sources": { "disable": [], "add": [] }
+}

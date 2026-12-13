@@ -16,7 +16,7 @@ fn setup(seed: bool) -> (tempfile::TempDir, axum::Router) {
         db.execute_batch(SEED_SQL).unwrap();
     }
     drop(db);
-    (directory, build_router(AppState::new(path)))
+    (directory, build_router(AppState::isolated(path)))
 }
 
 async fn get(router: &axum::Router, path: &str) -> (StatusCode, Option<Value>) {

@@ -1,0 +1,332 @@
+{
+ "_comment": "Trimmed from the e-Gov law API v2 response for 著作権法 (law_data/345AC0000000048?response_format=json, fetched 2026-12-10). Japanese statutes are not copyrighted (著作権法 第13条). Only the path to Article 30_4 and the first supplementary-provision article are kept.",
+ "attached_files_info": null,
+ "law_info": {
+  "law_type": "Act",
+  "law_id": "345AC0000000048",
+  "law_num": "昭和四十五年法律第四十八号",
+  "law_num_era": "Showa",
+  "law_num_year": 45,
+  "law_num_type": "Act",
+  "law_num_num": "048",
+  "promulgation_date": "1970-05-06"
+ },
+ "revision_info": {
+  "law_revision_id": "345AC0000000048_20260624_508AC0000000048",
+  "law_type": "Act",
+  "law_title": "著作権法",
+  "updated": "2026-06-24T10:30:12+09:00",
+  "amendment_enforcement_date": "2026-06-24"
+ },
+ "law_full_text": {
+  "tag": "Law",
+  "attr": {
+   "Lang": "ja",
+   "Era": "Showa",
+   "Year": "45",
+   "Num": "048",
+   "PromulgateMonth": "05",
+   "PromulgateDay": "06",
+   "LawType": "Act"
+  },
+  "children": [
+   {
+    "tag": "LawNum",
+    "attr": {},
+    "children": [
+     "昭和四十五年法律第四十八号"
+    ]
+   },
+   {
+    "tag": "LawBody",
+    "attr": {},
+    "children": [
+     {
+      "tag": "LawTitle",
+      "attr": {
+       "Kana": "ちょさくけんほう",
+       "Abbrev": "",
+       "AbbrevKana": ""
+      },
+      "children": [
+       "著作権法"
+      ]
+     },
+     {
+      "tag": "MainProvision",
+      "attr": {},
+      "children": [
+       {
+        "tag": "Chapter",
+        "attr": {
+         "Num": "2"
+        },
+        "children": [
+         {
+          "tag": "ChapterTitle",
+          "attr": {},
+          "children": [
+           "第二章　著作者の権利"
+          ]
+         },
+         {
+          "tag": "Section",
+          "attr": {
+           "Num": "3"
+          },
+          "children": [
+           {
+            "tag": "SectionTitle",
+            "attr": {},
+            "children": [
+             "第三節　権利の内容"
+            ]
+           },
+           {
+            "tag": "Subsection",
+            "attr": {
+             "Num": "5"
+            },
+            "children": [
+             {
+              "tag": "SubsectionTitle",
+              "attr": {},
+              "children": [
+               "第五款　著作権の制限"
+              ]
+             },
+             {
+              "tag": "Article",
+              "attr": {
+               "Num": "30_4"
+              },
+              "children": [
+               {
+                "tag": "ArticleCaption",
+                "attr": {},
+                "children": [
+                 "（著作物に表現された思想又は感情の享受を目的としない利用）"
+                ]
+               },
+               {
+                "tag": "ArticleTitle",
+                "attr": {},
+                "children": [
+                 "第三十条の四"
+                ]
+               },
+               {
+                "tag": "Paragraph",
+                "attr": {
+                 "Num": "1"
+                },
+                "children": [
+                 {
+                  "tag": "ParagraphNum",
+                  "attr": {},
+                  "children": []
+                 },
+                 {
+                  "tag": "ParagraphSentence",
+                  "attr": {},
+                  "children": [
+                   {
+                    "tag": "Sentence",
+                    "attr": {
+                     "Function": "main",
+                     "Num": "1",
+                     "WritingMode": "vertical"
+                    },
+                    "children": [
+                     "著作物は、次に掲げる場合その他の当該著作物に表現された思想又は感情を自ら享受し又は他人に享受させることを目的としない場合には、その必要と認められる限度において、いずれの方法によるかを問わず、利用することができる。"
+                    ]
+                   },
+                   {
+                    "tag": "Sentence",
+                    "attr": {
+                     "Function": "proviso",
+                     "Num": "2",
+                     "WritingMode": "vertical"
+                    },
+                    "children": [
+                     "ただし、当該著作物の種類及び用途並びに当該利用の態様に照らし著作権者の利益を不当に害することとなる場合は、この限りでない。"
+                    ]
+                   }
+                  ]
+                 },
+                 {
+                  "tag": "Item",
+                  "attr": {
+                   "Num": "1"
+                  },
+                  "children": [
+                   {
+                    "tag": "ItemTitle",
+                    "attr": {},
+                    "children": [
+                     "一"
+                    ]
+                   },
+                   {
+                    "tag": "ItemSentence",
+                    "attr": {},
+                    "children": [
+                     {
+                      "tag": "Sentence",
+                      "attr": {
+                       "Num": "1",
+                       "WritingMode": "vertical"
+                      },
+                      "children": [
+                       "著作物の録音、録画その他の利用に係る技術の開発又は実用化のための試験の用に供する場合"
+                      ]
+                     }
+                    ]
+                   }
+                  ]
+                 },
+                 {
+                  "tag": "Item",
+                  "attr": {
+                   "Num": "2"
+                  },
+                  "children": [
+                   {
+                    "tag": "ItemTitle",
+                    "attr": {},
+                    "children": [
+                     "二"
+                    ]
+                   },
+                   {
+                    "tag": "ItemSentence",
+                    "attr": {},
+                    "children": [
+                     {
+                      "tag": "Sentence",
+                      "attr": {
+                       "Num": "1",
+                       "WritingMode": "vertical"
+                      },
+                      "children": [
+                       "情報解析（多数の著作物その他の大量の情報から、当該情報を構成する言語、音、影像その他の要素に係る情報を抽出し、比較、分類その他の解析を行うことをいう。第四十七条の五第一項第二号において同じ。）の用に供する場合"
+                      ]
+                     }
+                    ]
+                   }
+                  ]
+                 },
+                 {
+                  "tag": "Item",
+                  "attr": {
+                   "Num": "3"
+                  },
+                  "children": [
+                   {
+                    "tag": "ItemTitle",
+                    "attr": {},
+                    "children": [
+                     "三"
+                    ]
+                   },
+                   {
+                    "tag": "ItemSentence",
+                    "attr": {},
+                    "children": [
+                     {
+                      "tag": "Sentence",
+                      "attr": {
+                       "Num": "1",
+                       "WritingMode": "vertical"
+                      },
+                      "children": [
+                       "前二号に掲げる場合のほか、著作物の表現についての人の知覚による認識を伴うことなく当該著作物を電子計算機による情報処理の過程における利用その他の利用（プログラムの著作物にあつては、当該著作物の電子計算機における実行を除く。）に供する場合"
+                      ]
+                     }
+                    ]
+                   }
+                  ]
+                 }
+                ]
+               }
+              ]
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "tag": "SupplProvision",
+      "attr": {
+       "Extract": "true"
+      },
+      "children": [
+       {
+        "tag": "SupplProvisionLabel",
+        "attr": {},
+        "children": [
+         "附　則"
+        ]
+       },
+       {
+        "tag": "Article",
+        "attr": {
+         "Num": "1"
+        },
+        "children": [
+         {
+          "tag": "ArticleCaption",
+          "attr": {},
+          "children": [
+           "（施行期日）"
+          ]
+         },
+         {
+          "tag": "ArticleTitle",
+          "attr": {},
+          "children": [
+           "第一条"
+          ]
+         },
+         {
+          "tag": "Paragraph",
+          "attr": {
+           "Num": "1"
+          },
+          "children": [
+           {
+            "tag": "ParagraphNum",
+            "attr": {},
+            "children": []
+           },
+           {
+            "tag": "ParagraphSentence",
+            "attr": {},
+            "children": [
+             {
+              "tag": "Sentence",
+              "attr": {
+               "Num": "1",
+               "WritingMode": "vertical"
+              },
+              "children": [
+               "この法律は、昭和四十六年一月一日から施行する。"
+              ]
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

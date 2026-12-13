@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>OpenAI News</title>
+    <link>https://openai.com/news/</link>
+    <description>Fixture feed</description>
+    <item>
+      <title>Introducing a new reasoning model</title>
+      <link>https://openai.com/index/new-reasoning-model/?utm_source=rss</link>
+      <guid isPermaLink="false">openai-new-reasoning-model</guid>
+      <pubDate>Wed, 09 Dec 2026 16:00:00 GMT</pubDate>
+      <description>&lt;p&gt;A &lt;b&gt;new&lt;/b&gt; model for   hard problems.&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>Safety update for developers</title>
+      <link>https://openai.com/index/safety-update/</link>
+      <guid isPermaLink="false">openai-safety-update</guid>
+      <pubDate>Tue, 08 Dec 2026 12:30:00 GMT</pubDate>
+      <description>Plain summary.</description>
+    </item>
+  </channel>
+</rss>
