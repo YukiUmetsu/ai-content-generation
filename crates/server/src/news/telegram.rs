@@ -747,8 +747,13 @@ fn week_confirm(
             |s| format!("既定: 上位{}本・上位{}本", s.keep_default, s.shorts_default),
         )
     };
+    let run_date = NaiveDate::parse_from_str(&doc.run_date, "%Y-%m-%d").unwrap_or_default();
     let mut lines = vec![
-        format!("<b>{}</b>", text(&cfg.show_name)),
+        format!(
+            "<b>{}</b>（{}の週）",
+            text(&cfg.show_name),
+            jp_month_day(run_date)
+        ),
         format!("締め切りになりました。（{whose}）"),
     ];
     let kept: Vec<String> = sel
@@ -789,17 +794,19 @@ fn week_confirm(
     }
 }
 
-/// The problem text for a run whose cutoff passed with the server off.
+/// The problem text for a run whose cutoff passed with no run. A daily
+/// show's server was off. A weekly show may also have been switched off
+/// over its cutoff, so its text does not say why.
 pub fn missed_run_text(run_date: NaiveDate, cfg: &NewsConfig) -> String {
-    let period = match cfg.cadence {
-        Cadence::Daily => "今日",
-        Cadence::Weekly(_) => "今週",
-    };
-    format!(
-        "{} の締め（{} JST）にサーバーが動いていませんでした。{period}のランキングはありません。",
-        jp_date(run_date),
-        cfg.cutoff_jst.format("%H:%M")
-    )
+    let (date, time) = (jp_date(run_date), cfg.cutoff_jst.format("%H:%M"));
+    match cfg.cadence {
+        Cadence::Daily => format!(
+            "{date} の締め（{time} JST）にサーバーが動いていませんでした。今日のランキングはありません。"
+        ),
+        Cadence::Weekly(_) => format!(
+            "{date} {time} JST の締めの時間に実行されませんでした。今週のランキングはありません。"
+        ),
+    }
 }
 
 fn pick_confirm(
@@ -1302,36 +1309,25 @@ pub fn apply_deadline(
 /// Closes the newest weekly run of `cfg` whose deadline passed with no close
 /// row: the close is the creator's when any selection is, else the
 /// deadline's, and a `week-confirm` is queued. One run per call. A run with
-/// no stories is left open: it has nothing to confirm.
+/// no stories has nothing to confirm: it is closed by the deadline with no
+/// message, and does not count as the call's run.
 pub fn apply_week_deadline(
     conn: &mut Connection,
     cfg: &NewsConfig,
     now: i64,
 ) -> Result<Option<RunId>, NewsError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let open: Vec<String> = {
-        let mut statement = tx.prepare(
-            "SELECT r.id FROM news_runs r
-             WHERE r.show_id = ?1 AND r.state = 'ranked'
-               AND NOT EXISTS (SELECT 1 FROM news_run_selection_close c WHERE c.run_id = r.id)
-             ORDER BY r.run_date DESC",
-        )?;
-        let rows = statement.query_map([&cfg.id], |r| r.get(0))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    for run_id in open {
+    for run_id in open_weeks(&tx, cfg)? {
         let Some(run) = load_week(&tx, cfg, &run_id)? else {
             continue;
         };
-        if run.doc.stories.is_empty() || now < run.deadline {
+        if now < run.deadline {
             continue;
         }
-        let sel = week::selections(&tx, &run_id)?;
-        let by_creator = sel.iter().any(|s| s.by_creator);
-        tx.execute(
-            "INSERT INTO news_run_selection_close(run_id, source, closed_at) VALUES (?1, ?2, ?3)",
-            params![run_id, if by_creator { "creator" } else { "deadline" }, now],
-        )?;
+        let (sel, by_creator) = close_week(&tx, &run_id, now)?;
+        if run.doc.stories.is_empty() {
+            continue;
+        }
         insert_once(
             &tx,
             &run_id,
@@ -1341,7 +1337,60 @@ pub fn apply_week_deadline(
         tx.commit()?;
         return Ok(Some(RunId(run_id)));
     }
+    tx.commit()?;
     Ok(None)
+}
+
+/// Closes every weekly run of `cfg` whose deadline passed with no close row,
+/// with no message: the show is off, so nobody is waiting for a confirm, and
+/// turning it on later must not confirm an old list. Returns how many closed.
+pub fn close_weeks_silently(
+    conn: &mut Connection,
+    cfg: &NewsConfig,
+    now: i64,
+) -> Result<usize, NewsError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut closed = 0;
+    for run_id in open_weeks(&tx, cfg)? {
+        let Some(run) = load_week(&tx, cfg, &run_id)? else {
+            continue;
+        };
+        if now < run.deadline {
+            continue;
+        }
+        close_week(&tx, &run_id, now)?;
+        closed += 1;
+    }
+    tx.commit()?;
+    Ok(closed)
+}
+
+/// The show's ranked weekly runs with no close row, newest first.
+fn open_weeks(conn: &Connection, cfg: &NewsConfig) -> Result<Vec<String>, NewsError> {
+    let mut statement = conn.prepare(
+        "SELECT r.id FROM news_runs r
+         WHERE r.show_id = ?1 AND r.state = 'ranked'
+           AND NOT EXISTS (SELECT 1 FROM news_run_selection_close c WHERE c.run_id = r.id)
+         ORDER BY r.run_date DESC",
+    )?;
+    let rows = statement.query_map([&cfg.id], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Writes the run's close row: the creator's when any selection is, else
+/// the deadline's. Returns the selections and whose they are.
+fn close_week(
+    conn: &Connection,
+    run_id: &str,
+    now: i64,
+) -> Result<(Vec<Selection>, bool), NewsError> {
+    let sel = week::selections(conn, run_id)?;
+    let by_creator = sel.iter().any(|s| s.by_creator);
+    conn.execute(
+        "INSERT INTO news_run_selection_close(run_id, source, closed_at) VALUES (?1, ?2, ?3)",
+        params![run_id, if by_creator { "creator" } else { "deadline" }, now],
+    )?;
+    Ok((sel, by_creator))
 }
 
 // ---- the Bot API ----
@@ -3815,7 +3864,7 @@ mod tests {
             let text = body_text(&conn, WEEK, "week-confirm").unwrap();
             assert_eq!(
                 text,
-                "<b>Jplaunch News</b>\n\
+                "<b>Jplaunch News</b>（12月11日の週）\n\
                  締め切りになりました。（既定: 上位5本・上位3本）\n\
                  動画:\n\
                  #1 週の話題 1\n\
@@ -3856,6 +3905,101 @@ mod tests {
         }
 
         #[test]
+        fn a_confirm_names_its_week() {
+            let mut conn = setup();
+            pair(&conn);
+            add_week_run(
+                &conn,
+                LAST_WEEK,
+                &week_doc(date() - chrono::Days::new(7), 7, 0),
+            );
+            apply_week_deadline(&mut conn, &week_cfg(), sat(9, 0)).unwrap();
+            let text = body_text(&conn, LAST_WEEK, "week-confirm").unwrap();
+            assert!(
+                text.starts_with("<b>Jplaunch News</b>（12月4日の週）\n"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_show_that_is_off_closes_its_weeks_silently() {
+            let mut conn = week_setup();
+            add_week_run(
+                &conn,
+                LAST_WEEK,
+                &week_doc(date() - chrono::Days::new(7), 7, 0),
+            );
+            press(&mut conn, &k(6), sat(8, 0));
+            let cfg = week_cfg();
+            // Before this week's deadline only last week's run closes.
+            assert_eq!(
+                close_weeks_silently(&mut conn, &cfg, sat(8, 59)).unwrap(),
+                1
+            );
+            assert_eq!(closed(&conn, WEEK), None);
+            assert_eq!(
+                closed(&conn, LAST_WEEK),
+                Some(("deadline".into(), sat(8, 59)))
+            );
+            assert_eq!(close_weeks_silently(&mut conn, &cfg, sat(9, 0)).unwrap(), 1);
+            assert_eq!(closed(&conn, WEEK), Some(("creator".into(), sat(9, 0))));
+            for run in [WEEK, LAST_WEEK] {
+                assert_eq!(body_text(&conn, run, "week-confirm"), None, "{run}");
+            }
+            // Turned on again, nothing is left to confirm.
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(10, 0)).unwrap(),
+                None
+            );
+            assert_eq!(
+                close_weeks_silently(&mut conn, &cfg, sat(10, 0)).unwrap(),
+                0
+            );
+            for run in [WEEK, LAST_WEEK] {
+                assert_eq!(body_text(&conn, run, "week-confirm"), None, "{run}");
+            }
+        }
+
+        #[test]
+        fn an_empty_week_closes_at_its_deadline_without_a_confirm() {
+            let mut conn = setup();
+            pair(&conn);
+            add_week_run(&conn, WEEK, &week_doc(date(), 0, 1));
+            let cfg = week_cfg();
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(8, 59)).unwrap(),
+                None
+            );
+            assert_eq!(closed(&conn, WEEK), None);
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(9, 0)).unwrap(),
+                None
+            );
+            assert_eq!(closed(&conn, WEEK), Some(("deadline".into(), sat(9, 0))));
+            assert_eq!(body_text(&conn, WEEK, "week-confirm"), None);
+            // It has left the open runs: a later week still closes.
+            add_week_run(
+                &conn,
+                LAST_WEEK,
+                &week_doc(date() - chrono::Days::new(7), 3, 0),
+            );
+            assert_eq!(
+                apply_week_deadline(&mut conn, &cfg, sat(9, 1)).unwrap(),
+                Some(RunId(LAST_WEEK.into()))
+            );
+        }
+
+        #[test]
+        fn a_missed_week_does_not_blame_the_server() {
+            let text = missed_run_text(date(), &week_cfg());
+            assert_eq!(
+                text,
+                "12/11(金) 21:00 JST の締めの時間に実行されませんでした。今週のランキングはありません。"
+            );
+            assert!(!text.contains("サーバー"), "{text}");
+        }
+
+        #[test]
         fn week_deadline_after_presses_is_the_creators() {
             let mut conn = week_setup();
             press(&mut conn, &k(6), sat(8, 0));
@@ -3865,7 +4009,9 @@ mod tests {
             assert_eq!(closed(&conn, WEEK), Some(("creator".into(), sat(9, 0))));
             let text = body_text(&conn, WEEK, "week-confirm").unwrap();
             assert!(
-                text.starts_with("<b>Jplaunch News</b>\n締め切りになりました。（あなたの選択）\n"),
+                text.starts_with(
+                    "<b>Jplaunch News</b>（12月11日の週）\n締め切りになりました。（あなたの選択）\n"
+                ),
                 "{text}"
             );
             assert!(text.contains("\n#6 週の話題 6\n"), "{text}");
@@ -3929,7 +4075,7 @@ mod tests {
             assert!(
                 body_text(&conn, WEEK, "week-confirm")
                     .unwrap()
-                    .starts_with("<b>Jplaunch News</b>\n")
+                    .starts_with("<b>Jplaunch News</b>（12月11日の週）\n")
             );
             // The deadline pick names the show too.
             let mut conn = setup();

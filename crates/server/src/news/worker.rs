@@ -364,6 +364,7 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     // A late run waiting when its show was turned off does not resume when
     // it is turned on again: that start begins its own wait.
     runtime.keep_late_runs_of(&shows);
+    close_weeks_of_shows_off(&desk, now, &mut report, || open(state));
     if shows.is_empty() {
         runtime.record(&report);
         return Ok(report);
@@ -415,6 +416,27 @@ pub async fn tick(state: &AppState, deps: &NewsDeps, now: i64) -> Result<TickRep
     }
     runtime.record(&report);
     Ok(report)
+}
+
+/// A weekly show that is off closes its runs at their deadlines with no
+/// message, so turning it on later confirms no old list. Local only: no
+/// network, even with the whole desk off.
+fn close_weeks_of_shows_off(
+    desk: &DeskConfig,
+    now: i64,
+    report: &mut TickReport,
+    factory: impl Fn() -> Result<Connection, NewsError>,
+) {
+    for cfg in desk.shows.iter().filter(|cfg| !cfg.enabled) {
+        if !matches!(cfg.cadence, Cadence::Weekly(_)) {
+            continue;
+        }
+        if let Err(err) =
+            factory().and_then(|mut conn| telegram::close_weeks_silently(&mut conn, cfg, now))
+        {
+            report.failed_for(&cfg.id, "deadline", &err);
+        }
+    }
 }
 
 async fn poll_feeds(

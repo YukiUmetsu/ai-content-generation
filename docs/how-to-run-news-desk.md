@@ -218,7 +218,7 @@ Turn it on with `"jplaunch-news": { "enabled": true }` in a v2 config. It ranks 
 
 In summer (CDT) the Chicago times are an hour later. The message shows both zones.
 
-If the Mac is asleep or the server is off at the cutoff, the run is **late** until Sat 09:00 JST (12 hours). It first polls the due sources for up to 15 minutes, then ranks what it has, and you get at least 2 hours to choose. After Sat 09:00 JST the week is recorded as **missed**, and you get a message saying 「今週のランキングはありません」. A missed week is reported only when the show was polling that week. If you turn the show on after a Friday cutoff, that week has nothing to report and nothing is said.
+If the Mac is asleep or the server is off at the cutoff, the run is **late** until Sat 09:00 JST (12 hours). It first polls the due sources for up to 15 minutes, then ranks what it has, and you get at least 2 hours to choose. After Sat 09:00 JST the week is recorded as **missed**, and you get a message saying 「12/11(金) 21:00 JST の締めの時間に実行されませんでした。今週のランキングはありません。」 (the server may have been off, or the show switched off over the cutoff). A missed week is reported only when the show read items in the week before the cutoff. If you turn the show on after a Friday cutoff and it read nothing that week, there is nothing to report and nothing is said.
 
 Items still count when the Mac was off for days in mid-week: an entry is news when the desk first sees it within 7 days of its publication (the AI show allows 48 hours).
 
@@ -265,7 +265,9 @@ Jplaunch News 今週のニュース（12月11日）
 - A short is always in the long video: making a dropped story a short also keeps it, and dropping a short also unmarks it. A press that would break a limit is refused with the reason (「ショートは3本より少なくできません。」), and nothing changes. So with the defaults, to drop #2 (a short) you first make another story a short.
 - Each press is answered with what changed and the current lists, such as 「#2を動画から外しました。動画: 1,3,4,5 / ショート: 1,3,4」.
 - A press that changed something also updates the list message itself, so its 動画 ✓ / ショート ✓ marks show the current choice. If Telegram refuses that edit, the press still counts; the reply and the final confirmation show the real lists.
-- At Sat 09:00 JST the desk sends a confirmation with the final list, marked 「あなたの選択」 or 「既定」. A press after the deadline, a press on last week's message, or a weekly button on a daily message is refused and changes nothing.
+- At Sat 09:00 JST the desk sends a confirmation with the final list. It names its week, 「Jplaunch News（12月11日の週）」, and is marked 「あなたの選択」 or 「既定」. A press after the deadline, a press on last week's message, or a weekly button on a daily message is refused and changes nothing.
+- A week with no ranked stories (the list said 「今週は候補がありません。」) closes at its deadline with no confirmation.
+- If the show is switched off when its deadline passes, the week closes then with no confirmation, keeping your choices so far. Turning the show on later sends no confirmation for an old week.
 
 ### Watched pages
 

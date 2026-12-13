@@ -408,7 +408,7 @@ async fn weekly_run_end_to_end() {
     let confirm = desk
         .sent_texts()
         .into_iter()
-        .find(|t| t.starts_with("<b>E2E Jplaunch</b>\n締め切りになりました。"))
+        .find(|t| t.starts_with("<b>E2E Jplaunch</b>（12月11日の週）\n締め切りになりました。"))
         .expect("the weekly confirm was sent");
     assert!(confirm.contains("（あなたの選択）"), "{confirm}");
     assert!(!confirm.contains("#2 "), "#2 is out: {confirm}");
@@ -631,6 +631,49 @@ async fn a_refused_press_and_a_press_after_the_deadline_edit_nothing() {
         .await;
     assert!(desk.edited().is_empty(), "{:?}", desk.edited());
     assert_eq!(desk.selection(&run, 4), (true, false));
+}
+
+/// The show is switched off before its deadline and on again later: the
+/// week closes silently while it is off, and nothing stale is confirmed.
+#[tokio::test]
+async fn a_week_whose_deadline_passed_while_off_closes_silently() {
+    let desk = Desk::new().await;
+    let (run, _) = desk.sent_week().await;
+    let jp = [desk.feed("jp-official", "official")];
+    // Sat 08:00 JST: the creator switches the show off.
+    desk.write_config(true, false, &[], &jp);
+    let off = desk.tick(jst(SAT, 10, 0)).await;
+    assert!(off.failed_steps.is_empty(), "{off:?}");
+    let closed: (String, i64) = desk
+        .conn()
+        .query_row(
+            "SELECT source, closed_at FROM news_run_selection_close WHERE run_id = ?1",
+            [&run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(closed, ("deadline".to_string(), jst(SAT, 10, 0)));
+    // Back on a week later: no confirm for the old list.
+    desk.write_config(true, true, &[], &jp);
+    let on = desk.tick(jst(SAT + 7, 10, 0)).await;
+    assert!(on.failed_steps.is_empty(), "{on:?}");
+    let confirms: i64 = desk
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM news_telegram_messages WHERE kind = 'week-confirm'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirms, 0);
+    assert!(
+        !desk
+            .sent_texts()
+            .iter()
+            .any(|t| t.contains("締め切りになりました")),
+        "{:?}",
+        desk.sent_texts()
+    );
 }
 
 #[tokio::test]
