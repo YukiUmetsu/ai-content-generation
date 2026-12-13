@@ -687,6 +687,25 @@ mod tests {
     }
 
     #[test]
+    fn jnto_english_feed_is_a_lead_only() {
+        // Its "Japan Tourism Topics" newsletters and evergreen features
+        // ranked as official stories in the first real run (2026-12-12).
+        let source = jp_sources()
+            .iter()
+            .find(|s| s.id == "jnto-news-en")
+            .expect("jnto-news-en");
+        assert!(!source.standalone);
+    }
+
+    #[test]
+    fn transport_keywords_cover_named_trains() {
+        let words = category_keywords("transport");
+        for want in ["寝台特急", "特急", "臨時列車"] {
+            assert!(words.iter().any(|w| w == want), "{want}");
+        }
+    }
+
+    #[test]
     fn headline_only_sources_never_capture() {
         let mut checked = 0;
         for source in jp_sources() {

@@ -137,7 +137,10 @@
         "ダイヤ改正",
         "Suica",
         "ICカード",
-        "JR Pass"
+        "JR Pass",
+        "寝台特急",
+        "特急",
+        "臨時列車"
       ],
       "roles": [
         "transport"
@@ -204,9 +207,11 @@
       "url": "https://www.jnto.go.jp/en/news/rss.xml",
       "role": "official",
       "language": "en",
+      "standalone": false,
       "capturePages": true,
       "pollActiveMinutes": 120,
-      "pollIdleMinutes": 120
+      "pollIdleMinutes": 120,
+      "note": "Mostly the \"Japan Tourism Topics\" newsletter and evergreen destination features; supports a story but never makes one alone. Checked 2026-12-12 in the first real run."
     },
     {
       "id": "osaka-city-events",

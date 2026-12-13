@@ -141,6 +141,10 @@ Dates are the feed's own build or item stamps, some in UTC; none is more than fi
 
 **Change after the first real run (2026-12-12):** `jnto-news-ja` is now not standalone and does not capture pages. The feed is business-to-business (procurement, recruitment, seminars, member-company releases tagged 【社名】), and each title ranked alone as an official tier-B story, pushing real news out of the weekly top 7; it still supports a story but never makes one alone.
 
+The same run showed `jnto-news-en` is mostly the "Japan Tourism Topics" newsletter and evergreen destination features, which ranked as official tier-B stories with generic titles. It is now not standalone either. It still captures pages, because its monthly visitor numbers and press releases are useful support. The transport category also gained 寝台特急, 特急 and 臨時列車, since a night-train timetable story fell into その他.
+
+**Left off after the first run (2026-12-13):** atpress and kyodo-prwire stay off (their terms give no reuse right or allow non-commercial use only), and tenki.jp stays out (its terms bar use beyond private use).
+
 ### 5.2 Terms read in J1
 
 - **The Japan Times** (`/about-us/link-policy/`): "If you would like to post a brief excerpt of an article ... please limit the number of excerpted words to 20 percent of the original article", with "Clear attribution" and "A clickable link back". Decision: on; the desk stores a short summary and the link. robots.txt blocks `/rss` and `/rssFeed/*` but not `/feed/`.
