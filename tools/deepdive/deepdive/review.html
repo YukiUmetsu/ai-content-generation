@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review</title>
+<style>
+:root {
+  --ink: #1d1b26; --muted: #5b5868; --line: #dcd8e6; --bg: #f6f4fa; --card: #ffffff;
+  --accent: #6f45b0; --accent-soft: #efe8fa; --ok: #1f7a4a; --ok-soft: #e3f4ea; --change: #a55200; --change-soft: #fdeedd;
+  --err: #b3261e; --err-soft: #fbe4e2; --warn: #8a5a00; --warn-soft: #fdf1d6; --focus: #1a5fd0;
+  --scale: 1;
+  font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); }
+body { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+kbd { font: 600 0.8em ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid #b9b4c8; border-bottom-width: 2px; border-radius: 5px; padding: 0 .35em; background: #fff; color: var(--ink); }
+mark.acc { background: none; color: var(--accent); font-weight: 700; }
+
+/* header ------------------------------------------------------------------------------------------------------------ */
+header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; background: var(--card); border-bottom: 1px solid var(--line); }
+header .ep { font-weight: 700; font-size: 15px; white-space: nowrap; flex-shrink: 0; }
+header .ep small { display: block; font-weight: 500; color: var(--muted); font-size: 13px; }
+nav { display: flex; gap: 6px; flex: 1; min-width: 0; justify-content: center; flex-wrap: nowrap; }
+nav button { border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 6px 12px; font-size: 14px; display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+nav button[aria-current="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+nav button[aria-current="true"] kbd { border-color: #fff8; }
+nav button.empty { opacity: .55; }
+nav .badge { font-size: 12px; font-weight: 700; border-radius: 999px; padding: 1px 8px; background: #fff; color: var(--ink); border: 1px solid var(--line); }
+nav .badge.done { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+nav .badge.flag { background: var(--change-soft); color: var(--change); border-color: transparent; }
+header .help { border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 6px 12px; font-size: 14px; white-space: nowrap; }
+header .copy { background: var(--change-soft); border-color: #f0c79a; color: var(--change); font-weight: 700; display: flex; gap: 6px; align-items: center; }
+header .copy b { background: #fff; border-radius: 999px; padding: 0 8px; font-size: 13px; }
+header .copy.none { background: var(--bg); border-color: var(--line); color: var(--muted); font-weight: 500; }
+.sheet pre { margin: 0; max-height: 50vh; overflow: auto; white-space: pre-wrap; font: 15px/1.5 ui-monospace, Menlo, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+/* fitHeader() adds these when the tabs do not fit, whatever the window width */
+header.tight { gap: 8px; padding: 8px 12px; }
+header.tight nav { gap: 4px; }
+header.tight nav button { padding: 5px 7px; gap: 5px; font-size: 13px; }
+header.tight .ep small { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+header.tight .wide { display: none; }
+header.tighter nav button kbd { display: none; }
+header.tighter .ep small { max-width: 90px; }
+
+/* progress strip ---------------------------------------------------------------------------------------------------- */
+#strip { display: flex; gap: 2px; padding: 6px 18px; background: var(--card); border-bottom: 1px solid var(--line); height: 22px; }
+#strip button { flex: 1; border: 0; padding: 0; border-radius: 2px; background: #d9d5e3; min-width: 2px; }
+#strip button.ok { background: #6cc092; }
+#strip button.change { background: #f0a050; }
+#strip button.stale { background: #c9b6ea; }
+#strip button.cur { outline: 2px solid var(--ink); outline-offset: 1px; }
+#strip button.summary { background: none; border: 1px dashed #b9b4c8; flex: 0 0 18px; }
+
+/* main -------------------------------------------------------------------------------------------------------------- */
+main { min-height: 0; padding: 16px 22px 10px; display: flex; flex-direction: column; gap: 10px; }
+.titlebar { display: flex; align-items: baseline; gap: 14px; }
+.titlebar h1 { margin: 0; font-size: 22px; }
+.titlebar h1:focus { outline: none; }
+.titlebar .pos { color: var(--muted); font-size: 14px; }
+.status { font-size: 13px; font-weight: 700; padding: 2px 10px; border-radius: 999px; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.titlebar h1, .titlebar .pos { white-space: nowrap; }
+.status.ok { background: var(--ok-soft); color: var(--ok); }
+.status.change { background: var(--change-soft); color: var(--change); }
+.status.stale { background: var(--accent-soft); color: var(--accent); }
+.status.new { background: #ebe9f0; color: var(--muted); }
+#view { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.panel { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; overflow: hidden; }
+.split { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(300px, 1fr); gap: 16px; height: 100%; }
+.split.tall { grid-template-columns: auto minmax(320px, 1fr); }
+.media { display: flex; align-items: center; justify-content: center; background: #15131c; border-radius: 14px; overflow: hidden; min-height: 0; height: 100%; }
+.media img, .media video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.label { font-size: 14px; font-weight: 700; color: var(--muted); margin: 0 0 4px; }
+.said { font-size: 22px; line-height: 1.6; margin: 0 0 14px; }
+.body { font-size: 16px; line-height: 1.65; margin: 0 0 14px; }
+.who { display: inline-block; font-size: 13px; font-weight: 700; padding: 1px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); margin-right: 8px; vertical-align: 3px; }
+.fill { height: 100%; display: flex; flex-direction: column; gap: 8px; }
+.fit { overflow: hidden; min-height: 0; }
+
+/* script page */
+.lines { height: 100%; display: flex; flex-direction: column; gap: calc(10px * var(--scale)); }
+.ln { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: calc(10px * var(--scale)) 14px; }
+.ln.has-err { border: 2px solid var(--err); background: #fff6f5; }
+.ln.has-warn { border: 2px solid #e0a32e; background: #fffbf2; }
+.ln .meta { font-size: 13px; color: var(--muted); }
+.ln .meta b { display: block; font-size: 14px; color: var(--ink); }
+.ln .sub { font-size: calc(23px * var(--scale)); line-height: 1.55; margin: 0; }
+.ln .fish { font-size: calc(15px * var(--scale)); color: var(--muted); line-height: 1.5; margin: 4px 0 0; }
+.ln .fish .tag { color: #9a96a8; }
+.ico { display: inline-flex; width: 1.05em; height: 1.05em; vertical-align: -0.15em; margin-right: .4em; color: #8f8a9e; cursor: help; }
+.ico svg { width: 100%; height: 100%; }
+.ln .sub .ico { font-size: .72em; vertical-align: .05em; }
+.ln .fish .ico, .ln .scene .ico { width: 14px; height: 14px; vertical-align: -2px; }
+.ln .scene { font-size: calc(14px * var(--scale)); color: #6c6878; line-height: 1.45; margin: 4px 0 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--clamp, 2); overflow: hidden; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip { font-size: 14px; line-height: 1.4; border-radius: 8px; padding: 3px 9px; }
+.chip.error { background: var(--err-soft); color: var(--err); }
+.chip.warning { background: var(--warn-soft); color: var(--warn); }
+.chip b { font-weight: 700; }
+.chip .fix { display: block; font-weight: 500; color: var(--ink); opacity: .85; }
+
+/* overview */
+.bars { display: flex; flex-direction: column; gap: 8px; }
+.bar { display: grid; grid-template-columns: minmax(0, 1fr) 260px 64px; gap: 12px; align-items: center; font-size: 15px; }
+.bar .track { height: 12px; background: #ebe8f1; border-radius: 6px; overflow: hidden; }
+.bar .track i { display: block; height: 100%; background: var(--accent); border-radius: 6px; }
+.big { font-size: 40px; font-weight: 800; }
+.big small { font-size: 18px; color: var(--muted); font-weight: 600; }
+.over { color: var(--err); }
+
+/* publish */
+.yt { display: flex; flex-direction: column; gap: 12px; height: 100%; }
+.yt img { width: 100%; max-height: 72%; object-fit: contain; border-radius: 12px; background: #15131c; }
+.yt h2 { margin: 0; font-size: 24px; line-height: 1.45; }
+.thumbs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; height: 100%; align-content: center; }
+.thumbs figure { margin: 0; background: var(--card); border: 2px solid var(--line); border-radius: 12px; padding: 8px; }
+.thumbs figure.current { border-color: var(--accent); }
+.thumbs img { width: 100%; border-radius: 8px; display: block; }
+.thumbs figcaption { font-size: 15px; font-weight: 700; padding: 6px 2px 0; }
+.desc { white-space: pre-wrap; overflow-wrap: anywhere; column-count: 2; column-gap: 28px; column-fill: balance; height: 100%; font-size: 15px; line-height: 1.55; }
+.roomy .said { font-size: 30px; }
+.roomy .body, .roomy li { font-size: 22px; }
+ol.plain, ul.plain { margin: 0; padding-left: 1.4em; font-size: 18px; line-height: 1.7; }
+
+/* summary */
+.sum { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; height: 100%; }
+.counts { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.counts .pair { display: flex; gap: 8px; }
+.counts .pair .btn { flex: 1; justify-content: center; padding: 10px 10px; font-size: 15px; }
+.count { display: flex; justify-content: space-between; align-items: center; font-size: 18px; padding: 8px 16px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }
+.count b { font-size: 24px; }
+.gate { font-size: 15px; line-height: 1.5; }
+.notes { display: flex; flex-direction: column; gap: 8px; }
+.note { text-align: left; background: var(--change-soft); border: 0; border-radius: 10px; padding: 8px 12px; font-size: 15px; line-height: 1.5; }
+.note b { display: block; }
+.clipped { position: absolute; right: 12px; bottom: 12px; background: var(--err); color: #fff; font-size: 15px; font-weight: 700; padding: 6px 12px; border-radius: 8px; }
+.todo { font-size: 18px; line-height: 1.6; }
+.todo code { background: #ebe8f1; padding: 1px 6px; border-radius: 5px; }
+
+/* footer ------------------------------------------------------------------------------------------------------------ */
+footer { display: flex; align-items: center; gap: 16px; padding: 12px 22px; background: var(--card); border-top: 1px solid var(--line); }
+footer .hint { flex: 1; font-size: 16px; line-height: 1.5; }
+footer .hint b { color: var(--accent); margin-right: 6px; }
+.btn { border-radius: 12px; padding: 12px 18px; font-size: 16px; font-weight: 700; border: 1px solid var(--line); background: var(--bg); display: flex; gap: 10px; align-items: center; white-space: nowrap; }
+.btn.good { background: var(--ok); border-color: var(--ok); color: #fff; padding: 12px 26px; font-size: 18px; }
+.btn.good kbd { border-color: #fff8; }
+.btn.change { background: var(--change-soft); border-color: #f0c79a; color: var(--change); }
+.btn.gate { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+
+/* overlays */
+.sheet { position: fixed; inset: 0; background: #1d1b2666; display: none; align-items: flex-end; justify-content: center; }
+.sheet.open { display: flex; }
+.sheet .box { background: var(--card); width: min(900px, 94vw); border-radius: 18px 18px 0 0; padding: 20px 22px; box-shadow: 0 -10px 40px #0003; }
+.sheet h2 { margin: 0 0 10px; font-size: 20px; }
+.sheet textarea { width: 100%; height: 120px; font: inherit; font-size: 18px; line-height: 1.5; border: 2px solid var(--line); border-radius: 10px; padding: 10px 12px; resize: none; }
+.sheet textarea:focus { border-color: var(--accent); outline: none; }
+.sheet .row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 10px; align-items: center; }
+.sheet .row span { flex: 1; color: var(--muted); font-size: 14px; }
+#help .box { border-radius: 18px; margin-bottom: auto; margin-top: 10vh; }
+#help table { border-collapse: collapse; font-size: 17px; width: 100%; }
+#help td { padding: 7px 10px; border-bottom: 1px solid var(--line); }
+#help td:first-child { white-space: nowrap; width: 1%; }
+#toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 10px 18px; border-radius: 10px; font-size: 15px; display: none; max-width: 80vw; }
+#toast.show { display: block; }
+@media (prefers-reduced-motion: no-preference) {
+  .btn, nav button, #strip button { transition: background-color .12s, transform .08s; }
+  .btn:active { transform: translateY(1px); }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="ep" id="ep">Review<small>loading…</small></div>
+  <nav id="tabs" aria-label="Stages"></nav>
+  <button class="help copy" id="copyBtn" title="Copy every note, ready to paste into the chat" aria-label="Copy all feedback">Copy<span class="wide"> feedback</span> <b id="copyN">0</b> <kbd>E</kbd></button>
+  <button class="help" id="helpBtn" aria-haspopup="dialog">Keys <kbd>?</kbd></button>
+</header>
+<div id="strip" role="navigation" aria-label="Items in this stage"></div>
+<main>
+  <div class="titlebar"><h1 id="title" tabindex="-1"></h1><span class="status" id="status"></span><span class="pos" id="pos"></span></div>
+  <div id="view" lang="ja"></div>
+</main>
+<footer>
+  <div class="hint" id="hint" aria-live="polite"></div>
+  <button class="btn" id="backBtn" title="Previous item">← Back <kbd>←</kbd></button>
+  <button class="btn change" id="changeBtn">Needs change <kbd>X</kbd></button>
+  <button class="btn good" id="okBtn">Looks good <kbd>Enter</kbd></button>
+</footer>
+
+<div class="sheet" id="noteSheet" role="dialog" aria-modal="true" aria-labelledby="noteTitle">
+  <div class="box">
+    <h2 id="noteTitle">What should change?</h2>
+    <textarea id="note" lang="ja" placeholder="e.g. c204: cut this line. 種 still sounds like たね."></textarea>
+    <div class="row"><span><kbd>Enter</kbd> save and go on · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Esc</kbd> cancel</span>
+      <button class="btn" id="noteCancel">Cancel</button><button class="btn change" id="noteSave">Save note</button></div>
+  </div>
+</div>
+<div class="sheet" id="help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+  <div class="box">
+    <h2 id="helpTitle">Keys</h2>
+    <table>
+      <tr><td><kbd>Enter</kbd> or <kbd>K</kbd></td><td>Looks good, go to the next item that needs a look</td></tr>
+      <tr><td><kbd>X</kbd></td><td>Needs change: type a note, <kbd>Enter</kbd> saves it and goes on (on a video, the note starts with the time you are at)</td></tr>
+      <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Previous / next item, without a verdict</td></tr>
+      <tr><td><kbd>Space</kbd></td><td>Play or pause the video</td></tr>
+      <tr><td><kbd>U</kbd></td><td>Jump to the next item you have not looked at</td></tr>
+      <tr><td><kbd>S</kbd></td><td>This stage's summary (and its approve button)</td></tr>
+      <tr><td><kbd>1</kbd>–<kbd>6</kbd></td><td>Go to a stage</td></tr>
+      <tr><td><kbd>C</kbd></td><td>Clear this item's verdict</td></tr>
+      <tr><td>Script icons</td><td>Hover one to see what it is: subtitle (what viewers read), voice (what Fish reads), on screen (picture and cards)</td></tr>
+      <tr><td><kbd>G</kbd></td><td>Overall note on the whole episode (not on one item)</td></tr>
+      <tr><td><kbd>E</kbd></td><td>Copy every note from every stage, ready to paste into the chat</td></tr>
+      <tr><td><kbd>?</kbd> / <kbd>Esc</kbd></td><td>Show / hide this help</td></tr>
+    </table>
+    <div class="row"><button class="btn" id="helpClose">Close <kbd>Esc</kbd></button></div>
+  </div>
+</div>
+<div class="sheet" id="copySheet" role="dialog" aria-modal="true" aria-labelledby="copyTitle">
+  <div class="box">
+    <h2 id="copyTitle">Your feedback</h2>
+    <textarea id="copyText" readonly style="height:45vh"></textarea>
+    <div class="row"><span>The browser did not allow copying. It is selected: press <kbd>⌘</kbd><kbd>C</kbd>, then paste it into the chat.</span>
+      <button class="btn" id="copyClose">Close <kbd>Esc</kbd></button></div>
+  </div>
+</div>
+<div id="toast" role="status" aria-live="assertive"></div>
+
+<script>
+"use strict";
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const $ = (id) => document.getElementById(id);
+let S = null, stageIx = 0, itemIx = 0;   // itemIx === items.length means the stage summary
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function rich(s) { return esc(s).replace(/\*\*(.+?)\*\*/g, '<mark class="acc">$1</mark>'); }
+function fishHtml(s) { return esc(s).replace(/\[([^\]]*)\]/g, '<span class="tag">[$1]</span>'); }
+function media(id) { return "/media/" + id + "?t=" + encodeURIComponent(TOKEN); }
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 4000); }
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json", "X-Review-Token": TOKEN }, body: JSON.stringify(body) }
+                                    : { headers: { "X-Review-Token": TOKEN } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { status: r.status });
+  return j;
+}
+
+const stage = () => S.stages[stageIx];
+const items = () => stage().items;
+const item = () => items()[itemIx];
+function state(it) {
+  const d = S.decisions[it.id];
+  if (!d) return "new";
+  if (d.sha !== it.sha) return "stale";
+  return d.verdict;
+}
+const needsLook = (it) => ["new", "stale"].includes(state(it));
+const STATUS = { new: "Not looked at yet", stale: "Changed since you looked", ok: "You said: looks good", change: "You asked for a change" };
+
+async function load(keepPlace) {
+  S = await api("/api/state");
+  if (!keepPlace) {
+    const fromHash = location.hash.slice(1).split("/");
+    const hs = S.stages.findIndex((s) => s.id === fromHash[0]);
+    if (hs >= 0) { stageIx = hs; const k = S.stages[hs].items.findIndex((i) => i.id === decodeURIComponent(fromHash.slice(1).join("/"))); itemIx = k >= 0 ? k : firstOpen(hs); }
+    else {
+      const s = S.stages.findIndex((s) => s.items.some(needsLook));
+      stageIx = s >= 0 ? s : Math.max(0, S.stages.findIndex((s) => s.items.length));
+      itemIx = firstOpen(stageIx);
+    }
+  }
+  itemIx = Math.min(itemIx, S.stages[stageIx].items.length);
+  render();
+}
+function firstOpen(si, from = 0) {
+  const its = S.stages[si].items;
+  for (let k = from; k < its.length; k++) if (needsLook(its[k])) return k;
+  return its.length;   // the summary
+}
+
+// --------------------------------------------------------------------------------------------------------------- render
+function render() {
+  const st = stage();
+  $("ep").innerHTML = "Review<small>" + esc(S.episode) + "</small>";
+  const nNotes = allNotes().length;
+  $("copyN").textContent = nNotes;
+  $("copyBtn").classList.toggle("none", !nNotes);
+  $("tabs").innerHTML = S.stages.map((s, k) => {
+    const left = s.items.filter(needsLook).length, flags = s.items.filter((i) => state(i) === "change").length;
+    const badge = !s.items.length ? '<span class="badge">–</span>'
+      : left ? `<span class="badge">${left} left</span>` : flags ? `<span class="badge flag">${flags} to fix</span>` : '<span class="badge done">done</span>';
+    return `<button data-stage="${k}" aria-current="${k === stageIx}" class="${s.items.length ? "" : "empty"}"><kbd>${k + 1}</kbd>${esc(s.label)}${badge}</button>`;
+  }).join("");
+  fitHeader();
+  $("strip").innerHTML = st.items.map((it, k) => `<button data-item="${k}" class="${state(it)}${k === itemIx ? " cur" : ""}" aria-label="${esc(it.title)}: ${STATUS[state(it)]}"></button>`).join("")
+    + (st.items.length ? `<button data-item="${st.items.length}" class="summary${itemIx === st.items.length ? " cur" : ""}" aria-label="Summary"></button>` : "");
+  const it = item();
+  history.replaceState(null, "", "#" + st.id + (it ? "/" + encodeURIComponent(it.id) : ""));
+  const v = $("view");
+  v.style.removeProperty("--scale");
+  if (!it) return renderSummary(st, v);
+  $("title").textContent = it.title;
+  const s = state(it);
+  $("status").className = "status " + s;
+  const d = S.decisions[it.id];
+  $("status").textContent = STATUS[s] + (d && s !== "stale" && d.note ? ": " + d.note.slice(0, 60) + (d.note.length > 60 ? "…" : "") : "");
+  $("pos").textContent = `${st.label} · ${itemIx + 1} of ${st.items.length}`;
+  $("hint").innerHTML = "<b>What to check</b>" + esc(it.check);
+  $("okBtn").disabled = $("changeBtn").disabled = false;
+  $("okBtn").innerHTML = "Looks good <kbd>Enter</kbd>";
+  (VIEWS[it.kind] || VIEWS.generic)(it, v);
+  requestAnimationFrame(() => fitAll(v));
+}
+
+// Shrink the header one step at a time until the stage tabs fit.
+function fitHeader() {
+  const h = document.querySelector("header"), nav = $("tabs");
+  h.classList.remove("tight", "tighter");
+  for (const c of ["tight", "tighter"]) {
+    if (nav.scrollWidth <= nav.clientWidth + 1) break;
+    h.classList.add(c);
+  }
+}
+
+function renderSummary(st, v) {
+  $("title").textContent = st.label + (st.items.length ? ": summary" : "");
+  $("status").className = "status"; $("status").textContent = "";
+  $("pos").textContent = "";
+  $("okBtn").disabled = false;
+  $("changeBtn").disabled = true;
+  if (!st.items.length) {
+    $("hint").innerHTML = "<b>Not ready</b>Nothing to look at in this stage yet.";
+    const ns = nextStageWithWork();
+    $("okBtn").innerHTML = ns >= 0 ? `Go to ${esc(S.stages[ns].label)} <kbd>Enter</kbd>` : "Nothing left to look at";
+    $("okBtn").disabled = ns < 0;
+    v.innerHTML = `<div class="panel todo"><p>To fill this stage: ${esc(st.todo)}.</p><p>Then reload this page (<kbd>⌘</kbd><kbd>R</kbd>); your place and verdicts are kept.</p></div>`;
+    return;
+  }
+  const by = { ok: [], change: [], open: [] };
+  st.items.forEach((it, k) => { const s = state(it); (s === "ok" ? by.ok : s === "change" ? by.change : by.open).push(k); });
+  const allOk = by.ok.length === st.items.length;
+  const gateLine = st.gate ? `<p class="gate"><b>Gate “${esc(st.gate)}”:</b> ${esc(st.gateState)} — ${esc(st.gateDetail)}</p>` : "";
+  const approve = st.gate ? `<button class="btn gate" id="approveBtn" ${allOk && st.gateState !== "approved" ? "" : "disabled"}>Approve the ${esc(st.gate)} gate <kbd>A</kbd></button>
+     ${allOk ? "" : '<p class="gate">Every item must be “looks good” first.</p>'}` : "";
+  v.innerHTML = `<div class="sum">
+    <div class="counts">
+      <div class="count"><span>Looks good</span><b style="color:var(--ok)">${by.ok.length}</b></div>
+      <div class="count"><span>Needs change</span><b style="color:var(--change)">${by.change.length}</b></div>
+      <div class="count"><span>Not looked at</span><b>${by.open.length}</b></div>
+      ${gateLine}${approve}
+      <div class="pair"><button class="btn" id="generalBtn">${S.general.note ? "Edit overall note" : "Overall note"} <kbd>G</kbd></button>
+      ${allNotes().length ? `<button class="btn change" id="copyBtn2">Copy all (${allNotes().length}) <kbd>E</kbd></button>` : ""}</div>
+    </div>
+    <div class="panel fit" data-fit><p class="label">Notes for the next round</p><div class="notes">${S.general.note
+      ? `<button class="note" id="generalNote"><b>Overall</b>${esc(S.general.note)}</button>` : ""}${by.change.map((k) =>
+      `<button class="note" data-item="${k}"><b>${esc(st.items[k].title)}</b>${esc(S.decisions[st.items[k].id].note || "(no note)")}</button>`).join("") || '<p class="body">No change asked for in this stage.</p>'}</div></div>
+  </div>`;
+  $("hint").innerHTML = by.open.length ? `<b>Next</b><kbd>U</kbd> goes to the first item you have not looked at.`
+    : by.change.length ? "<b>Next</b><kbd>E</kbd> copies every note; paste it into the chat. Reload after the fixes." : "<b>Done</b>Everything here looks good.";
+  const ns = nextStageWithWork();
+  $("okBtn").innerHTML = ns >= 0 ? `Go to ${esc(S.stages[ns].label)} <kbd>Enter</kbd>` : "Nothing left to look at";
+  $("okBtn").disabled = ns < 0;
+  const ab = $("approveBtn");
+  if (ab) ab.onclick = approveGate;
+  const cb = $("copyBtn2");
+  if (cb) cb.onclick = copyFeedback;
+  $("generalBtn").onclick = openGeneral;
+  const gn = $("generalNote");
+  if (gn) gn.onclick = openGeneral;
+  requestAnimationFrame(() => fitAll(v));
+}
+
+const VIEWS = {
+  "script-overview"(it, v) {
+    const s = it.data.summary, max = Math.max(...s.chapters.map((c) => c.minutes), 1);
+    const over = s.minutes > s.targetMinutes;
+    v.innerHTML = `<div class="split"><div class="panel fit" data-fit>
+        <p class="label">Estimated length</p>
+        <p class="big ${over ? "over" : ""}">${s.minutes} min <small>target ${s.targetMinutes} · ${s.lines} lines</small></p>
+        <div class="bars">${s.chapters.map((c) => `<div class="bar"><span>${c.n}. ${esc(c.title)}</span><span class="track"><i style="width:${c.minutes / max * 100}%"></i></span><span>${c.minutes} min</span></div>`).join("")}</div>
+        ${Object.keys(s.shorts).length ? `<p class="label" style="margin-top:14px">Marked for Shorts</p><ul class="plain">${Object.entries(s.shorts).map(([k, x]) => `<li>${esc(k)}: ${esc(x.from)}–${esc(x.to)}, ~${x.seconds} s</li>`).join("")}</ul>` : ""}
+      </div><div class="panel fit" data-fit>
+        <p class="label">Whole-script flags</p>
+        ${it.data.findings.length ? `<div class="chips">${it.data.findings.map(chip).join("")}</div>` : '<p class="body">None.</p>'}
+        <p class="body" style="margin-top:14px">${it.data.lineFlags} flag(s) on single lines; they show on the line in the next pages.</p>
+      </div></div>`;
+  },
+  "script-page"(it, v) {
+    v.innerHTML = `<div class="lines" data-fit-scale>${it.data.lines.map((ln) => {
+      const err = ln.flags.some((f) => f.severity === "error"), warn = ln.flags.length && !err;
+      return `<div class="ln ${err ? "has-err" : warn ? "has-warn" : ""}"><div class="meta"><b>${esc(ln.id)}</b>${esc(ln.who)}</div><div>
+        <p class="sub">${ico("sub")}${rich(ln.subtitle)}</p>
+        <p class="fish">${ico("voice")}${fishHtml(ln.fish)}</p>
+        <p class="scene">${ico("screen")}${esc(ln.scene)}</p>
+        ${ln.flags.length ? `<div class="chips">${ln.flags.map(chip).join("")}</div>` : ""}</div></div>`;
+    }).join("")}</div>`;
+  },
+  picture(it, v) {
+    const d = it.data;
+    v.innerHTML = `<div class="split"><div class="media"><img src="${media(it.media[0])}" alt="${esc(d.description)}"></div>
+      <div class="panel fit" data-fit>
+        <p class="label">The line it goes with${d.line ? " · " + esc(d.line) : ""}</p>
+        <p class="said">${d.who ? `<span class="who">${esc(d.who)}</span>` : ""}${rich(d.subtitle) || "—"}</p>
+        <p class="label">What it should show</p><p class="body" lang="en">${esc(d.description)}</p>
+        ${d.pickReason ? `<p class="label">Why this take</p><p class="body" lang="en">${esc(d.pickReason)}</p>` : ""}
+        <p class="label">File</p><p class="body">${esc(d.file)}</p>
+      </div></div>`;
+  },
+  storyboard(it, v) {
+    const d = it.data;
+    v.innerHTML = `<div class="split"><div class="media"><img src="${media(it.media[0])}" alt="Scene ${esc(d.scene)}"></div>
+      <div class="panel fit" data-fit>
+        <p class="label">${esc(d.time)} · ${d.seconds} s · scene ${esc(d.scene)}${d.image ? " · " + esc(d.image) : ""}</p>
+        ${d.lines.map((l) => `<p class="said">${l.who ? `<span class="who">${esc(l.who)}</span>` : ""}${rich(l.text)}</p>`).join("") || '<p class="body">(nothing said)</p>'}
+      </div></div>`;
+  },
+  video(it, v) {
+    const d = it.data;
+    const frag = d.end ? `#t=${d.start},${d.end}` : d.start ? `#t=${d.start}` : "";
+    v.innerHTML = `<div class="split"><div class="media"><video id="vid" controls preload="metadata" src="${media(it.media[0])}${frag}"></video></div>
+      <div class="panel fit" data-fit><p class="label">What plays</p>
+        <p class="body">${esc(d.file)}${d.end ? `<br>${clock(d.start)} – ${clock(d.end)} (${clock(d.end - d.start)})` : ""}</p>
+        <p class="body"><kbd>Space</kbd> play / pause. It stops at the end of the chapter.</p></div></div>`;
+    keepInRange($("vid"), d);
+  },
+  short(it, v) {
+    const d = it.data;
+    v.innerHTML = `<div class="split tall"><div class="media" style="aspect-ratio:9/16"><video id="vid" controls preload="metadata" src="${media(it.media[0])}"></video></div>
+      <div class="panel fit" data-fit>
+        <p class="label">Headline on screen</p><p class="said">${d.headline.map(esc).join("<br>")}</p>
+        <p class="label">Title</p><p class="body">${esc(d.title)}</p>
+        <p class="label">Lines</p><p class="body">${esc((d.lines || []).join(" – "))}</p>
+        <p class="label">Description</p><p class="body" style="white-space:pre-wrap">${esc(d.description)}</p></div></div>`;
+  },
+  "publish-title"(it, v) {
+    const d = it.data;
+    v.innerHTML = `<div class="split"><div class="yt">${it.media[0] ? `<img src="${media(it.media[0])}" alt="Thumbnail">` : '<p class="body">No thumbnail set.</p>'}
+        <h2>${esc(d.title)}</h2></div>
+      <div class="panel fit" data-fit><p class="label">Other titles to try (A/B)</p>
+        <ol class="plain">${d.alternatives.map((t) => `<li>${esc(t)}</li>`).join("") || "<li>none</li>"}</ol></div></div>`;
+  },
+  "publish-thumbs"(it, v) {
+    v.innerHTML = `<div class="thumbs">${it.media.map((m, k) => `<figure class="${it.data.names[k] === it.data.current ? "current" : ""}"><img src="${media(m)}" alt="${esc(it.data.names[k])}">
+      <figcaption>${esc(it.data.names[k])}${it.data.names[k] === it.data.current ? " · used now" : ""}</figcaption></figure>`).join("")}</div>`;
+  },
+  "publish-description"(it, v) { v.innerHTML = `<div class="panel" style="height:100%"><div class="desc" data-fit>${esc(it.data.text)}</div></div>`; },
+  "outline-angle"(it, v) {
+    const d = it.data;
+    v.innerHTML = `<div class="panel fit roomy" data-fit style="height:100%"><p class="label">Angle</p><p class="said">${rich(d.angle)}</p>
+      ${d.whyNow ? `<p class="label">Why now</p><p class="body">${rich(d.whyNow)}</p>` : ""}${d.fresh ? `<p class="label">What Japan has not covered</p><p class="body">${rich(d.fresh)}</p>` : ""}</div>`;
+  },
+  "outline-chapters"(it, v) {
+    v.innerHTML = `<div class="panel fit roomy" data-fit style="height:100%"><ol class="plain" start="0">${it.data.chapters.map((c) =>
+      `<li><b>${esc(c.title)}</b>${c.beat ? " — " + rich(c.beat) : ""}${c.minutes ? ` <span class="pos">(${c.minutes} min)</span>` : ""}</li>`).join("")}</ol></div>`;
+  },
+  "outline-cuts"(it, v) { v.innerHTML = `<div class="panel fit roomy" data-fit style="height:100%"><ul class="plain">${it.data.cuts.map((c) => `<li>${rich(typeof c === "string" ? c : c.what + (c.why ? " — " + c.why : ""))}</li>`).join("")}</ul></div>`; },
+  "outline-packaging"(it, v) {
+    const d = it.data;
+    v.innerHTML = `<div class="panel fit roomy" data-fit style="height:100%"><p class="label">Title</p><p class="said" style="font-size:28px">${rich(d.title)}</p>
+      ${d.thumbnail ? `<p class="label">Thumbnail text</p><p class="said">${rich(d.thumbnail)}</p>` : ""}
+      ${d.premise ? `<p class="label">Premise shown in the opening</p><p class="body">${rich(d.premise)}</p>` : ""}
+      ${d.payoff ? `<p class="label">Where the film pays it off</p><p class="body">${rich(d.payoff)}</p>` : ""}
+      ${d.evidence ? `<p class="label">Evidence (dated)</p><p class="body">${rich(d.evidence)}</p>` : ""}</div>`;
+  },
+  "outline-opening"(it, v) {
+    v.innerHTML = `<div class="panel fit roomy" data-fit style="height:100%">${it.data.opening.map((l) => `<p class="said">${l.who ? `<span class="who">${esc(l.who)}</span>` : ""}${rich(l.text || l.subtitle || "")}</p>`).join("")}</div>`;
+  },
+  generic(it, v) { v.innerHTML = `<pre class="panel" style="height:100%;white-space:pre-wrap">${esc(JSON.stringify(it.data, null, 1))}</pre>`; },
+};
+// Small icons in front of the three parts of a script line; hovering one says what that part is.
+const ICONS = {
+  sub: ["Subtitle: the words viewers read on screen",
+    '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 12h5M13 12h5M6 16h8"/>'],
+  voice: ["Voice: what Fish reads aloud, spelled for sound (わ for は, kana for tricky readings); [brackets] set the tone",
+    '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>'],
+  screen: ["On screen: the picture, cards, source tags and motion for this line",
+    '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 17 6-6 5 5 3-3 6 6"/><circle cx="16" cy="9" r="1.6"/>'],
+};
+function ico(kind) {
+  const [label, paths] = ICONS[kind];
+  return `<span class="ico" role="img" aria-label="${esc(label)}" title="${esc(label)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg></span>`;
+}
+function chip(f) { return `<span class="chip ${f.severity}" lang="ja"><b>${esc(f.rule)}</b> ${esc(f.text.replace(/^line \S+: /, ""))}<span class="fix">→ ${esc(f.fix)}</span></span>`; }
+function clock(s) { s = Math.max(0, s); return Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0"); }
+function keepInRange(el, d) {
+  if (!el) return;
+  el.addEventListener("loadedmetadata", () => { if (d.start && el.currentTime < d.start) el.currentTime = d.start; });
+  el.addEventListener("timeupdate", () => { if (d.end && el.currentTime >= d.end) el.pause(); });
+}
+
+// Shrink text until it fits: whole script pages by a scale, other panels by font size. Nothing scrolls.
+function fitAll(v) {
+  const scaled = v.querySelector("[data-fit-scale]");
+  if (scaled) {
+    let sc = 1;
+    v.style.setProperty("--clamp", 2);
+    while (scaled.scrollHeight > v.clientHeight + 1 && sc > 0.62) { sc -= 0.04; v.style.setProperty("--scale", sc.toFixed(2)); }
+    if (scaled.scrollHeight > v.clientHeight + 1) v.style.setProperty("--clamp", 1);
+  }
+  v.querySelectorAll("[data-fit]").forEach((el) => {
+    let k = 1;
+    const kids = el.querySelectorAll(".said, .body, .bar, .chip, li, .note");
+    while ((el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) && k > 0.6) {
+      k -= 0.05;
+      (kids.length ? kids : [el]).forEach((c) => { c.style.fontSize = ""; const base = parseFloat(getComputedStyle(c).fontSize); c.style.fontSize = Math.max(13, base * k) + "px"; });
+    }
+  });
+  // Never hide text silently: say so when something still does not fit.
+  const over = [...v.querySelectorAll("[data-fit], [data-fit-scale]")].some((el) => el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2);
+  if (over) v.insertAdjacentHTML("beforeend", '<div class="clipped" lang="en">Some text does not fit: make the window larger</div>');
+}
+
+// --------------------------------------------------------------------------------------------------------------- actions
+function go(si, ii) { stageIx = si; itemIx = ii; render(); $("title").focus({ preventScroll: true }); }
+function nextOpen() {
+  const k = firstOpen(stageIx, itemIx + 1);
+  if (k < items().length) return go(stageIx, k);
+  const before = firstOpen(stageIx, 0);
+  go(stageIx, before < itemIx ? before : items().length);
+}
+async function verdict(v, note = "") {
+  const it = item();
+  if (!it) return;
+  try {
+    const r = await api("/api/verdict", { id: it.id, sha: it.sha, verdict: v, note });
+    if (r.decision) S.decisions[it.id] = r.decision; else delete S.decisions[it.id];
+    if (v === "clear") render(); else nextOpen();
+  } catch (e) {
+    toast(e.status === 409 ? "This item changed on disk. Reloaded: look again." : "Not saved: " + e.message);
+    if (e.status === 409) load(true);
+  }
+}
+async function approveGate() {
+  const st = stage();
+  try {
+    const r = await api("/api/approve", { stage: st.id });
+    toast(`${st.gate} gate approved (${r.gate.sha256.slice(0, 12)})`);
+    await load(true);
+  } catch (e) { toast("Not approved: " + e.message); }
+}
+// The next stage (after this one, wrapping) that still has something to look at, or -1.
+function nextStageWithWork() {
+  for (let k = 1; k < S.stages.length; k++) { const si = (stageIx + k) % S.stages.length; if (S.stages[si].items.some(needsLook)) return si; }
+  return -1;
+}
+function primary() {
+  if (item()) return verdict("ok");
+  const si = nextStageWithWork();
+  if (si >= 0) go(si, firstOpen(si));
+}
+let noteMode = "item";
+function openNote() {
+  if (!item()) return;
+  noteMode = "item";
+  $("noteTitle").textContent = "What should change?";
+  const d = S.decisions[item().id];
+  $("note").value = d && d.verdict === "change" ? d.note : "";
+  const vd = $("vid");
+  if (vd) {   // a note on a video starts with where you are in it
+    vd.pause();
+    const at = (item().id.startsWith("final:changes") || item().kind === "short" ? "clip " : "") + clock(vd.currentTime);
+    if (!$("note").value) $("note").value = `at ${at}: `;
+    else if (!$("note").value.includes(at)) $("note").value += `\nat ${at}: `;
+  }
+  $("noteSheet").classList.add("open");
+  $("note").focus();
+}
+function closeSheets() { for (const id of ["noteSheet", "help", "copySheet"]) $(id).classList.remove("open"); }
+
+// ------------------------------------------------------------------------------------------------------------- feedback
+// Every "needs change" note, in stage and item order, with what the agent needs to find the thing it is about.
+function allNotes() {
+  const out = [], seen = new Set();
+  if (S.general && S.general.note) out.push({ stage: "Overall", it: null, id: "overall", d: { note: S.general.note, title: "The whole episode" } });
+  for (const st of S.stages) for (const it of st.items) {
+    seen.add(it.id);
+    const d = S.decisions[it.id];
+    if (d && d.verdict === "change") out.push({ stage: st.label, it, d, stale: d.sha !== it.sha });
+  }
+  for (const [id, d] of Object.entries(S.decisions)) if (d.verdict === "change" && !seen.has(id)) out.push({ stage: "Gone from the page", it: null, id, d });
+  return out;
+}
+function where(it) {
+  const d = it.data || {};
+  const ids = (d.lines || []).map((l) => (l && l.id) || "").filter(Boolean);
+  const range = ids.length > 1 ? `lines ${ids[0]}–${ids[ids.length - 1]}` : ids.length ? `line ${ids[0]}` : "";
+  switch (it.kind) {
+    case "picture": return [d.line && `line ${d.line}${d.subtitle ? " 「" + d.subtitle.replace(/\*\*/g, "") + "」" : ""}`, d.path || d.file].filter(Boolean).join(" · ");
+    case "storyboard": return [`scene ${d.scene} at ${d.time}`, range, d.image && `picture ${d.image}`].filter(Boolean).join(" · ");
+    case "video": return [d.file, d.end ? `${clock(d.start)}–${clock(d.end)}` : ""].filter(Boolean).join(" · ");
+    case "script-page": return range;
+    case "short": return [d.lines && d.lines.join("–"), d.title].filter(Boolean).join(" · ");
+    default: return "";
+  }
+}
+function feedbackText() {
+  const notes = allNotes();
+  const head = [`Review feedback: ${S.episode} (${S.path})`, `${notes.length} note${notes.length === 1 ? "" : "s"}, ${new Date().toISOString().slice(0, 10)}`, ""];
+  let last = "";
+  const body = notes.map((n, k) => {
+    const sec = n.stage !== last ? `## ${n.stage}\n` : "";
+    last = n.stage;
+    const title = n.it ? n.it.title : (n.d.title || n.id);
+    if (n.id === "overall") return `${sec}${k + 1}. ${title}\n   ${n.d.note.replace(/\n/g, "\n   ")}\n`;
+    const loc = n.it ? where(n.it) : "";
+    return `${sec}${k + 1}. ${title}${loc ? " — " + loc : ""}  [${n.it ? n.it.id : n.id}]${n.stale ? " (changed since this note)" : ""}\n   ${n.d.note.replace(/\n/g, "\n   ")}\n`;
+  });
+  return head.concat(body).join("\n").trim() + "\n";
+}
+async function copyFeedback() {
+  if (!allNotes().length) return toast("No notes yet: press X on anything that should change, or G for an overall note.");
+  const text = feedbackText();
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`Copied ${allNotes().length} note(s). Paste them into the chat.`);
+  } catch (e) {
+    $("copyText").value = text;
+    $("copySheet").classList.add("open");
+    $("copyText").focus(); $("copyText").select();
+  }
+}
+function openGeneral() {
+  noteMode = "general";
+  $("noteTitle").textContent = "Overall note on the whole episode";
+  $("note").value = S.general.note || "";
+  $("noteSheet").classList.add("open");
+  $("note").focus();
+}
+async function saveGeneral() {
+  const n = $("note").value.trim();
+  closeSheets();
+  try {
+    const r = await api("/api/general", { note: n });
+    S.general = r.general;
+    toast(n ? "Overall note saved." : "Overall note removed.");
+    render();
+  } catch (e) { toast("Not saved: " + e.message); }
+}
+function saveNote() {
+  if (noteMode === "general") return saveGeneral();
+  const n = $("note").value.trim();
+  if (!n) { $("note").focus(); return toast("Write what should change (or Esc)."); }
+  closeSheets(); verdict("change", n);
+}
+function togglePlay() { const vd = $("vid"); if (vd) vd.paused ? vd.play() : vd.pause(); }
+
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if ($("noteSheet").classList.contains("open")) {
+    if (e.key === "Escape") { e.preventDefault(); closeSheets(); }
+    else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); saveNote(); }
+    return;
+  }
+  if ($("copySheet").classList.contains("open")) { if (e.key === "Escape") { e.preventDefault(); closeSheets(); } return; }
+  if ($("help").classList.contains("open")) { if (e.key === "Escape" || e.key === "?") { e.preventDefault(); closeSheets(); } return; }
+  if (e.target.closest && e.target.closest("video") && [" ", "ArrowLeft", "ArrowRight"].includes(e.key)) e.target.blur();
+  const k = e.key;
+  const act = {
+    Enter: primary, k: primary, K: primary, x: openNote, X: openNote, f: openNote, F: openNote,
+    ArrowLeft: () => itemIx > 0 ? go(stageIx, itemIx - 1) : stageIx > 0 && go(stageIx - 1, S.stages[stageIx - 1].items.length),
+    ArrowRight: () => itemIx < items().length ? go(stageIx, itemIx + 1) : stageIx < S.stages.length - 1 && go(stageIx + 1, 0),
+    " ": togglePlay, u: () => go(stageIx, firstOpen(stageIx)), U: () => go(stageIx, firstOpen(stageIx)),
+    s: () => go(stageIx, items().length), S: () => go(stageIx, items().length),
+    c: () => verdict("clear"), C: () => verdict("clear"), e: copyFeedback, E: copyFeedback, g: openGeneral, G: openGeneral,
+    a: () => { const b = $("approveBtn"); if (b && !b.disabled) approveGate(); }, A: () => { const b = $("approveBtn"); if (b && !b.disabled) approveGate(); },
+    "?": () => $("help").classList.add("open"), Escape: closeSheets,
+  }[k] || (/^[1-9]$/.test(k) && +k <= S.stages.length ? () => go(+k - 1, firstOpen(+k - 1)) : null);
+  if (!act || !S) return;
+  if (e.target.tagName === "BUTTON" && (k === "Enter" || k === " ")) return;   // let a focused button do its own click
+  e.preventDefault(); act();
+});
+$("okBtn").onclick = primary;
+$("changeBtn").onclick = openNote;
+$("backBtn").onclick = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
+$("noteSave").onclick = saveNote;
+$("noteCancel").onclick = closeSheets;
+$("helpBtn").onclick = () => $("help").classList.add("open");
+$("helpClose").onclick = closeSheets;
+$("copyBtn").onclick = copyFeedback;
+$("copyClose").onclick = closeSheets;
+$("tabs").onclick = (e) => { const b = e.target.closest("[data-stage]"); if (b) go(+b.dataset.stage, firstOpen(+b.dataset.stage)); };
+$("strip").onclick = (e) => { const b = e.target.closest("[data-item]"); if (b) go(stageIx, +b.dataset.item); };
+$("view").onclick = (e) => { const b = e.target.closest(".note[data-item]"); if (b) go(stageIx, +b.dataset.item); };
+window.addEventListener("resize", () => S && render());
+load(false).catch((e) => { $("view").innerHTML = `<div class="panel todo">Could not load the review (${esc(e.message)}). Is <code>dd.py review</code> still running? Open the address it printed.</div>`; });
+</script>
+</body>
+</html>

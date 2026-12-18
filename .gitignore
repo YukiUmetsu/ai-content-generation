@@ -27,3 +27,7 @@ apps/web/.qa/
 *.keystore
 
 .superpowers/
+
+# Python bytecode
+__pycache__/
+*.pyc
