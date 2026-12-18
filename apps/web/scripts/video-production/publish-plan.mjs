@@ -264,7 +264,9 @@ export function readCues(text, type) {
   for (const [index, line] of lines.entries()) {
     const time = CUE_TIME.exec(line);
     if (!time) {
-      if (line.includes("-->")) throw Error(`line ${index + 1} has "-->" but no cue times that the CLI can read`);
+      // WebVTT allows "-->" only in a timing line. SRT cue text can hold it, so there only a line after a blank line or an index counts.
+      const timingPlace = type === ".vtt" || /^\s*\d*\s*$/u.test(lines[index - 1] ?? "");
+      if (timingPlace && line.includes("-->")) throw Error(`line ${index + 1} has "-->" but no cue times that the CLI can read`);
       continue;
     }
     const from = seconds(...time.slice(1, 5)), to = seconds(...time.slice(5, 9));

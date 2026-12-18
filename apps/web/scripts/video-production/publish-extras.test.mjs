@@ -70,6 +70,8 @@ test("reads the size of PNG and JPEG pictures, and the cues of SRT and WebVTT fi
   // Long files and arrows with no spaces count; a timing line that does not parse is an error, not a lost cue.
   assert.deepEqual(readCues("1\r\n00:00:01,000-->00:00:02,000\r\nA\r\n\r\n2\r\n100:00:00,000 --> 100:00:01,500\r\nB\r\n", ".srt"), { cues: 2, end: 360001.5 });
   assert.throws(() => readCues("1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n0:0:3,000 --> 0:0:4,000\nB\n", ".srt"), /line 6 has "-->"/u);
+  assert.deepEqual(readCues("1\n00:00:01,000 --> 00:00:02,000\nInput --> output\n", ".srt"), { cues: 1, end: 2 });   // SRT text can hold "-->"
+  assert.throws(() => readCues("WEBVTT\n\n00:01.000 --> 00:02.000\nInput --> output\n", ".vtt"), /line 4 has "-->"/u);
   assert.throws(() => readCues("1\n00:00:00,000 --> 00:00:01,000\n\n", ".srt"), /has no text/u);
   assert.throws(() => readCues("just words", ".srt"), /no cues/u);
 
