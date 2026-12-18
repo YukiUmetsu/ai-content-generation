@@ -109,6 +109,10 @@ After a review, press **E** (or **Copy feedback**) and paste into the chat. Each
 item, its line ids, the picture file or the scene and time, and the item id. `dd.py review <ep> --notes` prints the same notes
 in the terminal. The agent turns them into an edits file (below) for the script, or into picture and film fixes.
 
+A script page is cut by line count, so an edit that adds or removes lines can move a page's start and give it a new id. A note on
+the old page is never dropped: it stays in the copy and in `--notes` marked "gone from the page", and shows dashed in that
+stage's summary. Click it there to remove it once it is done.
+
 ## The script check
 
 `dd.py check <ep>` runs on `script.md` before anything is voiced. It writes `review/check.json` and exits 1 on errors. It

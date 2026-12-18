@@ -136,6 +136,7 @@ ol.plain, ul.plain { margin: 0; padding-left: 1.4em; font-size: 18px; line-heigh
 .notes { display: flex; flex-direction: column; gap: 8px; }
 .note { text-align: left; background: var(--change-soft); border: 0; border-radius: 10px; padding: 8px 12px; font-size: 15px; line-height: 1.5; }
 .note b { display: block; }
+.note.gone { background: #fff; border: 2px dashed var(--change); }
 .clipped { position: absolute; right: 12px; bottom: 12px; background: var(--err); color: #fff; font-size: 15px; font-weight: 700; padding: 6px 12px; border-radius: 8px; }
 .todo { font-size: 18px; line-height: 1.6; }
 .todo code { background: #ebe8f1; padding: 1px 6px; border-radius: 5px; }
@@ -343,6 +344,7 @@ function renderSummary(st, v) {
   const by = { ok: [], change: [], open: [] };
   st.items.forEach((it, k) => { const s = state(it); (s === "ok" ? by.ok : s === "change" ? by.change : by.open).push(k); });
   const allOk = by.ok.length === st.items.length;
+  const gone = goneNotes(st);
   const gateLine = st.gate ? `<p class="gate"><b>Gate “${esc(st.gate)}”:</b> ${esc(st.gateState)} — ${esc(st.gateDetail)}</p>` : "";
   const approve = st.gate ? `<button class="btn gate" id="approveBtn" ${allOk && st.gateState !== "approved" ? "" : "disabled"}>Approve the ${esc(st.gate)} gate <kbd>A</kbd></button>
      ${allOk ? "" : '<p class="gate">Every item must be “looks good” first.</p>'}` : "";
@@ -357,7 +359,9 @@ function renderSummary(st, v) {
     </div>
     <div class="panel fit" data-fit><p class="label">Notes for the next round</p><div class="notes">${S.general.note
       ? `<button class="note" id="generalNote"><b>Overall</b>${esc(S.general.note)}</button>` : ""}${by.change.map((k) =>
-      `<button class="note" data-item="${k}"><b>${esc(st.items[k].title)}</b>${esc(S.decisions[st.items[k].id].note || "(no note)")}</button>`).join("") || '<p class="body">No change asked for in this stage.</p>'}</div></div>
+      `<button class="note" data-item="${k}"><b>${esc(st.items[k].title)}</b>${esc(S.decisions[st.items[k].id].note || "(no note)")}</button>`).join("")}${gone.map(([id, d]) =>
+      `<button class="note gone" data-gone="${esc(id)}"><b>${esc(d.title || id)} · gone from the page (it changed after an edit). Click to remove once done.</b>${esc(d.note || "(no note)")}</button>`).join("")}${
+      by.change.length || gone.length ? "" : '<p class="body">No change asked for in this stage.</p>'}</div></div>
   </div>`;
   $("hint").innerHTML = by.open.length ? `<b>Next</b><kbd>U</kbd> goes to the first item you have not looked at.`
     : by.change.length ? "<b>Next</b><kbd>E</kbd> copies every note; paste it into the chat. Reload after the fixes." : "<b>Done</b>Everything here looks good.";
@@ -531,7 +535,7 @@ async function verdict(v, note = "") {
     if (v === "clear") render(); else nextOpen();
   } catch (e) {
     toast(e.status === 409 ? "This item changed on disk. Reloaded: look again." : "Not saved: " + e.message);
-    if (e.status === 409) load(true);
+    if (e.status === 409) load(true).catch((er) => toast("Could not reload: " + er.message));
   }
 }
 async function approveGate() {
@@ -572,6 +576,17 @@ function openNote() {
 function closeSheets() { for (const id of ["noteSheet", "help", "copySheet"]) $(id).classList.remove("open"); }
 
 // ------------------------------------------------------------------------------------------------------------- feedback
+// "Needs change" notes of a stage whose item is no longer on the page (a script page that reflowed after an edit).
+function goneNotes(st) {
+  const ids = new Set(st.items.map((i) => i.id));
+  return Object.entries(S.decisions).filter(([id, d]) => d.verdict === "change" && id.startsWith(st.id + ":") && !ids.has(id));
+}
+async function removeGone(id) {
+  const d = S.decisions[id];
+  if (!d || !confirm(`Remove this note?\n\n${d.note}`)) return;
+  try { await api("/api/verdict", { id, sha: "", verdict: "clear" }); delete S.decisions[id]; render(); }
+  catch (e) { toast("Not removed: " + e.message); }
+}
 // Every "needs change" note, in stage and item order, with what the agent needs to find the thing it is about.
 function allNotes() {
   const out = [], seen = new Set();
@@ -607,7 +622,8 @@ function feedbackText() {
     const title = n.it ? n.it.title : (n.d.title || n.id);
     if (n.id === "overall") return `${sec}${k + 1}. ${title}\n   ${n.d.note.replace(/\n/g, "\n   ")}\n`;
     const loc = n.it ? where(n.it) : "";
-    return `${sec}${k + 1}. ${title}${loc ? " — " + loc : ""}  [${n.it ? n.it.id : n.id}]${n.stale ? " (changed since this note)" : ""}\n   ${n.d.note.replace(/\n/g, "\n   ")}\n`;
+    const flag = n.stale ? " (changed since this note)" : n.it ? "" : " (gone from the page since this note: check whether it is done)";
+    return `${sec}${k + 1}. ${title}${loc ? " — " + loc : ""}  [${n.it ? n.it.id : n.id}]${flag}\n   ${n.d.note.replace(/\n/g, "\n   ")}\n`;
   });
   return head.concat(body).join("\n").trim() + "\n";
 }
@@ -652,7 +668,8 @@ document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if ($("noteSheet").classList.contains("open")) {
     if (e.key === "Escape") { e.preventDefault(); closeSheets(); }
-    else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); saveNote(); }
+    // keyCode 229: Safari sends the Enter that confirms Japanese input with isComposing false.
+    else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveNote(); }
     return;
   }
   if ($("copySheet").classList.contains("open")) { if (e.key === "Escape") { e.preventDefault(); closeSheets(); } return; }
@@ -684,8 +701,15 @@ $("copyBtn").onclick = copyFeedback;
 $("copyClose").onclick = closeSheets;
 $("tabs").onclick = (e) => { const b = e.target.closest("[data-stage]"); if (b) go(+b.dataset.stage, firstOpen(+b.dataset.stage)); };
 $("strip").onclick = (e) => { const b = e.target.closest("[data-item]"); if (b) go(stageIx, +b.dataset.item); };
-$("view").onclick = (e) => { const b = e.target.closest(".note[data-item]"); if (b) go(stageIx, +b.dataset.item); };
-window.addEventListener("resize", () => S && render());
+$("view").onclick = (e) => {
+  const b = e.target.closest(".note[data-item]"); if (b) return go(stageIx, +b.dataset.item);
+  const g = e.target.closest(".note[data-gone]"); if (g) removeGone(g.dataset.gone);
+};
+window.addEventListener("resize", () => {
+  if (!S || document.fullscreenElement || document.webkitFullscreenElement) return;
+  if ($("vid")) return fitHeader();   // rebuilding the view would restart the video (and leave full screen)
+  render();
+});
 load(false).catch((e) => { $("view").innerHTML = `<div class="panel todo">Could not load the review (${esc(e.message)}). Is <code>dd.py review</code> still running? Open the address it printed.</div>`; });
 </script>
 </body>

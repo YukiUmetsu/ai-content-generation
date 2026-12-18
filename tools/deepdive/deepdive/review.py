@@ -277,8 +277,9 @@ class Review:
                 if s["gate"]:
                     s["gateState"], s["gateDetail"] = gate_rows[s["gate"]]
             self.media = self._next
-            return {"episode": self.ep.id, "dir": self.ep.dir.name, "path": str(self.ep.dir), "stages": stages, "decisions": self.decisions()["items"],
-                    "general": self.decisions().get("general", {})}
+            dec = self.decisions()
+            return {"episode": self.ep.id, "dir": self.ep.dir.name, "path": str(self.ep.dir), "stages": stages, "decisions": dec["items"],
+                    "general": dec.get("general", {})}
 
     def decisions_file(self):
         return self.ep.review_dir / "decisions.json"
@@ -293,6 +294,12 @@ class Review:
         st = self.state()
         cur = next((i for s in st["stages"] for i in s["items"] if i["id"] == item_id), None)
         if cur is None:
+            if verdict == "clear":   # a note on an item that is gone from the page (its page changed after an edit) can still be removed
+                with self.lock:
+                    doc = self.decisions()
+                    if doc["items"].pop(item_id, None) is not None:
+                        self._write_decisions(doc)
+                        return None
             raise KeyError(f"no item {item_id}")
         if cur["sha"] != sha:
             raise ValueError("the item changed since the page loaded it; reload")
@@ -349,6 +356,11 @@ class Review:
                     stale = "" if d["sha"] == i["sha"] else "  (changed since this note)"
                     lines = ",".join(ln["id"] for ln in i["data"].get("lines", []) if isinstance(ln, dict) and "id" in ln)
                     rows.append(f"[{s['id']}] {i['title']}{' (' + lines + ')' if lines else ''}{stale}\n    {d['note'] or '(no note)'}")
+        shown = {i["id"] for s in st["stages"] for i in s["items"]}
+        for iid, d in dec.items():   # notes whose item is gone (a script page that reflowed after an edit): never drop them silently
+            if d["verdict"] == "change" and iid not in shown:
+                rows.append(f"[{iid.split(':')[0]}] {d.get('title', iid)}  (gone from the page since this note: check whether it is done)\n"
+                            f"    {d['note'] or '(no note)'}")
         return rows
 
 
@@ -422,7 +434,10 @@ def make_handler(review, token, port_ref):
             if u.path == "/api/state":
                 if not secrets.compare_digest(self.headers.get("X-Review-Token", ""), token):
                     return self._deny("token")
-                return self._send(200, review.state())
+                try:
+                    return self._send(200, review.state())
+                except Exception as e:   # say what broke instead of dropping the connection
+                    return self._send(500, {"error": f"{type(e).__name__}: {e}"})
             m = re.fullmatch(r"/media/([0-9a-f]{16})", u.path)
             if m:
                 if not secrets.compare_digest(q.get("t", [""])[0], token):
@@ -508,6 +523,8 @@ def make_handler(review, token, port_ref):
                 return self._send(400, {"error": f"missing or unknown {e}"})
             except (ValueError, FileNotFoundError) as e:
                 return self._send(409, {"error": str(e)})
+            except Exception as e:   # say what broke instead of dropping the connection
+                return self._send(500, {"error": f"{type(e).__name__}: {e}"})
             return self._send(404, {"error": "not found"})
 
     return Handler

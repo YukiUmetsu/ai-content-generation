@@ -293,6 +293,20 @@ class ReviewPage(unittest.TestCase):
         self.rv.save_decision(it["id"], self.stage(self.rv.state(), "outline")["items"][0]["sha"], "clear")
         self.assertEqual(self.rv.decisions()["items"], {})
 
+    def test_a_note_whose_item_is_gone_is_kept_until_removed(self):
+        self.rv.save_general("x")    # writes decisions.json
+        doc = self.rv.decisions()
+        doc["items"]["script:1-c999"] = {"sha": "old", "verdict": "change", "note": "読み方を直す", "title": "1. Old page"}
+        self.rv._write_decisions(doc)
+        gone = [n for n in self.rv.notes() if "gone from the page" in n]
+        self.assertEqual(gone, ["[script] 1. Old page  (gone from the page since this note: check whether it is done)\n    読み方を直す"])
+        with self.assertRaises(KeyError):
+            self.rv.save_decision("script:1-c000", "", "clear")     # never noted: still unknown
+        with self.assertRaises(KeyError):
+            self.rv.save_decision("script:1-c999", "", "ok")        # only clearing works on a gone item
+        self.assertIsNone(self.rv.save_decision("script:1-c999", "", "clear"))
+        self.assertNotIn("script:1-c999", self.rv.decisions()["items"])
+
     def test_overall_note(self):
         self.assertEqual(self.rv.state()["general"], {})
         self.rv.save_general("  全体的にテンポが遅い  ", now="2026-12-17T10:00:00")
@@ -398,6 +412,18 @@ class ReviewServer(unittest.TestCase):
         self.assertEqual(self.api("/api/verdict", {"id": "outline:nope", "sha": "x", "verdict": "ok"})[0], 400)
         self.assertEqual(self.api("/api/verdict", {"id": "storyboard:s001", "sha": "stale", "verdict": "ok"})[0], 409)
         self.assertEqual(self.req("POST", "/api/verdict", b"x" * 70000, {"X-Review-Token": self.token, "Content-Type": "application/json"})[0], 413)
+
+    def test_a_broken_decisions_file_is_reported(self):
+        f = self.ep.review_dir / "decisions.json"
+        before = f.read_bytes() if f.exists() else None
+        try:
+            f.write_text("{broken")
+            code, body, _ = self.req("GET", "/api/state", headers={"X-Review-Token": self.token})
+            self.assertEqual(code, 500)
+            self.assertIn("JSONDecodeError", json.loads(body)["error"])
+            self.assertEqual(self.api("/api/general", {"note": "x"})[0], 409)   # a JSON error is a ValueError
+        finally:
+            f.write_bytes(before) if before is not None else f.unlink()
 
     def test_overall_note_api(self):
         code, body, _ = self.api("/api/general", {"note": "もっと短く"})
