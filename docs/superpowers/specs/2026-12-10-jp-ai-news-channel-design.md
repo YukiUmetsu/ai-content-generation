@@ -151,7 +151,7 @@ Each part is a YouTube chapter (first at 00:00, at least three, each at least 10
 | アメリカと日本で見方はどう違う? | Where the viewpoints split (§5.3): the US press, US practitioners, critics and Japanese coverage side by side, each with its source |
 | アメリカ在住の視点 | Built from the creator's note. Left out when there is no note. |
 | 日本では? | Availability in Japan, price, Japanese-language support, who it affects; Japanese coverage and reactions if they exist by then |
-| 今日の3行 + 次回 | Answer to the big question with its limits, three summary lines, and one open question |
+| まとめ + 次回 | Answer to the big question with its limits, then the **まとめ** (creator request, 2026-12-13): 4–6 concise bullet points on screen, one short line each, read aloud, each with its source in small type (the summary-lines card titled まとめ). Each bullet is an insight the episode earned (a twist, mechanism or action), not a safe restatement; caveats are spoken in the chapters, not used to dilute the まとめ. Then one open question |
 
 On demo days a トレたま-style tool corner goes between しくみ and アメリカの前提 (project N6).
 
@@ -165,6 +165,8 @@ On demo days a トレたま-style tool corner goes between しくみ and アメ�
 
 The creator asked for research "from various view points, japanese, american view points, etc." and for "deep insights". Every story therefore gets a **viewpoint set** and an **insight brief** before any script is written.
 
+On 2026-12-13 the creator added: research every deep dive this deeply, cite government research and papers, and note any problems found in that information. So every deep dive is researched in full (several independent angles, not one search), its key numbers are checked at the primary source, and its evidence problems are written down and said on air when the number is used.
+
 **Viewpoint set (`story-viewpoints/v1`).** One entry per lens, each with stored, cited passages, what that lens emphasizes, and its stance in words (no numeric score):
 
 | Lens | Where it comes from |
@@ -173,6 +175,7 @@ The creator asked for research "from various view points, japanese, american vie
 | 米メディア (US press) | Independent US reporting, including sceptical coverage |
 | 米国の現場 (US practitioners) | Hacker News threads, developer blogs, GitHub issues |
 | 懸念・規制 (critics and regulators) | Researchers, civil-society groups, US federal and state regulators, courts |
+| 政府統計・研究 (government data and research) | Government statistics and research (BLS, the Fed system, CBO, OECD, ILO, 厚労省, 内閣府, 総務省), peer-reviewed papers and working papers (NBER, SSRN, arXiv). Each cited with author or agency, title, date and link; a preprint is called a preprint |
 | 日本のメディア (Japanese press) | ITmedia, Impress, 日経クロステック, Publickey, GIGAZINE and others |
 | 日本の現場 (Japanese practitioners) | Zenn, Qiita, はてブ discussion |
 | 日本の制度・市場 (Japanese context) | Japanese law and policy (for example AI推進法, 著作権法30条の4, 個人情報保護法), availability, yen pricing, Japanese-language support |
@@ -189,6 +192,7 @@ The creator asked for research "from various view points, japanese, american vie
 - **Who wins, who loses,** including Japanese users and companies specifically.
 - **The US–Japan gap:** what US readers take for granted that a Japanese viewer does not know (litigation, state-by-state law, venture funding, enterprise adoption, culture).
 - **Where views split:** the strongest contradictions from the viewpoint set.
+- **Evidence problems:** for each key number or study, what is weak or wrong with it: a method that changed between versions, exposure or forecast mistaken for a measured outcome, a small or skewed sample, self-reported company figures, a preprint not yet reviewed, who funded it, or the press misquoting it. Each problem names its source. The script says the problem when it uses the number (「ただし、この数字には注意点があって…」), and a number whose problem cannot be stated honestly is left out.
 - **What to watch:** dated, checkable next events.
 
 The insight check rejects a brief whose analysis items only restate the announcement, or whose points already appear in the stored Japanese coverage. The aim is something a Japanese viewer could not get from Japanese media that day.
