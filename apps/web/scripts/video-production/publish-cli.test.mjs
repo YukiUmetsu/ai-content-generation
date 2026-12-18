@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { connect as connectSocket } from "node:net";
 import { main, parsePublishArgs } from "./publish-cli.mjs";
 import { startOAuthListener } from "./publish-net.mjs";
-import { fakeServer, fakeTiktok, fakeYoutube, form, reply } from "./publish.fixture.mjs";
+import { UPLOAD_SCOPE, fakeServer, fakeTiktok, fakeYoutube, form, reply } from "./publish.fixture.mjs";
 
 const NOW = Date.parse("2026-12-07T00:00:00Z");
 const youtube = { title: "Kanji 水", description: "Water.", tags: ["kanji"], publishAt: "2026-12-10T09:00:00+09:00" };
@@ -19,14 +19,14 @@ const ITEMS = [
 ];
 
 /** A plan folder with two small videos, fake platforms and fake Keychain secrets. */
-async function setup({ youtubeFaults, tiktokFaults, tiktokOptions = { processingPolls: 0 } } = {}) {
+async function setup({ youtubeFaults, youtubeOptions, tiktokFaults, tiktokOptions = { processingPolls: 0 } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "publish-cli-"));
   await writeFile(join(dir, "a.mp4"), "video a bytes");
   await writeFile(join(dir, "b.mp4"), "video b bytes!");
   const plan = join(dir, "plan.json");
   const writePlan = (items = ITEMS) => writeFile(plan, JSON.stringify(planFor(items)));
   await writePlan();
-  const yt = await fakeYoutube(youtubeFaults);
+  const yt = await fakeYoutube(youtubeFaults, youtubeOptions);
   const tt = await fakeTiktok(tiktokFaults, tiktokOptions);
   const secrets = { "youtube-client-id": "yt-client", "youtube-client-secret": "yt-secret", "youtube-refresh-token": "yt-refresh",
     "tiktok-client-key": "tt-client", "tiktok-client-secret": "tt-secret", "tiktok-refresh-token": "tt-refresh-0" };
@@ -109,7 +109,7 @@ test("an upload needs an approval of this plan and these videos, and sends each 
     assert.equal(s.yt.requests.length + s.tt.requests.length, requests);
     s.lines.length = 0;
     await s.run("check", s.plan);
-    assert.ok(s.lines.includes("  note: the plan's metadata changed after the upload. The platform keeps the earlier metadata."));
+    assert.ok(s.lines.includes("  note: the plan's metadata changed after the upload. The platform keeps the earlier metadata. To change it on YouTube, run upload with --update-metadata."));
 
     // A changed video of an item that went out is an error: another upload makes a second post.
     await writeFile(join(s.dir, "b.mp4"), "video b, rendered again");
@@ -361,10 +361,12 @@ test("connect youtube: S256 PKCE, the state check, and the refresh token goes to
   const { s, answers, request } = await connectWith("youtube", sha);
   assert.deepEqual(answers, [400, 200]);
   assert.deepEqual(Object.fromEntries([...s.page.searchParams].filter(([k]) => ["client_id", "scope", "code_challenge_method", "access_type", "prompt", "response_type"].includes(k))),
-    { client_id: "yt-client", scope: "https://www.googleapis.com/auth/youtube.upload", code_challenge_method: "S256", access_type: "offline", prompt: "consent", response_type: "code" });
+    { client_id: "yt-client", scope: "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl", code_challenge_method: "S256", access_type: "offline", prompt: "consent", response_type: "code" });
   assert.match(s.page.searchParams.get("redirect_uri"), /^http:\/\/127\.0\.0\.1:\d+\/callback\/$/u);
   assert.equal(form(request).code, "good-code");
   assert.deepEqual(s.stored.map(x => [x.name, x.value]), [["youtube-refresh-token", "new-refresh"]]);
+  // Google gave only the upload scope: the person unticked the edit permission on the consent page.
+  assert.ok(s.lines.some(line => line.startsWith("warning: uploads work, but captions and metadata changes do not.")));
 });
 
 test("connect tiktok: the challenge is the hex SHA-256 that the desktop Login Kit asks for", async () => {
@@ -376,4 +378,117 @@ test("connect tiktok: the challenge is the hex SHA-256 that the desktop Login Ki
   assert.deepEqual(Object.keys(form(request)).sort(), ["client_key", "client_secret", "code", "code_verifier", "grant_type", "redirect_uri"]);
   assert.deepEqual(s.stored.map(x => [x.name, x.value]), [["tiktok-refresh-token", "new-refresh"]]);
   assert.ok(s.lines.some(line => line.includes("open_id open-9")));
+});
+
+/** A PNG header of 1280×720: the signature and the IHDR chunk. */
+const PNG = (() => {
+  const bytes = Buffer.alloc(33);
+  bytes.writeUInt32BE(0x89504e47, 0); bytes.writeUInt32BE(0x0d0a1a0a, 4); bytes.writeUInt32BE(13, 8); bytes.write("IHDR", 12, "latin1");
+  bytes.writeUInt32BE(1280, 16); bytes.writeUInt32BE(720, 20);
+  return bytes;
+})();
+const SRT = (text) => `1\n00:00:00,000 --> 00:00:02,000\n${text}\n`;
+/** The requests to YouTube other than token refreshes. */
+const calls = (s) => s.yt.requests.filter(r => r.path !== "/token");
+const withFiles = (item = ITEMS[1]) => ({ ...item, youtube: { ...item.youtube, thumbnail: "thumb.png", captions: [{ language: "en", file: "en.srt" }, { language: "ko", file: "ko.srt" }] } });
+
+test("after the upload a YouTube video gets its thumbnail and captions; a later run sends only what changed, after a new approval", async () => {
+  const s = await setup();
+  try {
+    await writeFile(join(s.dir, "thumb.png"), PNG);
+    await writeFile(join(s.dir, "en.srt"), SRT("Water"));
+    await writeFile(join(s.dir, "ko.srt"), SRT("물"));
+    await s.writePlan([ITEMS[0], withFiles()]);
+    await s.run("check", s.plan);
+    assert.ok(s.lines.includes("  captions: 2 track(s), cues in brackets: en (1), ko (1)"));
+    await s.run("approve", s.plan);
+    assert.deepEqual(Object.values((await s.ledger()).approvals[0].files).length, 3);
+    assert.deepEqual(await s.run("upload", s.plan, "--allow-network"), { done: 3, notDone: 0 });
+    const videoId = Object.values((await s.ledger()).targets).find(e => e.itemId === "b").remote.videoId;
+    assert.deepEqual(s.yt.thumbnails.get(videoId).data, PNG);
+    assert.deepEqual([...s.yt.captions.values()].map(c => [c.videoId, c.language, c.data.toString()]), [[videoId, "en", SRT("Water")], [videoId, "ko", SRT("물")]]);
+    assert.ok(s.lines.includes("  thumbnail: set") && s.lines.includes("  captions: 2 of 2 on YouTube"));
+
+    // Nothing changed: the second run sends nothing.
+    const sent = calls(s).length;
+    await s.run("upload", s.plan, "--allow-network");
+    assert.equal(calls(s).length, sent);
+
+    // A changed caption file needs a new approval, then it replaces its track only.
+    await writeFile(join(s.dir, "en.srt"), SRT("Water!"));
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /changed after the last approval/u);
+    await s.run("approve", s.plan);
+    s.lines.length = 0;
+    await s.run("upload", s.plan, "--allow-network");
+    const after = calls(s).slice(sent).map(r => `${r.method} ${r.path}`);
+    assert.deepEqual(after, ["GET /api/captions", "PUT /caption-upload"]);
+    assert.deepEqual([...s.yt.captions.values()].map(c => c.data.toString()), [SRT("Water!"), SRT("물")]);
+    await s.run("status", s.plan);
+    assert.ok(s.lines.includes("  thumbnail: done") && s.lines.includes("  captions: 2 of 2 on YouTube"));
+  } finally { await s.close(); }
+});
+
+test("--update-metadata changes the title of a video on YouTube; without it the plan's change stays a note", async () => {
+  const s = await setup();
+  try {
+    await s.run("approve", s.plan);
+    await s.run("upload", s.plan, "--allow-network", "--only", "b");
+    await s.writePlan([ITEMS[0], { ...ITEMS[1], youtube: { ...ITEMS[1].youtube, title: "Kanji 火 (fire)" } }]);
+    await s.run("approve", s.plan);
+    const sent = calls(s).length;
+    await s.run("upload", s.plan, "--allow-network", "--only", "b");
+    assert.equal(calls(s).length, sent);
+    // With no audio language, YouTube would set English (US): the change waits for the plan to give one.
+    await assert.rejects(s.run("upload", s.plan, "--allow-network", "--only", "b", "--update-metadata"), /1 target\(s\) are not done/u);
+    assert.ok(s.lines.some(line => line.includes("needs-audio-language")));
+    await s.writePlan([ITEMS[0], { ...ITEMS[1], youtube: { ...ITEMS[1].youtube, title: "Kanji 火 (fire)", defaultAudioLanguage: "ja" } }]);
+    await s.run("approve", s.plan);
+    s.lines.length = 0;
+    await s.run("upload", s.plan, "--allow-network", "--only", "b", "--update-metadata");
+    const [video] = s.yt.videos.values();
+    assert.equal(video.snippet.title, "Kanji 火 (fire)");
+    assert.equal(video.status.privacyStatus, "private");
+    assert.ok(s.lines.some(line => line.startsWith("  metadata: changed on YouTube")));
+    s.lines.length = 0;
+    await s.run("check", s.plan);
+    assert.ok(!s.lines.some(line => line.includes("metadata changed after the upload")));
+    // A second run has nothing to change.
+    const before = calls(s).length;
+    await s.run("upload", s.plan, "--allow-network", "--only", "b", "--update-metadata");
+    assert.equal(calls(s).length, before);
+  } finally { await s.close(); }
+});
+
+test("a YouTube connection with only the upload scope sends the video and the thumbnail, and says to connect again for captions", async () => {
+  const s = await setup({ youtubeOptions: { scope: UPLOAD_SCOPE } });
+  try {
+    await writeFile(join(s.dir, "thumb.png"), PNG);
+    await writeFile(join(s.dir, "en.srt"), SRT("Water"));
+    await writeFile(join(s.dir, "ko.srt"), SRT("물"));
+    await s.writePlan([withFiles()]);
+    await s.run("approve", s.plan);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network"), /1 target\(s\) are not done/u);
+    assert.equal(s.yt.thumbnails.size, 1);
+    assert.equal(s.yt.captions.size, 0);
+    assert.ok(s.lines.some(line => line.includes('Run "connect youtube --allow-network" again')));
+    assert.ok(!s.yt.requests.some(r => r.path.includes("caption")));
+  } finally { await s.close(); }
+});
+
+test("a quota stop from captions stops only the extras: the next video still goes up", async () => {
+  const quota = (record, res) => (reply(res, 403, { error: { code: 403, message: "Quota.", errors: [{ reason: "quotaExceeded" }] } }), true);
+  const s = await setup({ youtubeFaults: { captionInsert: quota } });
+  try {
+    await writeFile(join(s.dir, "thumb.png"), PNG);
+    await writeFile(join(s.dir, "en.srt"), SRT("Water"));
+    await writeFile(join(s.dir, "ko.srt"), SRT("물"));
+    await s.writePlan([withFiles(), withFiles(ITEMS[0])]);
+    await s.run("approve", s.plan);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network", "--platform", "youtube"), /2 target\(s\) are not done/u);
+    assert.equal(s.yt.videos.size, 2);
+    assert.equal(s.yt.captions.size, 0);
+    assert.equal(s.yt.requests.filter(r => r.path === "/caption-upload").length, 1);   // the second video sends no caption after the stop
+    assert.ok(s.lines.some(line => line.startsWith("  thumbnail, captions and metadata wait for a later run")));
+    assert.ok(s.lines.some(line => line.endsWith("stopped: youtube extras")));
+  } finally { await s.close(); }
 });

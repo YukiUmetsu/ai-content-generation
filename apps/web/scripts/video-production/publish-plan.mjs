@@ -14,9 +14,11 @@ export const PLATFORMS = Object.freeze(["youtube", "tiktok"]);
 /** YouTube publishes a past publishAt at once, so a schedule must leave this much time. */
 export const MIN_PUBLISH_LEAD_MS = 15 * 60 * 1000;
 const FIELDS = Object.freeze({
-  youtube: ["title", "description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage", "madeForKids", "containsSyntheticMedia", "publishAt"],
+  youtube: ["title", "description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage", "madeForKids", "containsSyntheticMedia", "publishAt", "thumbnail", "captions"],
   tiktok: ["caption"],
 });
+/** Files that belong to one video only, so a plan's defaults cannot give them. */
+const ITEM_ONLY = Object.freeze({ youtube: ["thumbnail", "captions"], tiktok: [] });
 const ID = /^[\p{L}\p{N}][\p{L}\p{N}._-]{0,79}$/u;
 const LANGUAGE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
 const ZONED_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/u;
@@ -33,6 +35,9 @@ function zonedTime(text) {
 const CONTAINERS = Object.freeze({ ".mp4": ["video/mp4", "mp4"], ".m4v": ["video/mp4", "mp4"], ".mov": ["video/quicktime", "mov"], ".webm": ["video/webm", "webm"] });
 const TIKTOK_CODECS = new Set(["h264", "hevc", "vp8", "vp9"]);
 const MB = 1000 * 1000;
+const MIB = 1024 * 1024;
+const THUMBNAIL_TYPES = Object.freeze({ ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg" });
+const CAPTION_TYPES = Object.freeze([".srt", ".vtt"]);
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const chars = (text) => [...text].length;
@@ -52,7 +57,7 @@ export function youtubeTagLength(tags) {
   return tags.reduce((sum, tag) => sum + chars(tag) + (/\s/u.test(tag) ? 2 : 0), 0) + Math.max(0, tags.length - 1);
 }
 
-function youtubeFields(fields, at, errors, warnings) {
+function youtubeFields(fields, at, errors, warnings, base) {
   const text = (key, { required = true, max, allowEmpty = false }) => {
     const value = fields[key];
     if (value === undefined && !required) return undefined;
@@ -98,8 +103,38 @@ function youtubeFields(fields, at, errors, warnings) {
     if (zonedTime(fields.publishAt)) out.publishAt = fields.publishAt;
     else errors.push(`${at}.publishAt must be an ISO 8601 time with Z or an offset, such as 2026-12-10T09:00:00+09:00`);
   }
+  if (fields.thumbnail !== undefined) {
+    if (typeof fields.thumbnail === "string" && fields.thumbnail.trim()) out.thumbnail = resolvePath(fields.thumbnail, base);
+    else errors.push(`${at}.thumbnail must be a file path`);
+  }
+  if (fields.captions !== undefined) {
+    if (!Array.isArray(fields.captions)) errors.push(`${at}.captions must be a list of { "language", "file", "name" }`);
+    else {
+      const seen = new Set();
+      out.captions = [];
+      fields.captions.forEach((caption, index) => {
+        const where = `${at}.captions[${index}]`;
+        if (!isObject(caption)) { errors.push(`${where} must be an object`); return; }
+        unknownKeys(caption, ["language", "file", "name"], where, errors);
+        const { language, file, name = "" } = caption;
+        if (typeof language !== "string" || !LANGUAGE.test(language)) errors.push(`${where}.language must be a BCP-47 language tag such as "en", "pt-BR" or "zh-Hans"`);
+        if (typeof file !== "string" || !file.trim()) errors.push(`${where}.file must be a file path`);
+        if (typeof name !== "string") errors.push(`${where}.name must be a string`);
+        else if (Buffer.byteLength(name) > 150) errors.push(`${where}.name has ${Buffer.byteLength(name)} UTF-8 bytes; YouTube allows 150`);
+        if (typeof language !== "string" || typeof name !== "string" || typeof file !== "string") return;
+        // YouTube tells two tracks of one video apart by language and name.
+        const key = captionKey(language, name);
+        if (seen.has(key)) errors.push(`${where} repeats the language ${language} with the name "${name}"; give one of them another name`);
+        seen.add(key);
+        out.captions.push({ language, name, file: resolvePath(file, base) });
+      });
+    }
+  }
   return out;
 }
+
+/** The key of a caption track: YouTube matches language tags with no regard to case. */
+export const captionKey = (language, name) => `${language.toLowerCase()}|${name}`;
 
 function tiktokFields(fields, at, errors) {
   if (fields.caption === undefined) return {};
@@ -126,7 +161,10 @@ export async function readPublishPlan(planPath) {
   else {
     unknownKeys(defaults, PLATFORMS, "defaults", errors);
     for (const platform of PLATFORMS) if (defaults[platform] !== undefined) {
-      if (isObject(defaults[platform])) unknownKeys(defaults[platform], FIELDS[platform], `defaults.${platform}`, errors);
+      if (isObject(defaults[platform])) {
+        unknownKeys(defaults[platform], FIELDS[platform], `defaults.${platform}`, errors);
+        for (const key of ITEM_ONLY[platform]) if (defaults[platform][key] !== undefined) errors.push(`defaults.${platform}.${key} belongs to one video; put it in the item`);
+      }
       else errors.push(`defaults.${platform} must be an object`);
     }
   }
@@ -146,9 +184,9 @@ export async function readPublishPlan(planPath) {
     for (const platform of PLATFORMS) if (item[platform] !== undefined) {
       if (!isObject(item[platform])) { errors.push(`${label}.${platform} must be an object`); continue; }
       unknownKeys(item[platform], FIELDS[platform], `${label}.${platform}`, errors);
-      const known = Object.fromEntries(Object.entries(isObject(defaults[platform]) ? defaults[platform] : {}).filter(([key]) => FIELDS[platform].includes(key)));
+      const known = Object.fromEntries(Object.entries(isObject(defaults[platform]) ? defaults[platform] : {}).filter(([key]) => FIELDS[platform].includes(key) && !ITEM_ONLY[platform].includes(key)));
       const fields = { ...known, ...item[platform] };
-      out[platform] = platform === "youtube" ? youtubeFields(fields, `${label}.youtube`, errors, warnings) : tiktokFields(fields, `${label}.tiktok`, errors);
+      out[platform] = platform === "youtube" ? youtubeFields(fields, `${label}.youtube`, errors, warnings, dirname(given)) : tiktokFields(fields, `${label}.tiktok`, errors);
     }
     if (!PLATFORMS.some(platform => out[platform])) errors.push(`${label} needs youtube, tiktok or both`);
     items.push(out);
@@ -182,7 +220,87 @@ export async function probeVideo(path, { ffprobe = "ffprobe", run = exec } = {})
   };
 }
 
+/** The width and height of a PNG or a JPEG, from its header. */
+export function imageSize(bytes) {
+  if (bytes.length >= 24 && bytes.readUInt32BE(0) === 0x89504e47 && bytes.toString("latin1", 12, 16) === "IHDR")
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    for (let at = 2; at + 9 <= bytes.length;) {
+      if (bytes[at] !== 0xff) return null;
+      const marker = bytes[at + 1];
+      if (marker === 0xff) { at++; continue; }
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue; }
+      // A start-of-frame segment holds the size: SOF0 to SOF15, but not DHT (C4), JPG (C8) or DAC (CC).
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker))
+        return { width: bytes.readUInt16BE(at + 7), height: bytes.readUInt16BE(at + 5) };
+      at += 2 + bytes.readUInt16BE(at + 2);
+    }
+  }
+  return null;
+}
+
+/** Size, SHA-256, type and pixel size of a thumbnail picture. */
+export async function probeThumbnail(path) {
+  const mime = THUMBNAIL_TYPES[extname(path).toLowerCase()];
+  if (!mime) throw Error("it is not a .png, .jpg or .jpeg file");
+  const info = await stat(path);
+  if (!info.isFile()) throw Error("it is not a file");
+  if (info.size > 50 * MIB) throw Error(`it has ${megabytes(info.size)}; YouTube takes at most 50 MiB`);
+  const bytes = await readFile(path);
+  const size = imageSize(bytes);
+  if (!size) throw Error(`it is not a ${mime === "image/png" ? "PNG" : "JPEG"} picture`);
+  if ((mime === "image/png") !== (bytes[0] === 0x89)) throw Error("its file name extension does not match its picture type");
+  return { path, size: bytes.length, sha256: sha256(bytes), mime, ...size };
+}
+
+const CUE_TIME = /^\s*(?:(\d+):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})[,.](\d{3})/u;
+const seconds = (h, m, s, ms) => Number(h ?? 0) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
+
+/** The cues of an SRT or a WebVTT file: how many, and where the last one ends. */
+export function readCues(text, type) {
+  const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  if (type === ".vtt" && !/^WEBVTT(?:\s|$)/u.test(lines[0] ?? "")) throw Error('a WebVTT file must start with "WEBVTT"');
+  let cues = 0, end = 0;
+  for (const [index, line] of lines.entries()) {
+    const time = CUE_TIME.exec(line);
+    if (!time) {
+      // WebVTT allows "-->" only in a timing line. SRT cue text can hold it, so there only a line after a blank line or an index counts.
+      const timingPlace = type === ".vtt" || /^\s*\d*\s*$/u.test(lines[index - 1] ?? "");
+      if (timingPlace && line.includes("-->")) throw Error(`line ${index + 1} has "-->" but no cue times that the CLI can read`);
+      continue;
+    }
+    const from = seconds(...time.slice(1, 5)), to = seconds(...time.slice(5, 9));
+    if (!(to > from)) throw Error(`the cue on line ${index + 1} ends before it starts`);
+    if (!lines[index + 1]?.trim()) throw Error(`the cue on line ${index + 1} has no text`);
+    cues++;
+    end = Math.max(end, to);
+  }
+  if (!cues) throw Error("it has no cues with times");
+  return { cues, end };
+}
+
+/** Size, SHA-256 and cues of a caption file. */
+export async function probeCaption(path) {
+  const type = extname(path).toLowerCase();
+  if (!CAPTION_TYPES.includes(type)) throw Error("it is not an .srt or .vtt file");
+  const info = await stat(path);
+  if (!info.isFile()) throw Error("it is not a file");
+  if (info.size > 20 * MIB) throw Error(`it has ${megabytes(info.size)}; YouTube takes at most 20 MiB`);
+  const bytes = await readFile(path);
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw Error("it is not UTF-8 text"); }
+  return { path, size: bytes.length, sha256: sha256(bytes), ...readCues(text, type) };
+}
+
+const megabytes = (bytes) => `${(bytes / MIB).toFixed(1)} MiB`;
+
 /** The resource that videos.insert gets. privacyStatus is always private: YouTube makes a video public when it is missing. */
+/** The SHA-256 of a YouTube video resource with another schedule: the metadata that a video has when YouTube kept its schedule. */
+export function metadataHash(metadata, publishAt) {
+  const { publishAt: _planned, ...status } = metadata.status;
+  return sha256(JSON.stringify({ snippet: metadata.snippet, status: publishAt ? { ...status, publishAt } : status }));
+}
+
 export function youtubeVideoResource(fields) {
   const snippet = { title: fields.title, description: fields.description, categoryId: fields.categoryId };
   if (fields.tags) snippet.tags = fields.tags;
@@ -206,12 +324,49 @@ function videoRules(platform, video, errors, warnings) {
   else if (video.seconds > 180) warnings.push("most TikTok accounts can post at most 3 minutes; the creator can trim it in the app");
 }
 
+/** Probe the thumbnail and the caption files of a YouTube target. Each file goes on the target, or its problem in errors. */
+async function youtubeFiles(fields, target, file, probeImage, probeText) {
+  target.thumbnail = null;
+  target.captions = [];
+  if (fields.thumbnail) {
+    const { file: thumbnail, problem } = await file(fields.thumbnail, probeImage);
+    if (problem) target.errors.push(`thumbnail ${problem}`);
+    else {
+      target.thumbnail = thumbnail;
+      if (fields.categoryId === "30" && thumbnail.size > 2 * MIB) target.errors.push("YouTube takes at most 2 MiB for a thumbnail in the Movies category");
+      else if (thumbnail.size > 2 * MB) target.warnings.push(`the thumbnail has ${megabytes(thumbnail.size)}; YouTube Studio asks for at most 2 MB`);
+      if (thumbnail.width < 640) target.warnings.push(`the thumbnail is ${thumbnail.width} pixels wide; YouTube asks for at least 640`);
+      if (Math.abs(thumbnail.width / thumbnail.height - 16 / 9) > 0.01) target.warnings.push(`the thumbnail is ${thumbnail.width}×${thumbnail.height}, not 16:9`);
+    }
+  }
+  for (const caption of fields.captions ?? []) {
+    const { file: probed, problem } = await file(caption.file, probeText);
+    if (problem) target.errors.push(`${caption.language} captions: ${problem}`);
+    target.captions.push({ language: caption.language, name: caption.name, key: captionKey(caption.language, caption.name), file: probed ?? null });
+  }
+}
+
+/** Each thumbnail and caption file of the checked targets and its SHA-256: an approval holds them. */
+export function approvedFiles(report) {
+  const files = {};
+  for (const target of report.targets) {
+    if (target.thumbnail) files[target.thumbnail.path] = target.thumbnail.sha256;
+    for (const caption of target.captions ?? []) if (caption.file) files[caption.file.path] = caption.file.sha256;
+  }
+  return files;
+}
+
 /** A ledger entry from which the platform can have a video. */
 const mayHaveVideo = (entry) => ["done", "processing", "uncertain"].includes(entry.state) || (entry.state === "sending" && entry.finalChunkSent === true);
 
 /** Check every target with no network. `ledger` gives the state of a target that went out before. */
-export async function checkPlan(plan, { probe = probeVideo, now = Date.now(), ledger } = {}) {
+export async function checkPlan(plan, { probe = probeVideo, probeImage = probeThumbnail, probeText = probeCaption, now = Date.now(), ledger } = {}) {
   const videos = new Map();
+  const files = new Map();
+  const file = async (path, read) => {
+    if (!files.has(path)) files.set(path, read(path).then(f => ({ file: f }), e => ({ problem: `${path} cannot be read: ${e.message}` })));
+    return files.get(path);
+  };
   const byKey = new Map();
   const targets = [];
   for (const item of plan.items) {
@@ -226,9 +381,15 @@ export async function checkPlan(plan, { probe = probeVideo, now = Date.now(), le
       target.metadata = platform === "youtube" ? youtubeVideoResource(item.youtube) : { caption: item.tiktok.caption ?? "" };
       target.metadataSha256 = sha256(JSON.stringify(target.metadata));
       target.ledger = null;
+      if (platform === "youtube") await youtubeFiles(item.youtube, target, file, probeImage, probeText);
       if (video) {
         videoRules(platform, video, errors, warnings);
-        if (platform === "youtube") target.short = video.seconds <= 180 && video.height >= video.width;
+        if (platform === "youtube") {
+          target.short = video.seconds <= 180 && video.height >= video.width;
+          if (target.short && target.thumbnail) warnings.push("YouTube sets a Short's thumbnail only after processing, and the Shorts feed can show another frame");
+          for (const c of target.captions) if (c.file && c.file.end > video.seconds + 1)
+            warnings.push(`the ${c.language} captions end at ${c.file.end} s, after the video (${video.seconds} s)`);
+        }
         target.key = `${platform}:${video.sha256}`;
         if (byKey.has(target.key)) errors.push(`the same video goes to ${platform} in ${byKey.get(target.key)}`);
         else byKey.set(target.key, item.id);

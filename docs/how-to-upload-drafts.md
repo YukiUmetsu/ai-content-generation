@@ -1,13 +1,13 @@
 # Upload videos as drafts to YouTube and TikTok
 
-`pnpm video:publish` sends finished videos to YouTube and TikTok as drafts. On YouTube it can also schedule a video. A **publish plan** file holds each video and its metadata. The CLI does not make a video public now.
+`pnpm video:publish` sends finished videos to YouTube and TikTok as drafts. On YouTube it can also schedule a video, set its thumbnail, add caption tracks and change its metadata after the upload. A **publish plan** file holds each video and its metadata. The CLI does not make a video public now.
 
 | Platform | What the CLI does | What you do after |
 |---|---|---|
 | YouTube | Uploads the video as **private**. If the plan gives `publishAt`, YouTube makes the video public at that time. | Check the video in YouTube Studio. |
 | TikTok | Sends the video to the creator's TikTok **inbox** as a draft. | Open TikTok, tap the inbox notification, paste the caption and post or schedule it. |
 
-The platform facts below were checked on 2026-12-07 (sources at the end). The platforms change their rules. Check them again before you depend on a limit.
+The platform facts below were checked on 2026-12-07, and the facts about thumbnails, captions and metadata changes on 2026-12-17 (sources at the end). The platforms change their rules. Check them again before you depend on a limit.
 
 ## How it works
 
@@ -87,7 +87,17 @@ If the old session got all bytes, the video exists with the metadata that the se
 - **Audience and disclosure.** `madeForKids` and `containsSyntheticMedia` are required in the plan. The CLI sends them as `status.selfDeclaredMadeForKids` and `status.containsSyntheticMedia`. YouTube does not require them on upload, but a person must make these choices. A missing value must not become a default.
 - **Quota.** Since December 2025, uploads use their own quota: 100 uploads each day for each Google Cloud project. The Google pages do not agree on the cost of one upload. Check the quota page of your project.
 - **Tokens.** In the "Testing" publishing status, Google ends a refresh token after 7 days. Then run `connect youtube` again, or publish the OAuth app.
-- **Not in this version:** custom thumbnails (`thumbnails.set` works for Shorts after processing), playlists, localizations and changes to a video after upload.
+- **After the upload.** When the video is `done`, the same `upload` run (and each later run) does these steps in order. Each step has its own ledger record, so a later run does only what is not done.
+  1. **Thumbnail** (`thumbnails.set`). The CLI sends the plan's `thumbnail` and records its SHA-256. A later run sends it again only if the file changed. `check` gives an error for an image over 50 MiB (2 MiB in the Movies category `30`), and a warning over 2 MB, under 640 pixels wide or not 16:9. For a Short, YouTube can refuse a thumbnail before processing ends, and the Shorts feed can show another frame. YouTube Studio's thumbnail A/B test ("Test & Compare") has no API: set the other images in Studio.
+  2. **Caption tracks** (`captions.insert`). The CLI first lists the video's tracks. A track with the same language and name that the CLI did not send gives an error (`track-exists`); delete it in Studio or give the plan's track another `name`. A changed file replaces the CLI's own track (`captions.update`). The CLI sends each new track once in a run: if the answer is lost, the track becomes `uncertain`, and the next run looks for it in the list before it sends it again. YouTube's automatic captions are not touched.
+  3. **Metadata** (`videos.update`), only with `--update-metadata`. The CLI reads the video first and sends its title, description, tags, category, languages, `madeForKids` and `containsSyntheticMedia` from the plan. It keeps the video's privacy, schedule, license, embedding and public stats as they are on YouTube, because `videos.update` resets a field that the request leaves out.
+     - The plan owns the title, description, tags and category: a plan with no `tags` clears the video's tags. A language that the plan does not give stays as it is on YouTube.
+     - `videos.update` sets the audio language to English (US) when the request has none. Thus, if neither the plan nor the video has `defaultAudioLanguage`, the CLI sends nothing and gives the error `needs-audio-language`.
+     - The schedule is not changed. If the plan's `publishAt` differs from the video's schedule, `check` says so. Change it in YouTube Studio.
+     - YouTube refuses a title change while a "Test & Compare" runs on the title.
+- **Permissions.** Captions and metadata changes need the scope `youtube.force-ssl`, which uploads do not need. `connect youtube` asks for both. A connection made before this version has only the upload scope: then the CLI uploads the video and the thumbnail, says that captions need a new connection, and leaves the target not done. Run `connect youtube --allow-network` again and allow "See, edit and permanently delete your YouTube videos, ratings, comments and captions".
+- **Quota for the extras.** If YouTube stops one of these calls (quota, a server error or a missing permission), the CLI stops the thumbnails, captions and metadata changes for the rest of the run. Video uploads continue. These calls use the daily 10,000 units of the project, not the upload quota: `captions.insert` 400, `captions.update` 450, `captions.list` 50, `thumbnails.set` 50, `videos.update` 50, `videos.list` 1. Twelve new caption tracks cost 4,800 units plus 50 for the list, so a project can send them for two videos a day.
+- **Not in this version:** playlists, localized titles and descriptions (`localizations`), and the thumbnail A/B test.
 
 ### TikTok
 
@@ -140,7 +150,7 @@ On other systems, the CLI cannot save a refresh token. TikTok changes the refres
 3. Make an OAuth client of the type **Desktop app**. Put its ID and secret in the Keychain.
 4. Run `pnpm video:publish -- connect youtube --allow-network`. Sign in with the account of the channel.
    - The CLI opens Google's sign-in page and listens on `http://127.0.0.1:<port>/callback/`.
-   - It asks for the scope `https://www.googleapis.com/auth/youtube.upload` with PKCE (S256).
+   - It asks for the scopes `https://www.googleapis.com/auth/youtube.upload` and `https://www.googleapis.com/auth/youtube.force-ssl` with PKCE (S256). The second scope lets the CLI add captions and change metadata. If you do not allow it, `connect` gives a warning, and only uploads and thumbnails work.
 
 ### TikTok
 
@@ -170,7 +180,12 @@ A plan is a JSON file. A relative path in the plan is relative to the plan file.
         "title": "Japanese Kanji 水 (Water): Stroke Order & Readings | JLPT N5",
         "description": "Learn 水, the Japanese kanji for water.",
         "tags": ["kanji", "learn japanese", "jlpt n5"],
-        "publishAt": "2026-12-10T09:00:00+09:00"
+        "publishAt": "2026-12-10T09:00:00+09:00",
+        "thumbnail": "thumbnails/水.png",
+        "captions": [
+          { "language": "ja", "file": "subs/水.ja.srt" },
+          { "language": "en", "file": "subs/水.en.srt", "name": "English" }
+        ]
       },
       "tiktok": { "caption": "Kanji 水 (water) #kanji #learnjapanese" }
     }
@@ -183,6 +198,7 @@ A plan is a JSON file. A relative path in the plan is relative to the plan file.
 - `youtube`: makes a YouTube target. The CLI merges `defaults.youtube` under it.
   - Required: `title`, `description` (can be empty), `categoryId` (digits), `madeForKids`, `containsSyntheticMedia`.
   - Optional: `tags`, `defaultLanguage`, `defaultAudioLanguage`, `publishAt`.
+  - Optional, only in the item (not in `defaults`): `thumbnail`, a PNG or JPEG file; `captions`, a list of tracks. Each track has `language` (a BCP-47 tag such as `ja`, `zh-Hans` or `pt-BR`), `file` (SRT or WebVTT in UTF-8, at most 20 MiB) and an optional `name` (at most 150 bytes). Two tracks cannot have the same language and name. `check` reads each file and gives an error for a broken cue, and a warning for captions that end after the video.
   - With no `publishAt`, the video stays a private draft.
 - `tiktok`: makes a TikTok target. The CLI merges `defaults.tiktok` under it.
   - Optional: `caption`, at most 2,200 UTF-16 code units.
@@ -205,6 +221,8 @@ pnpm video:publish -- connect tiktok --allow-network --port 3455
 
 - `--only <id>` (repeatable) and `--platform youtube|tiktok` limit `upload` to some targets. Use them to send one video first.
 - `--retry-uncertain` lets `upload` send an `uncertain` target again. First check the platform for the video.
+- `--update-metadata` lets `upload` change the title, description, tags and disclosure of a YouTube video that went out. Without it, the CLI only says that the metadata changed.
+- A changed thumbnail or caption file changes the approval, so run `approve` again before `upload`.
 
 ## Known gaps
 
@@ -216,8 +234,11 @@ pnpm video:publish -- connect tiktok --allow-network --port 3455
 - The CLI does not sync the ledger directory after the rename. A power loss just after a write can lose the last state change.
 - The plan has no schedule generator. Write `publishAt` for each item, or make the plan with a script.
 - If YouTube processing rejects a video after upload, the CLI does not see it. Check YouTube Studio.
+- If you delete a caption track or the thumbnail in Studio, the ledger still says `done`, so the CLI does not send it again. Change the file, or delete the record under `extras` in the ledger entry.
+- The CLI does not delete a caption track that you take out of the plan.
+- `--update-metadata` does not change `publishAt`. Change the schedule in YouTube Studio.
 
-## Sources (checked 2026-12-07)
+## Sources (checked 2026-12-07; captions, thumbnails and videos.update 2026-12-17)
 
-- YouTube: [videos.insert](https://developers.google.com/youtube/v3/docs/videos/insert), [videos resource](https://developers.google.com/youtube/v3/docs/videos), [resumable uploads](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol), [quota costs](https://developers.google.com/youtube/v3/determine_quota_cost), [revision history](https://developers.google.com/youtube/v3/revision_history), [OAuth for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app), [refresh token expiry](https://developers.google.com/identity/protocols/oauth2#expiration), [three-minute Shorts](https://support.google.com/youtube/answer/15424877).
+- YouTube: [videos.insert](https://developers.google.com/youtube/v3/docs/videos/insert), [videos.update](https://developers.google.com/youtube/v3/docs/videos/update), [captions.insert](https://developers.google.com/youtube/v3/docs/captions/insert), [captions.update](https://developers.google.com/youtube/v3/docs/captions/update), [captions.list](https://developers.google.com/youtube/v3/docs/captions/list), [thumbnails.set](https://developers.google.com/youtube/v3/docs/thumbnails/set), [videos resource](https://developers.google.com/youtube/v3/docs/videos), [resumable uploads](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol), [quota costs](https://developers.google.com/youtube/v3/determine_quota_cost), [revision history](https://developers.google.com/youtube/v3/revision_history), [OAuth for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app), [refresh token expiry](https://developers.google.com/identity/protocols/oauth2#expiration), [three-minute Shorts](https://support.google.com/youtube/answer/15424877).
 - TikTok: [upload flow](https://developers.tiktok.com/doc/content-posting-api-get-started-upload-content), [upload reference](https://developers.tiktok.com/doc/content-posting-api-reference-upload-video), [media transfer](https://developers.tiktok.com/doc/content-posting-api-media-transfer-guide), [post status](https://developers.tiktok.com/doc/content-posting-api-reference-get-video-status), [Login Kit for desktop](https://developers.tiktok.com/doc/login-kit-desktop), [token management](https://developers.tiktok.com/doc/oauth-user-access-token-management), [content sharing guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines).

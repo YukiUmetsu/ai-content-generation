@@ -341,6 +341,7 @@ test("YouTube tokens: the code exchange sends the PKCE verifier; a refused refre
     const endpoints = { token: `${server.base}/token` };
     const got = await youtubeExchangeCode({ clientId: "id", clientSecret: "secret", code: "c", verifier: "v".repeat(43), redirectUri: "http://127.0.0.1:1/callback/", sleep, endpoints });
     assert.equal(got.refreshToken, "r");
+    assert.equal(got.canEdit, false);   // the upload scope alone: captions and metadata changes need youtube.force-ssl
     assert.deepEqual(form(server.requests[0]), { client_id: "id", client_secret: "secret", code: "c", code_verifier: "v".repeat(43), redirect_uri: "http://127.0.0.1:1/callback/", grant_type: "authorization_code" });
     answer = { access_token: "a", scope: "https://www.googleapis.com/auth/youtube.upload" };
     await assert.rejects(youtubeExchangeCode({ clientId: "id", code: "c", verifier: "v", redirectUri: "u", sleep, endpoints }), /no refresh token/u);
