@@ -438,6 +438,11 @@ test("--update-metadata changes the title of a video on YouTube; without it the 
     const sent = calls(s).length;
     await s.run("upload", s.plan, "--allow-network", "--only", "b");
     assert.equal(calls(s).length, sent);
+    // With no audio language, YouTube would set English (US): the change waits for the plan to give one.
+    await assert.rejects(s.run("upload", s.plan, "--allow-network", "--only", "b", "--update-metadata"), /1 target\(s\) are not done/u);
+    assert.ok(s.lines.some(line => line.includes("needs-audio-language")));
+    await s.writePlan([ITEMS[0], { ...ITEMS[1], youtube: { ...ITEMS[1].youtube, title: "Kanji 火 (fire)", defaultAudioLanguage: "ja" } }]);
+    await s.run("approve", s.plan);
     s.lines.length = 0;
     await s.run("upload", s.plan, "--allow-network", "--only", "b", "--update-metadata");
     const [video] = s.yt.videos.values();
@@ -467,5 +472,23 @@ test("a YouTube connection with only the upload scope sends the video and the th
     assert.equal(s.yt.captions.size, 0);
     assert.ok(s.lines.some(line => line.includes('Run "connect youtube --allow-network" again')));
     assert.ok(!s.yt.requests.some(r => r.path.includes("caption")));
+  } finally { await s.close(); }
+});
+
+test("a quota stop from captions stops only the extras: the next video still goes up", async () => {
+  const quota = (record, res) => (reply(res, 403, { error: { code: 403, message: "Quota.", errors: [{ reason: "quotaExceeded" }] } }), true);
+  const s = await setup({ youtubeFaults: { captionInsert: quota } });
+  try {
+    await writeFile(join(s.dir, "thumb.png"), PNG);
+    await writeFile(join(s.dir, "en.srt"), SRT("Water"));
+    await writeFile(join(s.dir, "ko.srt"), SRT("물"));
+    await s.writePlan([withFiles(), withFiles(ITEMS[0])]);
+    await s.run("approve", s.plan);
+    await assert.rejects(s.run("upload", s.plan, "--allow-network", "--platform", "youtube"), /2 target\(s\) are not done/u);
+    assert.equal(s.yt.videos.size, 2);
+    assert.equal(s.yt.captions.size, 0);
+    assert.equal(s.yt.requests.filter(r => r.path === "/caption-upload").length, 1);   // the second video sends no caption after the stop
+    assert.ok(s.lines.some(line => line.startsWith("  thumbnail, captions and metadata wait for a later run")));
+    assert.ok(s.lines.some(line => line.endsWith("stopped: youtube extras")));
   } finally { await s.close(); }
 });

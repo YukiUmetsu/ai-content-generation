@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PlatformStop } from "./publish-net.mjs";
-import { approvedFiles, captionKey, checkPlan, imageSize, probeCaption, probeThumbnail, readCues, readPublishPlan, sha256, youtubeVideoResource } from "./publish-plan.mjs";
+import { approvedFiles, captionKey, checkPlan, imageSize, metadataHash, probeCaption, probeThumbnail, readCues, readPublishPlan, sha256, youtubeVideoResource } from "./publish-plan.mjs";
 import { NEEDS_EDIT_SCOPE, sendYoutubeCaptions, setYoutubeThumbnail, updateYoutubeMetadata, youtubeAccessToken } from "./publish-youtube.mjs";
 import { EDIT_SCOPE, UPLOAD_SCOPE, fakeServer, fakeYoutube, reply } from "./publish.fixture.mjs";
 
@@ -67,6 +67,9 @@ test("reads the size of PNG and JPEG pictures, and the cues of SRT and WebVTT fi
   assert.deepEqual(readCues("﻿WEBVTT\n\n01:02.000 --> 1:01:03.500\nHi\n", ".vtt"), { cues: 1, end: 3663.5 });
   assert.throws(() => readCues("1\n00:00:00,000 --> 00:00:01,000\nHi\n", ".vtt"), /must start with "WEBVTT"/u);
   assert.throws(() => readCues("1\n00:00:02,000 --> 00:00:01,000\nHi\n", ".srt"), /ends before it starts/u);
+  // Long files and arrows with no spaces count; a timing line that does not parse is an error, not a lost cue.
+  assert.deepEqual(readCues("1\r\n00:00:01,000-->00:00:02,000\r\nA\r\n\r\n2\r\n100:00:00,000 --> 100:00:01,500\r\nB\r\n", ".srt"), { cues: 2, end: 360001.5 });
+  assert.throws(() => readCues("1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n0:0:3,000 --> 0:0:4,000\nB\n", ".srt"), /line 6 has "-->"/u);
   assert.throws(() => readCues("1\n00:00:00,000 --> 00:00:01,000\n\n", ".srt"), /has no text/u);
   assert.throws(() => readCues("just words", ".srt"), /no cues/u);
 
@@ -191,8 +194,8 @@ test("captions: each track goes once, a changed file replaces its track, and the
 });
 
 test("captions: a lost answer is uncertain, and the next run takes YouTube's track instead of sending a second one", async () => {
-  let lose = true;
-  const yt = await fakeYoutube({ captionInsert: (record, res, metadata) => {
+  let lose = true, failList = false;
+  const yt = await fakeYoutube({ captionList: (record, res) => failList && (reply(res, 404, { error: { code: 404, message: "Not found", errors: [{ reason: "videoNotFound" }] } }), true), captionInsert: (record, res, metadata) => {
     if (!lose) return false;
     // YouTube makes the track, but the answer is lost.
     yt.captions.set("lost", { videoId: metadata.snippet.videoId, language: metadata.snippet.language, name: metadata.snippet.name, trackKind: "standard", data: Buffer.from("sent") });
@@ -209,6 +212,11 @@ test("captions: a lost answer is uncertain, and the next run takes YouTube's tra
     assert.equal(entry.extras.captions["en|"].state, "uncertain");
     assert.equal(yt.requests.filter(r => r.method === "POST").length, 1);   // no retry in the same run
     lose = false;
+    // A caption list that fails keeps the track uncertain, so a later list can still find it.
+    failList = true;
+    assert.deepEqual(await run(), { done: 0, notDone: 1 });
+    assert.equal(entry.extras.captions["en|"].state, "uncertain");
+    failList = false;
     assert.deepEqual(await run(), { done: 1, notDone: 0 });
     assert.equal(yt.requests.filter(r => r.method === "POST").length, 1);
     assert.deepEqual(entry.extras.captions["en|"], { language: "en", name: "", state: "done", captionId: "lost", sha256: target.captions[0].file.sha256, at: new Date(NOW).toISOString() });
@@ -238,7 +246,7 @@ test("captions: a server error stops YouTube and stays uncertain; a quota answer
   } finally { await yt.close(); await f.close(); }
 });
 
-test("metadata change: reads the video, keeps what the plan does not set, and keeps privacy and the schedule", async () => {
+test("metadata change: reads the video, sends the plan's fields (no tags clears the tags), keeps the rest, privacy and the schedule", async () => {
   const yt = await fakeYoutube();
   const { f, target } = await onYoutube({});
   try {
@@ -252,7 +260,7 @@ test("metadata change: reads the video, keeps what the plan does not set, and ke
     assert.equal(get.url, "/api/videos?part=snippet%2Cstatus&id=vid-1");
     assert.equal(put.url, "/api/videos?part=snippet%2Cstatus");
     assert.deepEqual(yt.videos.get("vid-1"), {
-      snippet: { title: "超知能", description: "Deep dive.", tags: ["old"], categoryId: "28", defaultLanguage: "ja", defaultAudioLanguage: "ja" },
+      snippet: { title: "超知能", description: "Deep dive.", tags: [], categoryId: "28", defaultLanguage: "ja", defaultAudioLanguage: "ja" },
       status: { privacyStatus: "private", publishAt: "2026-12-20T00:00:00Z", embeddable: false, license: "creativeCommon", publicStatsViewable: true, selfDeclaredMadeForKids: false, containsSyntheticMedia: true },
     });
     assert.equal(entry.metadataSha256, target.metadataSha256);
@@ -262,6 +270,23 @@ test("metadata change: reads the video, keeps what the plan does not set, and ke
     assert.equal(await updateYoutubeMetadata({ ...gone, target, accessToken: "A", sleep, now: () => NOW, endpoints: yt.endpoints }), "failed");
     assert.equal(gone.entry.extras.metadata.error.reason, "video-not-found");
     assert.equal(gone.entry.metadataSha256, "old");
+
+    // With no audio language in the plan or on YouTube, videos.update would set English (US): the CLI sends nothing.
+    yt.videos.set("vid-2", { snippet: { title: "Old", categoryId: "27" }, status: { privacyStatus: "private" } });
+    const bare = tracked(doneEntry("vid-2"));
+    const puts = yt.requests.filter(r => r.method === "PUT").length;
+    assert.equal(await updateYoutubeMetadata({ ...bare, target, accessToken: "A", sleep, now: () => NOW, endpoints: yt.endpoints }), "failed");
+    assert.equal(bare.entry.extras.metadata.error.reason, "needs-audio-language");
+    assert.equal(yt.requests.filter(r => r.method === "PUT").length, puts);
+
+    // The plan's schedule is not sent: the ledger records the metadata with the schedule that YouTube kept.
+    const planned = youtubeVideoResource({ ...youtube, publishAt: "2026-12-24T00:00:00Z" });
+    const scheduled = { ...target, metadata: planned, metadataSha256: sha256(JSON.stringify(planned)) };
+    assert.equal(metadataHash(planned, planned.status.publishAt), scheduled.metadataSha256);
+    const kept = tracked({ ...doneEntry(), publishAt: "2026-12-20T00:00:00.000Z" });
+    assert.equal(await updateYoutubeMetadata({ ...kept, target: scheduled, accessToken: "A", sleep, now: () => NOW, endpoints: yt.endpoints }), "done");
+    assert.equal(kept.entry.metadataSha256, metadataHash(planned, "2026-12-20T00:00:00.000Z"));
+    assert.notEqual(kept.entry.metadataSha256, scheduled.metadataSha256);
   } finally { await yt.close(); await f.close(); }
 });
 

@@ -4,7 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
-import { MIN_PUBLISH_LEAD_MS, captionKey, sha256 } from "./publish-plan.mjs";
+import { MIN_PUBLISH_LEAD_MS, captionKey, metadataHash, sha256 } from "./publish-plan.mjs";
 import { PlatformStop, VideoChanged, approvedChunks, formBody, jsonBody, readChunk as readFileChunk, requestWithRetry, uploadTimeoutMs } from "./publish-net.mjs";
 
 export const YOUTUBE_ENDPOINTS = Object.freeze({
@@ -316,7 +316,11 @@ export async function sendYoutubeCaptions({ entry, target, accessToken, save, fe
   if (!work.length) return outcome;
   const listed = await listCaptions({ videoId: entry.remote.videoId, accessToken, fetch, sleep, endpoints });
   if (listed.problem) {
-    for (const caption of work) tracks[caption.key] = { ...tracks[caption.key], language: caption.language, name: caption.name, state: "failed", at: stamp(now), error: listed.problem };
+    // A track whose send was lost keeps its state: the next list that works can still find it.
+    for (const caption of work) {
+      const record = tracks[caption.key] ??= { language: caption.language, name: caption.name };
+      Object.assign(record, { state: ["uncertain", "sending"].includes(record.state) ? "uncertain" : "failed", at: stamp(now), error: listed.problem });
+    }
     await save();
     outcome.notDone += work.length;
     return outcome;
@@ -384,7 +388,9 @@ export async function sendYoutubeCaptions({ entry, target, accessToken, save, fe
 
 /** Change the title, description, tags, category, languages and the made-for-kids and altered-or-synthetic settings of a video
  *  that YouTube has. videos.update clears each property that the request leaves out, so the CLI reads the video first and
- *  sends the other properties back as they are. Privacy and the schedule stay as they are on YouTube. */
+ *  sends the other properties back as they are. Privacy and the schedule stay as they are on YouTube.
+ *  The plan owns the title, description, tags and category: a plan with no tags clears the video's tags. A language that the
+ *  plan does not give stays as it is on YouTube. */
 export async function updateYoutubeMetadata({ entry, target, accessToken, save, fetch = globalThis.fetch, sleep = pause, now = Date.now, endpoints = YOUTUBE_ENDPOINTS }) {
   const videoId = entry.remote.videoId;
   const url = new URL(`${endpoints.api}/videos`);
@@ -395,7 +401,11 @@ export async function updateYoutubeMetadata({ entry, target, accessToken, save, 
   const current = (await jsonBody(got))?.items?.[0];
   if (current?.id !== videoId || !current.snippet || !current.status) return fail({ reason: "video-not-found", message: "YouTube has no video with this ID for this account. It can be deleted." });
   const plan = target.metadata;
-  const snippet = { ...pick(current.snippet, ["title", "description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage"]), ...plan.snippet };
+  // videos.update sets the audio language to en-US when the request has none.
+  if (!plan.snippet.defaultAudioLanguage && !current.snippet.defaultAudioLanguage) {
+    return fail({ reason: "needs-audio-language", message: 'Add "defaultAudioLanguage" to the plan. Without it, YouTube sets the audio language to English (US).' });
+  }
+  const snippet = { ...pick(current.snippet, ["defaultLanguage", "defaultAudioLanguage"]), tags: [], ...plan.snippet };
   const status = {
     ...pick(current.status, ["privacyStatus", "publishAt", "embeddable", "license", "publicStatsViewable"]),
     selfDeclaredMadeForKids: plan.status.selfDeclaredMadeForKids, containsSyntheticMedia: plan.status.containsSyntheticMedia,
@@ -407,8 +417,9 @@ export async function updateYoutubeMetadata({ entry, target, accessToken, save, 
   }, { sleep, what: "The YouTube metadata change" });
   if (!response.ok) { const problem = await refusal(response); stopOn(problem, "metadata changes"); return fail(problem); }
   await response.body?.cancel().catch(() => {});
-  entry.metadataSha256 = target.metadataSha256;
-  extrasOf(entry).metadata = { state: "done", sha256: target.metadataSha256, at: stamp(now) };
+  // What the video has now: the plan's metadata with the schedule that YouTube kept.
+  entry.metadataSha256 = metadataHash(plan, entry.publishAt);
+  extrasOf(entry).metadata = { state: "done", sha256: entry.metadataSha256, at: stamp(now) };
   await save();
   return "done";
 }

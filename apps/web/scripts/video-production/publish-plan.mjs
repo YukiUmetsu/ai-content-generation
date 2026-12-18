@@ -253,7 +253,7 @@ export async function probeThumbnail(path) {
   return { path, size: bytes.length, sha256: sha256(bytes), mime, ...size };
 }
 
-const CUE_TIME = /^\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s+-->\s+(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})/u;
+const CUE_TIME = /^\s*(?:(\d+):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})[,.](\d{3})/u;
 const seconds = (h, m, s, ms) => Number(h ?? 0) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
 
 /** The cues of an SRT or a WebVTT file: how many, and where the last one ends. */
@@ -263,7 +263,10 @@ export function readCues(text, type) {
   let cues = 0, end = 0;
   for (const [index, line] of lines.entries()) {
     const time = CUE_TIME.exec(line);
-    if (!time) continue;
+    if (!time) {
+      if (line.includes("-->")) throw Error(`line ${index + 1} has "-->" but no cue times that the CLI can read`);
+      continue;
+    }
     const from = seconds(...time.slice(1, 5)), to = seconds(...time.slice(5, 9));
     if (!(to > from)) throw Error(`the cue on line ${index + 1} ends before it starts`);
     if (!lines[index + 1]?.trim()) throw Error(`the cue on line ${index + 1} has no text`);
@@ -290,6 +293,12 @@ export async function probeCaption(path) {
 const megabytes = (bytes) => `${(bytes / MIB).toFixed(1)} MiB`;
 
 /** The resource that videos.insert gets. privacyStatus is always private: YouTube makes a video public when it is missing. */
+/** The SHA-256 of a YouTube video resource with another schedule: the metadata that a video has when YouTube kept its schedule. */
+export function metadataHash(metadata, publishAt) {
+  const { publishAt: _planned, ...status } = metadata.status;
+  return sha256(JSON.stringify({ snippet: metadata.snippet, status: publishAt ? { ...status, publishAt } : status }));
+}
+
 export function youtubeVideoResource(fields) {
   const snippet = { title: fields.title, description: fields.description, categoryId: fields.categoryId };
   if (fields.tags) snippet.tags = fields.tags;

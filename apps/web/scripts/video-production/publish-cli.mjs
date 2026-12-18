@@ -19,7 +19,7 @@ import { promisify } from "node:util";
 import { productionProviderKey, storeProviderKey } from "./provider-keychain.mjs";
 import { DEFAULT_LEDGER, readLedger, withLedger } from "./publish-ledger.mjs";
 import { PlatformStop, challengeHex, challengeS256, randomToken, startOAuthListener } from "./publish-net.mjs";
-import { PLATFORMS, approvedFiles, checkPlan, probeVideo, readPublishPlan, youtubeTagLength } from "./publish-plan.mjs";
+import { PLATFORMS, approvedFiles, checkPlan, metadataHash, probeVideo, readPublishPlan, youtubeTagLength } from "./publish-plan.mjs";
 import { applyTiktokStatus, tiktokAccessToken, tiktokAuthorizeUrl, tiktokExchangeCode, tiktokPostStatus, uploadToTiktok, TIKTOK_ENDPOINTS } from "./publish-tiktok.mjs";
 import { NEEDS_EDIT_SCOPE, sendYoutubeCaptions, setYoutubeThumbnail, updateYoutubeMetadata, uploadToYoutube, youtubeAccessToken, youtubeAuthorizeUrl, youtubeExchangeCode, YOUTUBE_ENDPOINTS } from "./publish-youtube.mjs";
 
@@ -115,8 +115,9 @@ function printReport(report, log) {
     } else log(`  caption (to paste in the app): ${clip(target.metadata.caption) || "(none)"}`);
     log(`  ledger: ${entryLine(target.ledger)}`);
     for (const line of extrasLines(target)) log(`  ${line}`);
-    if (target.ledger?.state === "done" && target.ledger.metadataSha256 !== target.metadataSha256)
-      log(`  note: the plan's metadata changed after the upload. The platform keeps the earlier metadata.${target.platform === "youtube" ? " To change it on YouTube, run upload with --update-metadata." : ""}`);
+    const drift = metadataDrift(target, target.ledger);
+    if (drift.metadata) log(`  note: the plan's metadata changed after the upload. The platform keeps the earlier metadata.${target.platform === "youtube" ? " To change it on YouTube, run upload with --update-metadata." : ""}`);
+    if (drift.schedule) log("  note: the plan's publishAt is not the video's schedule. Change the schedule in YouTube Studio.");
     for (const error of target.errors) log(`  error: ${error}`);
     for (const warning of target.warnings) log(`  warning: ${warning}`);
   }
@@ -152,6 +153,15 @@ function findApproval(ledger, report) {
     && Object.keys(files).length === Object.keys(a.files ?? {}).length && Object.entries(files).every(([path, sha]) => a.files[path] === sha));
 }
 
+/** What differs between a target that went out and the plan: its metadata, and on YouTube its schedule,
+ *  which --update-metadata does not change. */
+function metadataDrift(target, entry) {
+  if (entry?.state !== "done") return { metadata: false, schedule: false };
+  if (target.platform !== "youtube") return { metadata: entry.metadataSha256 !== target.metadataSha256, schedule: false };
+  const kept = entry.publishAt ?? null;
+  return { metadata: entry.metadataSha256 !== metadataHash(target.metadata, kept), schedule: (target.metadata.status.publishAt ?? null) !== kept };
+}
+
 /** After the video is on YouTube: the metadata change (with --update-metadata), the thumbnail and the caption tracks.
  *  Returns true when every one of them is on YouTube. Throws PlatformStop when YouTube must stop for this run. */
 async function youtubeExtras({ target, entry, args, ctx, accessToken, canEdit, save }) {
@@ -163,19 +173,19 @@ async function youtubeExtras({ target, entry, args, ctx, accessToken, canEdit, s
     if (result !== "skipped") log(`  thumbnail: ${result === "done" ? "set" : `failed (${entry.extras.thumbnail.error.reason}${entry.extras.thumbnail.error.message ? `: ${entry.extras.thumbnail.error.message}` : ""})`}`);
     complete &&= result !== "failed";
   }
-  const needsEdit = target.captions.length || (args.updateMetadata && entry.metadataSha256 !== target.metadataSha256);
+  const changeMetadata = args.updateMetadata && metadataDrift(target, entry).metadata;
+  const needsEdit = target.captions.length || changeMetadata;
   if (needsEdit && canEdit === false) { log(`  ${NEEDS_EDIT_SCOPE}`); return false; }
   if (target.captions.length) {
     const outcome = await sendYoutubeCaptions({ ...common, log });
     log(`  captions: ${outcome.done} of ${target.captions.length} on YouTube`);
     complete &&= outcome.notDone === 0;
   }
-  if (args.updateMetadata && entry.metadataSha256 !== target.metadataSha256) {
+  if (changeMetadata) {
     const result = await updateYoutubeMetadata(common);
     if (result === "done") {
       log("  metadata: changed on YouTube (title, description, tags, category, languages, made for kids, altered or synthetic)");
-      const planned = target.metadata.status.publishAt ?? null;
-      if (planned !== (entry.publishAt ?? null)) log("  note: the schedule stays as it is on YouTube. Change it in YouTube Studio.");
+      if (metadataDrift(target, entry).schedule) log("  note: the schedule stays as it is on YouTube. Change it in YouTube Studio.");
     } else log(`  metadata: failed (${entry.extras.metadata.error.reason}${entry.extras.metadata.error.message ? `: ${entry.extras.metadata.error.message}` : ""})`);
     complete &&= result === "done";
   }
@@ -236,6 +246,19 @@ async function upload(args, ctx) {
     const token = tokenSource(ctx);
     const stopped = new Map();
     const outcome = { done: 0, notDone: 0 };
+    // A stop from a thumbnail, caption or metadata call (their quota, a missing permission) stops only these calls:
+    // video uploads have their own quota and continue.
+    let extrasStopped = null;
+    const runExtras = async (target, entry, accessToken, save) => {
+      if (extrasStopped) { log(`  thumbnail, captions and metadata wait for a later run: ${extrasStopped}`); return false; }
+      try { return await youtubeExtras({ target, entry, args, ctx, accessToken, canEdit: token.canEdit("youtube"), save }); }
+      catch (error) {
+        if (!(error instanceof PlatformStop)) throw error;
+        extrasStopped = error.message;
+        log(`  YouTube stopped the thumbnail, captions and metadata changes for this run. ${error.message}`);
+        return false;
+      }
+    };
     for (const target of selected) {
       const name = `${target.itemId} → ${target.platform}`;
       if (stopped.has(target.platform)) { outcome.notDone++; continue; }
@@ -247,7 +270,7 @@ async function upload(args, ctx) {
         const saveEntry = () => { entry.updatedAt = new Date(now()).toISOString(); return save(); };
         try {
           const accessToken = await token("youtube");
-          if (await youtubeExtras({ target, entry, args, ctx, accessToken, canEdit: token.canEdit("youtube"), save: saveEntry })) outcome.done++;
+          if (await runExtras(target, entry, accessToken, saveEntry)) outcome.done++;
           else outcome.notDone++;
         } catch (error) {
           if (!(error instanceof PlatformStop)) throw error;
@@ -279,7 +302,7 @@ async function upload(args, ctx) {
         else await uploadToTiktok({ ...common, ...ctx.tiktokPoll });
         log(`  ${entryLine(entry)}`);
         // A new video has the plan's metadata, so only its thumbnail and captions are left.
-        if (entry.state === "done" && extras && !(await youtubeExtras({ target, entry, args, ctx, accessToken: await token("youtube"), canEdit: token.canEdit("youtube"), save: saveEntry }))) {
+        if (entry.state === "done" && extras && !(await runExtras(target, entry, await token("youtube"), saveEntry))) {
           if (entry.publishAt) log(`  scheduled: public at ${entry.publishAt}`);
           outcome.notDone++;
           continue;
@@ -296,7 +319,8 @@ async function upload(args, ctx) {
       if (entry.state === "processing") log("  TikTok still processes the video. Run status --allow-network later.");
       if (entry.state === "done") outcome.done++; else outcome.notDone++;
     }
-    log(`${outcome.done} done · ${outcome.notDone} not done${stopped.size ? ` · stopped: ${[...stopped.keys()].join(", ")}` : ""}`);
+    const stops = [...stopped.keys(), ...(extrasStopped ? ["youtube extras"] : [])];
+    log(`${outcome.done} done · ${outcome.notDone} not done${stops.length ? ` · stopped: ${stops.join(", ")}` : ""}`);
     if (outcome.notDone) fail(`${outcome.notDone} target(s) are not done. Read the lines above.`);
     return outcome;
   });
@@ -328,7 +352,7 @@ async function status(args, ctx) {
       }
     }
     const rows = report.targets.map(t => ({ itemId: t.itemId, platform: t.platform, state: t.ledger?.state ?? "not sent", remote: t.ledger?.remote ?? null,
-      error: t.ledger?.error ?? null, caption: t.platform === "tiktok" ? t.metadata.caption : undefined, metadataChanged: t.ledger?.state === "done" && t.ledger.metadataSha256 !== t.metadataSha256,
+      error: t.ledger?.error ?? null, caption: t.platform === "tiktok" ? t.metadata.caption : undefined, metadataChanged: metadataDrift(t, t.ledger).metadata, scheduleChanged: metadataDrift(t, t.ledger).schedule,
       extras: t.platform === "youtube" ? t.ledger?.extras ?? null : undefined }));
     if (args.json) log(JSON.stringify(rows, null, 2));
     else for (const t of report.targets) {
