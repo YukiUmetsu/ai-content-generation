@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseVideoProductionJob } from "./job.mjs";
 import { localSpeechEndpoint } from "./local.mjs";
 import { synthesizeNarration } from "./speech.mjs";
+import { FREE_FISH_MODELS } from "./fish.mjs";
 import { buildSampleTimeline, fitSceneDurations } from "./timeline.mjs";
 import { resolveVisualSfxTimeline } from "./visual-sfx-timing.mjs";
 import { analyzeCaptionReadability } from "./caption-readability.mjs";
@@ -200,7 +201,7 @@ export async function produceVideo(candidate, options, deps = {}) {
     if (!options.localVoiceAuthorized) fail("explicit local voice authorization is required");
     localSpeechEndpoint(options.localEndpoint || parsed.job.voice.endpoint);
   } else {
-    if (parsed.job.voice.modelId !== "s2.1-pro-free") fail("paid Fish models require reliable per-job cost metering; this renderer supports only the free-model ID");
+    if (!FREE_FISH_MODELS.has(parsed.job.voice.modelId)) fail(`paid Fish models require reliable per-job cost metering; this renderer supports only the free models (${[...FREE_FISH_MODELS].join(", ")})`);
     if (!parsed.job.voice.voiceId || parsed.job.voice.voiceId === "configure-a-licensed-reference") fail("configure an authorized Fish voice reference");
     if (!options.allowNetwork || !options.voiceReferenceConsent || !options.textTransmissionApproved) fail("Fish requires explicit network, voice and text-transmission approval");
     if (!options.apiKey) fail("FISH_AUDIO_API_KEY is not configured");

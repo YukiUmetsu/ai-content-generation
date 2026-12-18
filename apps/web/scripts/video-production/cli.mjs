@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseVideoProductionJob } from "./job.mjs";
 import { produceVideo } from "./produce.mjs";
+import { FREE_FISH_MODELS } from "./fish.mjs";
 import { localSpeechEndpoint } from "./local.mjs";
 import { fingerprintBuiltStage } from "./stage-server.mjs";
 
@@ -97,7 +98,7 @@ export async function inspectProduction(candidate, options) {
     add("voice-substitution", "Provider override changes the job voice and is forbidden; edit the voice configuration and revalidate.");
   }
   if (provider === "fish") {
-    if (parsed.job.voice.modelId !== "s2.1-pro-free") add("paid-fish-model-unmetered", "The video pipeline cannot meter paid Fish requests; only the free-model ID is supported.");
+    if (!FREE_FISH_MODELS.has(parsed.job.voice.modelId)) add("paid-fish-model-unmetered", `The video pipeline cannot meter paid Fish requests; only the free models (${[...FREE_FISH_MODELS].join(", ")}) are supported.`);
     if (!parsed.job.voice.voiceId || parsed.job.voice.voiceId === "configure-a-licensed-reference") add("fish-voice-missing", "Configure an authorized Fish voice reference.");
     if (!networkAllowed) add("network-not-approved", "Fish requests are disabled unless --allow-network is explicitly set.");
     if (!env.FISH_AUDIO_API_KEY) add("provider-key-missing", "FISH_AUDIO_API_KEY must be configured in the runtime environment.");
