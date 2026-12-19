@@ -277,6 +277,18 @@ class ReviewPage(unittest.TestCase):
         self.assertEqual(self.stage(st, "script")["gateState"], "open")
         self.assertEqual(len(self.rv.media), 1)
 
+    def test_pictures_are_the_ones_the_shot_plan_uses(self):
+        sc = self.ep.dir / "scenes"
+        picture(sc / "img" / "kept.png")
+        picture(sc / "img" / "dropped.png")
+        (sc / "images.json").write_text(json.dumps({"images": [
+            {"id": "kept", "first_line": "c101", "chosen_file": "img/kept.png"},
+            {"id": "dropped", "first_line": "c102", "chosen_file": "img/dropped.png"}]}))
+        ids = lambda: [i["id"] for i in self.stage(self.rv.state(), "pictures")["items"]]
+        self.assertEqual(ids(), ["pictures:kept", "pictures:dropped"])    # no shot plan yet: every chosen picture
+        (sc / "shots.json").write_text(json.dumps({"shots": [{"id": "s001", "image": "kept", "plate": None}]}))
+        self.assertEqual(ids(), ["pictures:kept"])
+
     def test_a_verdict_is_tied_to_what_was_shown(self):
         it = self.stage(self.rv.state(), "outline")["items"][0]
         with self.assertRaises(ValueError):
