@@ -156,17 +156,39 @@ class Review:
             got = {ln["id"]: ln for ln in scriptmod.lines_of(scriptmod.parse(self.ep.path("script")))}
         return got
 
+    def shot_names(self):
+        """Every name the shot plan mentions (pictures, plates, clips), or None when there is no shot plan yet."""
+        p = self.ep.path("shots")
+        if not p.exists():
+            return None
+        names = set()
+
+        def walk(v):
+            if isinstance(v, str):
+                names.add(v)
+            elif isinstance(v, dict):
+                for x in v.values():
+                    walk(x)
+            elif isinstance(v, list):
+                for x in v:
+                    walk(x)
+        walk(json.loads(p.read_text()))
+        return names
+
     def pictures(self):
         p = self.ep.path("images")
         if not p.exists():
             return [], "plan the pictures (scenes/images.json) and make them"
         doc = json.loads(p.read_text())
         said = self.subtitles()
+        used = self.shot_names()
         items = []
         for im in doc.get("images", []):
             f = im.get("chosen_file")
             if not f or not (p.parent / f).exists():
                 continue
+            if used is not None and im["id"] not in used:
+                continue    # a picture the shot plan dropped is not in the film, so it is not up for review
             desc = im.get("caption") or im.get("prompt") or ""
             try:
                 desc = json.loads(desc).get("high_level_description", desc) if desc.startswith("{") else desc
