@@ -4,7 +4,7 @@ Build a **local-first, research-driven content production studio**: accumulate e
 
 **Target:** Apple Silicon M4, 24 GB unified memory. **Backend:** Rust/Axum/SQLite. **UI:** React/TypeScript. **Default development agent:** `opencode --model magnitude/qwen3.6-35b-a3b:gguf:q2`. **Runtime model:** configured through adapters, not OpenCode itself. All cloud providers and heavyweight media engines are optional.
 
-Start with [AGENTS.md](AGENTS.md) → [docs/INDEX.md](docs/INDEX.md) → the current milestone in [docs/10-build-plan.md](docs/10-build-plan.md). The Rust server, the SQLite migrations, the Studio and the video production pipeline are implemented. [Production workflow](docs/production-workflow.md) describes what they do today, and section 0 of the build plan records the current priority. The frontend is documented in [`apps/web`](apps/web/README.md).
+Start with [AGENTS.md](AGENTS.md) → [docs/INDEX.md](docs/INDEX.md). The Rust server, the SQLite migrations, the Studio and the video production pipeline are implemented. [Production workflow](docs/production-workflow.md) describes what they do today, and section 0 of the [build plan](docs/10-build-plan.md) records the current priority. The frontend is documented in [`apps/web`](apps/web/README.md).
 
 ## Video-first vertical slice and Brand Studio
 
