@@ -1,6 +1,6 @@
 # Coding agent contract
 
-**Read** [`docs/INDEX.md`](docs/INDEX.md), the milestone in [`docs/10-build-plan.md`](docs/10-build-plan.md), and only the relevant domain specs before editing. Implement **one tested vertical slice per task**, not dozens of stubs.
+**Read** [`docs/INDEX.md`](docs/INDEX.md) and only the relevant domain specs before editing. Implement **one tested vertical slice per task**, not dozens of stubs.
 
 1. **Brand/media ownership:** use [12 Brand Studio](docs/12-brand-studio.md), [13 audio](docs/13-audio-production.md), [14 Kumiki](docs/14-kumiki-integration.md). A brand kit is versioned identity + bounded styles, not a hardcoded theme; keep narration/aligner/mixer interfaces provider-neutral and never copy Kumiki's media clock, visual components or unimplemented Composition APIs.
 2. **Performance-oriented creativity:** read [15 Creative Intelligence](docs/15-video-performance-system.md) and its separately dated research scan when authoring titles/thumbnails, hooks, short/long film plans or channel experiments. Generate **three genuinely different, factual packaging hypotheses**, show the premise in the opening and pay it off in the film; use fresh dated evidence and no invented virality score. Reuse Kumiki with semantic intent, not cloned videos.
@@ -12,4 +12,4 @@
 8. **Privacy and release:** loopback-only local API by default, safe subprocess arguments, source/licensing checks, no raw secrets in metadata, explicit permission for external calls. Never publish, charge, send emails or sync private data without user approval.
 9. **Change discipline:** migrations and compatibility tests precede schema changes; source-of-truth references remain stable (brand→projects, products separate from folders, versioned characters and thumbnails). Update documentation only when decisions change, report tradeoffs and known gaps.
 
-**Definition of done:** working fixture; success + failure/cancel tests as applicable; actual `cargo fmt`, `cargo clippy`, tests, frontend checks/build (or documented reason skipped); relevant screenshot/timestamp QA; precise change list, dependencies/licenses, disk estimate/usage and next milestone. Stop at milestone boundary.
+**Definition of done:** working fixture; success + failure/cancel tests as applicable; actual `cargo fmt`, `cargo clippy`, tests, frontend checks/build (or documented reason skipped); relevant screenshot/timestamp QA; precise change list, dependencies/licenses, disk estimate/usage and next milestone.
