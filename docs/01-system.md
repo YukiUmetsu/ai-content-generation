@@ -34,23 +34,18 @@ flowchart LR
 
 **Rust owns** data, approval, source rights, jobs, artifact hashes, migrations, typed schemas and resource limits. **React owns** responsive creation/editing, timeline/scene controls and preview. **Adapters** own vendor-specific APIs/process invocation; optional tools do not block app startup. **SQLite is canonical**; FTS/vector indexes and graph views are rebuildable projections. Models can be local but SEO search and analytics still need user-authorized network access.
 
-## Suggested repository (create only when needed)
+## Repository layout
 
 ```text
-apps/api/                  # Axum startup/HTTP, auth/origin validation
-apps/web/                  # React/Vite workspace; accessible UI
-crates/domain/             # owned model types, invariants, schema versions
-crates/storage/            # SQLite repositories, migrations, artifact store
-crates/workflow/           # DAG engine, checkpoints, resources, leases
-crates/providers/          # capability ports; optional adapter features
-crates/research/           # ingestion, retrieval, claims, SEO
-crates/content/            # article, lesson, course, publishing plans
-crates/media/              # scene/timeline schemas, QA and render requests
-crates/catalog/            # hierarchy, characters, products/releases
-crates/quality/            # findings, release gates and measurements
-adapters/                  # optional TS/Python tools using typed IPC
-examples/                  # fixtures, small reproducible samples
-data/                      # local DB/artifact roots, ignored by Git
+apps/web/          # React/Vite Studio, and the Node video, kanji, news and publish CLIs
+crates/core/       # artifacts, evidence, jobs, packaging and error types
+crates/server/     # Axum server: APIs, workers, news desk and storage access
+migrations/        # ordered SQLite migrations
+tools/deepdive/    # Python toolkit for deep-dive episodes
+tools/searxng/     # local search service
+examples/          # contract fixtures and reference schemas
+fixtures/          # test inputs
+data/              # local DB, settings and artifacts, ignored by Git
 ```
 
 Keep a single Cargo workspace; crates import domain/ports, never concrete adapters. Prefer one executable and a few optional worker processes over permanent microservices. Don't scaffold empty crates to satisfy the diagram.

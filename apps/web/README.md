@@ -5,9 +5,8 @@ React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + a pinned, source-vendored
 
 This app is the **shared application shell and creative-workbench foundation**.
 Its headless video-production scripts are separate from the interactive workbench. The
-five feature slots are independently owned: **Brand & appearance** and **Motion
-& media lab** are working examples; thumbnail, storyboard and platform delivery
-remain integration slots. The shell, split pane, preview canvas, inspector,
+five feature slots are independently owned; `src/features/registry.ts` records
+each one's availability. The shell, split pane, preview canvas, inspector,
 appearance/density axes and error boundary are provided.
 
 ## Start here: try the interactive Video Director
@@ -42,7 +41,7 @@ to fetch or edit that route yourself.
 
 ## Headless video production (draft MP4 pipeline)
 
-The headless command now connects automatic Fish Audio or local-loopback narration to sample-accurate scene timing, SFX, a Kumiki frame-export scene, bounded browser capture, FFmpeg encoding/muxing, and a measured QA report. **This is an automated *draft*, not a published or commercially approved video.** The example House Math jobs are hypothetical and test-only; neither a live Fish API request nor real browser playback has been verified by CI.
+The headless command now connects automatic Fish Audio or local-loopback narration to sample-accurate scene timing, SFX, a Kumiki frame-export scene, bounded browser capture, FFmpeg encoding/muxing, and a measured QA report. **This is an automated *draft*, not a published or commercially approved video.** The example House Math jobs are hypothetical and test-only; CI makes no live Fish API request.
 
 ### Kanji study shorts
 
@@ -112,7 +111,7 @@ pnpm video:produce -- \
 # stills/frame-NNNNNN.png, render-manifest.json and qa-report.json.
 ```
 
-For long-form production start from `../../examples/video-production-house-math-long.json`: its 26 script beats target at least **480 measured seconds**, not a rough word-count duration. Both the scene compiler and QA gate enforce the larger of the eight-minute baseline and the job's `destination.minimumDurationSeconds` using actual synthesized audio. Short-form jobs and portrait rendering remain future work, with **no forced 30–60-second length** for shorts. The first renderer accepts YouTube landscape only.
+For long-form production start from `../../examples/video-production-house-math-long.json`: its 26 script beats target at least **480 measured seconds**, not a rough word-count duration. Both the scene compiler and QA gate enforce the larger of the eight-minute baseline and the job's `destination.minimumDurationSeconds` using actual synthesized audio.
 
 `--dry-run` is side-effect-free: it checks consent, credentials' **presence**, local FFmpeg/FFprobe, the built export scene, an executable Chromium path and installed browser driver, voice/rights metadata and budget policy without calling providers, launching a browser, starting a server, or producing media. A real production run goes further: it **launches Chromium and verifies the built scene before any narration requests**. For Fish, the video orchestrator currently accepts **only the `s2.1-pro-free` model ID**, and makes no guarantee that the provider offers unlimited free use or commercial licensing. Paid models are blocked because per-job usage metering is not yet implemented; paid-use approval flags alone cannot override that. Never commit `FISH_AUDIO_API_KEY` or an unlicensed voice reference.
 
@@ -148,17 +147,17 @@ Options:
 
 The draft voice is an operating-system speech command served on a loopback port for the length of the run. It needs no model, network or provider account. Both the voice and the render are **test-only: never publish them**. A reference fixture is a `contentgen-reference-production` JSON file holding a saved script with its evidence and sources; add another file to `fixtures/reference/` to compare a different script. To add a speech engine, add one entry to `DRAFT_VOICE_ENGINES` in `scripts/video-production/draft-voice-server.mjs`.
 
-### Narration adapters (opt-in, currently offline-tested only)
+### Narration adapters (opt-in)
 
-- **Fish Audio:** supply `FISH_AUDIO_API_KEY` at runtime, an authorized voice-reference ID, locale, and explicit model. The adapter uses `POST https://api.fish.audio/v1/tts`, a versioned request with `model: s2.1-pro-free` for evaluation, and checks WAV bytes. No API call occurs without `--allow-network` and voice/text-transmission consent. The standalone adapter accepts paid models with explicit approval, but the multi-beat production CLI blocks them until reliable budget metering exists. Availability and commercial licensing of any free model or voice must be independently verified before release; no real Fish request has been made during this foundation implementation.
-- **Local:** a **user-installed and running** TTS bridge can be configured with a bare loopback origin such as `http://127.0.0.1:8765`. The adapter POSTs to `/v1/speech` with JSON `{schema_version:1,text,locale,voice_id,model_id,direction,format:"wav"}`. The bridge must return 200, mono 16-bit PCM WAV with `Content-Type: audio/wav` and `X-TTS-Engine-Version: <actual engine version>`. No model is installed or started by ContentGen. Redirects and non-loopback endpoints are refused. The caller must confirm local voice authorization; engine/model identity is recorded for future cache isolation. No installed TTS bridge has been verified yet.
-- Both adapters expose per-beat generated WAV bytes and fail closed on invalid audio. The CLI consumes them automatically. Web CI runs FFmpeg-free planning tests, frontend tests, lint, typecheck, Kumiki source verification and a production build, **without installing FFmpeg**. Run `pnpm test:video:headless` locally with FFmpeg/FFprobe installed to exercise real audio/encoding/mux tests and injected provider/browser integration tests before reviewing a media release. **A real provider-to-browser end-to-end film has not yet been produced**.
+- **Fish Audio:** supply `FISH_AUDIO_API_KEY` at runtime, an authorized voice-reference ID, locale, and explicit model. The adapter uses `POST https://api.fish.audio/v1/tts`, a versioned request with `model: s2.1-pro-free` for evaluation, and checks WAV bytes. No API call occurs without `--allow-network` and voice/text-transmission consent. The standalone adapter accepts paid models with explicit approval, but the multi-beat production CLI blocks them until reliable budget metering exists. Availability and commercial licensing of any free model or voice must be independently verified before release.
+- **Local:** a **user-installed and running** TTS bridge can be configured with a bare loopback origin such as `http://127.0.0.1:8765`. The adapter POSTs to `/v1/speech` with JSON `{schema_version:1,text,locale,voice_id,model_id,direction,format:"wav"}`. The bridge must return 200, mono 16-bit PCM WAV with `Content-Type: audio/wav` and `X-TTS-Engine-Version: <actual engine version>`. No model is installed or started by ContentGen. Redirects and non-loopback endpoints are refused. The caller must confirm local voice authorization; engine/model identity is recorded for future cache isolation.
+- Both adapters expose per-beat generated WAV bytes and fail closed on invalid audio. The CLI consumes them automatically. Web CI also installs Chromium and FFmpeg for the character animation smoke test, but leaves the full media suite to you. Run `pnpm test:video:headless` locally with FFmpeg/FFprobe installed to exercise real audio/encoding/mux tests and injected provider/browser integration tests before reviewing a media release.
 
 ### Measured speech and audio-mastering modules
 
 The independently testable worker modules (`scripts/video-production/{speech,timeline,audio}.mjs`) now generate narration per beat, normalize it through FFmpeg to mono 48 kHz/16-bit PCM, probe the *actual* sample count with FFprobe, and cache by script, provider/engine revision, voice settings, and rights scope. Corrupt cache entries are regenerated; revoked voice authorization still blocks cache use. `buildSampleTimeline` uses half-open sample ranges and rounds to picture frames only at the boundary. Beat-level SRT captions exclude deliberate pauses and never masquerade as word alignment.
 
-`renderMasterAudio` concatenates measured narration with silence, mixes named event-timed effects, masters and measures loudness/true peak, and writes `voice.wav`, `master.wav`, and `captions.srt` to an explicitly chosen directory. The built-in self-authored payoff chime is **test-only** and cannot be treated as licensed commercial sound. A verified local third-party SFX must have an explicit asset path and rights record. Optional background music is not yet implemented; a supplied music request fails explicitly. The speech, mastering, segmented encoding and final MP4 mux each have FFmpeg-backed tests; the orchestration integration test uses an injected provider and browser, so **real visual playback remains unverified**.
+`renderMasterAudio` concatenates measured narration with silence, mixes named event-timed effects, masters and measures loudness/true peak, and writes `voice.wav`, `master.wav`, and `captions.srt` to an explicitly chosen directory. The built-in self-authored payoff chime is **test-only** and cannot be treated as licensed commercial sound. A verified local third-party SFX must have an explicit asset path and rights record. A standalone music input fails explicitly; select a reviewed music bed through Sound Studio's looping ambience track. The speech, mastering, segmented encoding and final MP4 mux each have FFmpeg-backed tests; the orchestration integration test uses an injected provider and browser.
 
 ### Native 9:16 short videos
 
@@ -244,12 +243,6 @@ intentionally disabled without source-backed evidence; word-synced captions
 are disabled without real word alignment. Unrelated generic/House Math jobs
 remain unchanged. No fake audio beat detection or virality scores.
 
-The manual video Studio now supports a separately composed 1080 × 1920
-portrait explainer for Shorts/Reels/TikTok. Captions with word alignment,
-licensed real footage and richer 3D treatments remain future milestones.
-Review a real rendered portrait MP4 at normal speed before commercial release. GitHub CI performs only no-FFmpeg
-compilation and test checks; no source/voice commercial rights are inferred.
-
 ### Create → Platform layouts
 
 This formerly planned tool now compiles actual layouts for YouTube 16:9,
@@ -263,17 +256,14 @@ preset, raster, positions, reserved regions and findings.
 This tool does NOT render an MP4, upload a video, synchronize captions to words,
 or publish to any platform. UI overlays are approximate, and long copy
 requires normal-size visual review. For actual MP4 generation use the separate
-Video Test Studio (port 8790) and its preflight/export pipeline. Thumbnail
-Composer and Storyboard Planner availability metadata now correctly says
-Live instead of Planned; Motion & media remains a demonstration lab.
+Video Test Studio (port 8790) and its preflight/export pipeline.
 
 ## Studio main navigation
 
-The React Studio now has live destinations for all nine sidebar items.
-Research stays on the existing evidence/packaging API; Create retains the
+`src/app/navigation.tsx` lists the sidebar sections. Research stays on the existing evidence/packaging API; Create retains the
 Kumiki tools; Jobs & QA keeps using the Rust jobs API.
 
-The other six pages operate on an explicitly local browser metadata catalog:
+These pages operate on an explicitly local browser metadata catalog:
 
 - Projects: create, select, rename and delete project records. The active
   project ID is passed to Create. Deleting a project removes only catalog entries,
@@ -328,17 +318,18 @@ must show honest error states, not fabricated data.
 ## Creative packaging panel
 
 The packaging panel calls `GET /api/creative/packaging`, the route the backend
-registers in `crates/server/src/creative/mod.rs`. That handler is a stub today
-and answers HTTP 501 `not_implemented`; without a fixture the panel must show
-that error honestly and must not render a sample set.
+registers in `crates/server/src/creative/mod.rs`. It returns the latest saved
+hypothesis set, or HTTP 204 when none is saved; the panel then shows an empty
+state and must not render a sample set.
 
 For local QA, `pnpm fixtures:creative` starts a dependency-free Node server on
 `127.0.0.1:8789` (override with `FIXTURE_PORT`) that serves
 `fixtures/packaging-set.json` for the same route. Vite proxies `/api/creative`
-there by default; set `CONTENTGEN_CREATIVE_ORIGIN` to point elsewhere. The
+to the Rust server by default; start it with
+`CONTENTGEN_CREATIVE_ORIGIN=http://127.0.0.1:8789` to use the fixture. The
 fixture is illustrative and synthetic, derived from the documented house-cost
-scenario, and is never a published or measured performance claim. Stop the
-fixture server to see the real 501 response again.
+scenario, and is never a published or measured performance claim. Unset the
+variable and restart Vite to use the Rust server again.
 
 ## Motion & media integration showcase
 
@@ -416,73 +407,16 @@ Selected items and their dependency closure:
 - **Subject-led shots:** `subject-stage` with `device-frame`, `icon-plate` and
   `one-change-hold`. All four are dependency-free (no npm packages, no Three.js)
   and remain available for a future photo-first beat composition; the current
-  landscape stock-photo treatment below does not import them yet.
+  landscape stock-photo treatment does not import them yet.
 - **Rendered performance shots:** `interaction-choreography` and `shot-bake`.
   They run in the Node bundle built by `pnpm build:shot`, never in the export page.
 - **Styles:** `src/styles/tokens.css` → `src/styles/kumiki/tokens.css`,
   `src/styles/global.css` → `src/styles/kumiki/global.css`.
 
 `kumiki.config.json` lists the selected items and `vendor/kumiki.lock.json`
-lists every vendored file with its hash. The npm
-dependency closure of the export page is unchanged (`class-variance-authority`, `motion`,
-`@base-ui/react` only) — the 2026-11-03 pin bump adds no new runtime
-dependencies and no WebGL/Three.js surface.
-
-### Upstream adoption log (2026-11-03 pin bump)
-
-The pin moved from `e1f0d04e` (2026-10-27) to `d14e26baf3` (2026-11-03),
-425 commits. Before bumping, every file in `vendor/kumiki.lock.json` was
-diffed against the new commit at git-blob level: **95 of 96 files were
-byte-identical**, both vendored stylesheets were identical, and the only
-changed file was `registry/video/video-export-stage.tsx`, which gained
-purely additive readiness guards for 3D book and hero-viewer canvases this
-renderer never emits.
-
-Deliberately **not** adopted: the 20 new scene recipes
-(`question-reveal`, `before-after`, `cause-effect`, `data-story`,
-`timeline-journey`, …). All of them are 11-line wrappers over
-`scene-template-foundation`, which is 25 files / ~7,162 LOC and declares
-`three` + `@types/three`. `scene-templates-react.tsx` statically imports all
-eight bespoke stages, so a bundler must resolve `three` even though only
-`orbit-globe-gl.ts` imports it — new WebGL inside the headless capture path.
-Upstream's own `docs/22` records those compositions as "not a visual
-signoff" and "do not mark these visually accepted yet". Revisit only with a
-separate three.js isolation decision and real playback review.
-
-### Landscape stock-photo composition
-
-Beats with an approved `visual.stockMedia` photo no longer degrade the
-teaching visual. Previously the diagram was squashed with
-`translate(1420 700) scale(0.58) translate(-1420 -520)` to make room for a
-760 × 168 letterboxed strip pinned at (1040, 214). Now:
-
-- the photo/footage renders full-bleed behind the frame
-  (`data-contentgen-stock-frame`), with `object-fit: cover`, the authored
-  `focalPoint` as `object-position`, and the existing picture motion;
-- a two-axis scrim (`data-contentgen-stock-scrim`, `#101D2D`/`#0C1620` only)
-  keeps the left text column at least as legible as the old flat background
-  before releasing to the photograph across the right third;
-- the diagram renders at **full scale, identical to a beat without a photo**.
-
-The SVG must stay a positioned sibling of the backdrop: an absolutely
-positioned layer paints above in-flow content, so without `position: relative`
-on the SVG the backdrop covers the whole frame. That regression is asserted
-in `general-scene.test.tsx`.
-
-Portrait output keeps its 848 × 250 media strip for now; the 9:16 composition
-is a separate milestone and is not modified by this change.
-
-### Upstream adoption candidates (checked 2026-10-22, superseded by the 2026-11-03 log above)
-
-Kumiki main had advanced **22 commits** beyond this pin at the audit (140 registry items vs 110 at the pin). Generic `general-flow` beats with two to five stages now use the **existing pinned** `DiagramStage` + `ProcessJourney` components: fixed non-overlapping layouts, connected graph routes, one frame-addressable traveling subject, explicit stage handoffs, deterministic seeking, SVG text labels, and a still fallback for very short beats. Breakdown beats display equal-size **qualitative categories** rather than invented proportional bars; numeric charts require a separate source-backed data contract. Intro/comparison/payoff views remain unchanged. Browser preflight rejects reported diagram node overlap; real-time 16:9 export and visual inspection are still required before production sign-off.
-
-Further **separately validated** registry upgrades should target:
-
-1. `explainer-principles` for CPU-only narrative/visibility preflight, plus `chart-story` for data-based topics with real sourced quantities. Never generate evidence or measurements from chart animation.
-2. `audio-visual-cue` + `caption-performer` after the TTS pipeline has **real alignment data**; beat-level SRT does not represent word timestamps. Do not guess word timing.
-3. `short-safe-frame` + `short-hook-director` + `cut-director` with the **separate portrait milestone**, where 9:16 output is composed independently rather than cropped from 16:9.
-
-`evidence-stage` is useful later for authorized source visuals. Its dependency tree is broader, and recent Short/Video items still document pending human inspection. **Do not silently move the Kumiki commit pin or call uninstalled registry APIs.** Adopt an item through `kumiki:update`, hash verification, consumer typecheck/build and actual video playback checks in a dedicated change.
+lists every vendored file with its hash. The export page must stay free of
+Three.js. [Kumiki integration](../../docs/14-kumiki-integration.md) owns the
+adoption decisions and the landscape stock-photo composition.
 
 ### Evidence snapshots for quantitative scenes
 
@@ -498,16 +432,16 @@ Further **separately validated** registry upgrades should target:
 }
 ```
 
-The hash above is **only a format example**, not genuine retrieved evidence. A real source record must use the SHA-256 of the *actual preserved content snapshot*, a precise passage locator, and its retrieval time. The validator checks shape, reference integrity and immutable-source metadata; it does **not** fetch a source, recalculate its hash or decide whether a quoted claim is true. The general visual compiler retains the claim-to-snapshot reference chain for future `chart-story` rendering and review. Model-generated jobs remain unverified and must not invent these records.
+The hash above is **only a format example**, not genuine retrieved evidence. A real source record must use the SHA-256 of the *actual preserved content snapshot*, a precise passage locator, and its retrieval time. The validator checks shape, reference integrity and immutable-source metadata; it does **not** fetch a source, recalculate its hash or decide whether a quoted claim is true. The general visual compiler retains the claim-to-snapshot reference chain for rendering and review. Model-generated jobs remain unverified and must not invent these records.
 
-### Validated quantitative chart metadata (renderer not yet enabled)
+### Validated quantitative chart metadata
 
 An existing `general-explainer-v1` beat may additionally carry an optional
-`beats[].visual.chart` object. This is **validated source/assumption metadata**
-for a future Kumiki `ChartStory` adapter—not a request to render proportional
-bars with the current qualitative scene. Existing jobs without `chart` (and all
+`beats[].visual.chart` object with **validated source/assumption metadata**. The
+landscape scene draws it with Kumiki's `ChartStoryView` and shows its disclosure
+and source text; portrait jobs reject it. Existing jobs without `chart` (and all
 House Math jobs) remain unchanged. A chart beat still needs the existing
-`headline`, `subhead`, `emphasis`, and 2–5 `items` used by today's scene.
+`headline`, `subhead`, `emphasis`, and 2–5 `items`.
 
 ```json
 {
@@ -550,8 +484,7 @@ recalculate or independently inspect the original source table, determine
 whether the verified claim supports *each* plotted value, audit arithmetic
 or infer the unit from the source. Those remain mandatory human/source
 review before any measured chart is published. The generic topic generator
-does not synthesize quantitative series, the current renderer ignores chart
-metadata, and ChartStory scenario/reveal timing remains a future adapter.
+does not synthesize quantitative series.
 
 Kumiki has one root `registry.json`, not per-item JSON files expected by the
 shadcn GitHub registry flow. `scripts/vendor-kumiki.mjs` is the reproducible
@@ -707,23 +640,7 @@ Rules:
 6. Render creative output inside a preview/artboard scope, not as editor chrome.
 
 The five ids and their boundaries are documented in
-`src/features/registry.ts`; the placeholder bodies in each folder show the
-expected shell integration.
-
-## Current scope and known gaps
-
-- Brand Appearance provides a local palette/preset/typography editor with
-  JSON import/export and three scoped previews. The other four slots remain
-  placeholders.
-- No router or backend persistence; section and active tool are in-memory,
-  preferences are local storage.
-- The pre-existing Research, Jobs/QA and packaging screens are outside this
-  foundation task and call the local API client. They must remain honest when
-  their services are absent.
-- BrandKit token compilation, export/render workers and platform profiles are
-  later milestones; the preview is a neutral artboard placeholder.
-- The production bundle currently exceeds Vite's 500 kB warning threshold
-  (single chunk). Code-split feature slots when real editors land.
+`src/features/registry.ts`.
 
 ## Research-first cinematic preproduction (opt-in)
 
@@ -768,9 +685,6 @@ either ready-for-animatic-review or draft-needs-review plus actionable findings.
 Research review is an editor's attestation, not automated verification that a passage supports a claim.
 Unverified or disputed used claims and test-only visual assets block readiness.
 
-**Not yet implemented:** Studio-integrated source acquisition, persistent Studio editing, timed animatics,
-shot compilation to Kumiki, or attaching the plan to the production job. Legacy topic/manual jobs
-and House Math remain unchanged until the new path is integrated with migration tests.
 Preproduction readiness is not approval to spend money, invoke Fish Audio, render commercially or publish.
 
 
@@ -858,7 +772,7 @@ The alternative `--search-provider brave` requires a **separately configured** `
 
 The newly created, non-overwritten directory contains `research-dossier.json`, SHA-256-identifiable `captures/source_NN.txt` and `run-manifest.json`. Sources are leads until successfully fetched; the worker rejects redirects, non-HTTPS URLs, local/private IPs, unbounded responses, and missing textual content. The extracted `quote` from each model claim must exist *verbatim* in a saved source capture. Dossier claims deliberately have `status: unverified` and `review.status: draft`; this does **not** fact-check quote interpretation, resolve contradictions, determine publication permission, or mark a video commercially ready. Web pages are untrusted data and should be assessed against primary sources and rights restrictions by a human. Page extraction is text/HTML only (no JS-required pages, PDFs, login, or robots-policy bypass). Sources failing capture are recorded as research gaps; no fabricated substitute citations are created. The model and local SearXNG endpoints must remain loopback-only.
 
-To run the new suite: `node --test scripts/video-production/research-agent.test.mjs`. The existing headless test command includes it automatically. This is CLI-only; connecting research to the main Studio UI is a separate milestone.
+To run the new suite: `node --test scripts/video-production/research-agent.test.mjs`. The existing headless test command includes it automatically.
 
 ### Playable progressive-reveal animatic (offline rough cut)
 
@@ -938,13 +852,6 @@ hypotheses, not measured hook winners or asserted audience-retention scores.
 Only authored fields may change; evidence references, IDs and rights are
 pinned to the verified dossier. A revised shot loses editorial approval.
 
-**Important limitation:** this iteration **does not yet splice actual WAV or
-MP4 segments**, nor does it regenerate frames. ContentGen's existing speech
-cache already hashes each narration beat, so unchanged speech segments can be
-reused by a subsequent approved TTS run. The regeneration plan identifies the
-affected media and downstream synchronization work instead of claiming to
-perform it. Final media rendering and human visual/audio review remain separate.
-
 Use `pnpm --dir apps/web run test:video:headless` for the prompt, evidence and
 revision contract tests; `pnpm --dir apps/web test` covers Studio interactions.
 
@@ -985,10 +892,7 @@ Legacy cached video chunks may not be chapter-aligned and are rendered normally;
 their individually verified speech caches can still be reused. Build changes
 also disable video segment reuse. A corrupt previous cache fails closed.
 
-**Boundary:** This currently rebuilds `video-production-job/v1` jobs. The Video
-Director UI edits `preproduction-edit/v1` bundles, which aren't yet automatically
-converted into renderer jobs. That connection is a subsequent milestone.
-This is not an arbitrary external MP4 editor: it generates new releases from
+**Boundary:** This rebuilds `video-production-job/v1` jobs. It is not an arbitrary external MP4 editor: it generates new releases from
 existing validated ContentGen production jobs, preserving unchanged media safely.
 
 

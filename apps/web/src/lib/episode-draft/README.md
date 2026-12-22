@@ -24,5 +24,3 @@ Approval is blocked if the selected packaging or storyboard is missing, the prom
 **Important limits:** validation verifies schema, consistency, source references and recorded review decisions, not the underlying factual truth, license authenticity, actual exports, video rendering, or platform compliance. It does not call APIs or persist data.
 
 The HVAC fixture is intentionally synthetic, unverified and unapproved. Do not treat example costs, revisions or review flags as real assets.
-
-Future adapters should resolve these IDs against the actual outputs of the two concurrently implemented editor PRs, and compare revisions optimistically before saving. This contract does not modify either editor, their registry, or the Create workspace.
