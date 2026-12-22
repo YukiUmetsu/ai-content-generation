@@ -335,16 +335,6 @@ If the business priorities shift back to articles, follow **F01–F05 → R01 �
 
 **Choose next ID deterministically:** inspect git status and implementation, compare task acceptance against *actually running tests*. If prerequisites pass, choose the first incomplete task on the critical path. If a task is partially implemented, **finish its negative tests and fixture** before advancing. Only one task per OpenCode turn; stop at a missing capability instead of fabricating a mock "production renderer."
 
-Suggested first command to OpenCode:
-
-\`\`\`text
-Read AGENTS.md, docs/INDEX.md and docs/10-build-plan.md.
-Implement F01 only. Determine if the repository already has a runnable Rust
-backend, React frontend and test tooling; preserve anything present. If F01
-is already genuinely complete, report its tests and STOP, recommending F02.
-Do not launch Codex or Work, make remote paid calls or install large models.
-\`\`\`
-
 ## 12. Required handoff and review checkpoints
 
 After each task, return a short reproducible report:

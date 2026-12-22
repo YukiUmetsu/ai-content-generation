@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, Axum 0.8, rusqlite 0.37 (existing N1 stack). Node ≥ 22.12 with `@anthropic-ai/sdk` and `zod` 4 (new, exact pinned versions). React/TS Studio for the Settings section.
 
-**Spec:** `docs/superpowers/specs/2026-12-10-jp-ai-news-channel-design.md` (§5.3 viewpoints and insight, §7 top-3 message, §9 model rules, §11 cloud model provider, §12 N1b row, §15 calls). Builds on `docs/superpowers/plans/2026-12-10-news-desk.md` (N1): branch from N1's head after N1 Task 10; every N1 interface named below is defined there. Source verification: `docs/research/2026-12-10-jp-ai-news-channel-scan.md` and §Sources below (checked 2026-12-10).
+**Spec:** `docs/superpowers/specs/2026-12-10-jp-ai-news-channel-design.md` (§5.3 viewpoints and insight, §7 top-3 message, §9 model rules, §11 cloud model provider, §12 N1b row, §15 calls). Builds on the news desk (N1, PR #163; made multi-show by J1, PR #165): branch from `main`. N1 interfaces named below are in `crates/server/src/news/`. The N1 plan, with its task numbers, is in git history (`git show 9397c79:docs/superpowers/plans/2026-12-10-news-desk.md`). This plan predates J1, so recheck its migration number (0023 is taken) and file paths before use. Source verification: `docs/research/2026-12-10-jp-ai-news-channel-scan.md` and §Sources below (checked 2026-12-10).
 
 ## Global Constraints
 
