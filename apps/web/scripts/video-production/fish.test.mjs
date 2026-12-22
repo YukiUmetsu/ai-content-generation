@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { synthesizeFishBeat } from "./fish.mjs";
+import { FREE_FISH_MODELS, synthesizeFishBeat } from "./fish.mjs";
 
 const samplePcm = () => Buffer.from([1, 0, 254, 255]);
 const wavOf = (samples) => {
@@ -48,6 +48,29 @@ test("requests PCM, builds an exact standard WAV locally and never uploads audio
   assert.equal(result.provider, "fish");
   assert.equal(result.encoding, "wav");
   assert.deepEqual(Buffer.from(result.audio), wavOf(samplePcm()));
+});
+
+test("s3-pro-free is a free model sent by header with S3 settings: balanced latency, plain prosody", async () => {
+  let seen;
+  const result = await synthesizeFishBeat({ ...request, locale: "ja", modelId: "s3-pro-free" }, {
+    apiKey: "private", fetchImpl: async (url, init) => { seen = init; return goodResponse(); },
+  });
+  assert.equal(seen.headers.model, "s3-pro-free");
+  const body = JSON.parse(seen.body);
+  assert.equal(body.language, "ja");
+  assert.equal(body.normalize, true);
+  assert.equal(body.latency, "balanced");
+  assert.deepEqual(body.prosody, { speed: 1, volume: 0 });
+  assert.equal(result.modelId, "s3-pro-free");
+  assert.deepEqual([...FREE_FISH_MODELS].sort(), ["s2.1-pro-free", "s3-pro-free"]);
+});
+
+test("S2 requests keep their loudness-normalized prosody and send no latency", async () => {
+  let seen;
+  await synthesizeFishBeat(request, { apiKey: "private", fetchImpl: async (url, init) => { seen = init; return goodResponse(); } });
+  const body = JSON.parse(seen.body);
+  assert.equal("latency" in body, false);
+  assert.deepEqual(body.prosody, { speed: 1, volume: 0, normalize_loudness: true });
 });
 
 test("raw PCM bytes can contain arbitrary sample values without format guessing", async () => {
@@ -139,6 +162,8 @@ test("provider consent, key and model are checked before any HTTP request", asyn
   }, deps), /voice/i);
   await assert.rejects(synthesizeFishBeat({ ...request, modelId: "unreviewed-model" }, deps), /model/i);
   await assert.rejects(synthesizeFishBeat({ ...request, modelId: "s2.1-pro" }, deps), /paid/i);
+  // Paid S3 is not on the allowlist: an unknown model header falls back to it at Fish.
+  await assert.rejects(synthesizeFishBeat({ ...request, modelId: "s3-pro" }, deps), /model/i);
   assert.equal(calls, 0);
 });
 
